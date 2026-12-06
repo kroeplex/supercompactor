@@ -46,9 +46,10 @@ beyond a word.
 
 ## Waiting
 
-Wait with botwatch's file source on the transcript, filtered to turn ends, in a
-background command so you stay idle and can answer questions meanwhile. A config
-in `STATE/watch.yaml`, with `TRANSCRIPT` the path from step 1:
+Wait with botwatch's file source (botwatch 0.11 or later) on the transcript,
+filtered to turn ends, in a background command so you stay idle and can answer
+questions meanwhile. A config in `STATE/watch.yaml`, with `TRANSCRIPT` the path
+from step 1:
 
 ```yaml
 quiet_timeout: 6h
