@@ -98,11 +98,12 @@ def build(
             record.topic not in latest
             or record.happened >= latest[record.topic].happened
         ):
+            latest.pop(record.topic, None)
             latest[record.topic] = record
     topics = tuple(
         Topic(slug=slug, state=_STATES.get(record.type, 'open'), latest=record)
         for slug, record in sorted(
-            latest.items(),
+            reversed(latest.items()),
             key=lambda item: item[1].happened,
             reverse=True,
         )
@@ -191,6 +192,7 @@ def to_json(snapshots: Sequence[Snapshot]) -> list[dict[str, object]]:
                 {
                     'topic': topic.slug,
                     'state': topic.state,
+                    'backfill': topic.backfill,
                     'record': topic.latest.model_dump(
                         mode='json', exclude_defaults=True
                     ),

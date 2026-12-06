@@ -125,7 +125,14 @@ def test_to_json() -> None:
         {
             'subject': 'alpha',
             'updated': '2026-12-01T12:00:00Z',
-            'topics': [{'topic': 'release_notes', 'state': 'open', 'record': _raw()}],
+            'topics': [
+                {
+                    'topic': 'release_notes',
+                    'state': 'open',
+                    'backfill': False,
+                    'record': _raw(),
+                },
+            ],
             'skipped': 0,
         },
     ]
@@ -189,3 +196,34 @@ def test_render_markdown__lists_backfilled_topics_apart() -> None:
         '\n'
         '- **past:** Past wait (needs_user, 2026-11-28 12:00Z)\n'
     )
+
+
+def test_build__ties_go_to_the_later_append() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [_raw(topic='first'), _raw(topic='second'), _raw(topic='third')],
+    )
+    assert snapshot is not None
+    assert [topic.slug for topic in snapshot.topics] == ['third', 'second', 'first']
+
+
+def test_build__a_backfilled_topic_out_of_view_is_hidden() -> None:
+    raw_records = [
+        _raw(
+            audience='private',
+            as_of='2026-11-28T12:00:00Z',
+            backfill=True,
+        ),
+    ]
+    assert _snapshot.build('alpha', raw_records, frozenset({'team'})) is None
+    snapshot = _snapshot.build('alpha', raw_records, frozenset({'private'}))
+    assert snapshot is not None
+    assert snapshot.topics[0].backfill
+    assert _snapshot.to_json([snapshot])[0]['topics'] == [
+        {
+            'topic': 'release_notes',
+            'state': 'open',
+            'backfill': True,
+            'record': raw_records[0],
+        },
+    ]

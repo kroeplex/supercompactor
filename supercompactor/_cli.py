@@ -263,9 +263,8 @@ def _make_parser() -> argparse.ArgumentParser:
         ' print the current transcript.',
     )
     _add_session_arguments(turns)
-    start = turns.add_mutually_exclusive_group()
-    start.add_argument('--after', metavar='UUID', help='the last message read')
-    start.add_argument(
+    turns.add_argument('--after', metavar='UUID', help='the last message read')
+    turns.add_argument(
         '--from',
         dest='since',
         type=_parse_time,

@@ -211,7 +211,7 @@ class GitStore:
                     )
 
     async def _sync_needs(self) -> None:
-        """Move ``NEEDS_REF`` to the latest commit with a ``needs_*`` record.
+        """Move ``NEEDS_REF`` to the latest commit with a live ``needs_*`` record.
 
         A failure is logged rather than raised, since the records it follows
         have landed; the next append tries again.

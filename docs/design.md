@@ -90,15 +90,20 @@ backfilled are listed last, apart, with their type, since they may be stale.
 - **Turns** are a condensed view of a session's transcripts after a message ID,
   which is looked up in each transcript, oldest first; the read goes on from
   there through the current one. Without a message ID, only the current
-  transcript is read, unless a time range is given. A `--- transcript <ID> ---`
+  transcript is read, unless a start time is given. A `--- transcript <ID> ---`
   line starts each transcript's part.
   - **A time range** keeps the messages within it, judged one by one, since a
     session's transcripts aren't always in time order: one moved into a
-    session can hold older messages than the one it replaced. Without a
-    message ID, it reads every transcript.
-  - **A size limit** ends the read at the last turn end once the output would
-    pass it, or after the first message if no turn end fits, and says there's
-    more.
+    session can hold older messages than the one it replaced. A start time
+    without a message ID reads every transcript.
+  - **A repeated message ID** is read once: a transcript can replay a span
+    with the same IDs, so a read skips any ID it has already seen, and a
+    cursor is always a message's first copy. A message with no offset on its
+    time is taken as UTC.
+  - **A size limit** ends the read once the next message would take the output
+    past it, cut back to the last turn end if the read has one, and says
+    there's more. The first message that prints anything is kept whatever its
+    size.
   - Each prompt, reply, tool call and tool result is a line. A reply is
     labelled `assistant`; a prompt by its origin's kind, or failing that its
     turn's: `user` for a human, `peer <name>` for another session's message,
@@ -122,7 +127,7 @@ backfilled are listed last, apart, with their type, since they may be stale.
 | `read [--since CURSOR] [--subject S]…` | Print `{"cursor", "record"}` lines. |
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
-| `claude-code turns SESSION [--after ID \| --from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
+| `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the

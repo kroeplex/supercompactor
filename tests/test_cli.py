@@ -164,6 +164,12 @@ def test_main__claude_code(run: Run, tmp_path: Path) -> None:
         '[--max-chars reached; more to read]\n'
         'next: --after u1\n'
     )
+    continued = ('--after', 'u1', *window, '--max-chars', '1')
+    assert run('claude-code', 'turns', 'local_1', *continued, *dirs) == (
+        '--- transcript b ---\n'
+        '[2026-12-01T12:00:01.000Z] assistant: Hi.\n'
+        'next: --after a1\n'
+    )
 
 
 @pytest.mark.parametrize(

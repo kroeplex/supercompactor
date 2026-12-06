@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 
@@ -45,6 +46,9 @@ class _Reader:
 
     tool_names: dict[str, str] = field(default_factory=dict)
     """Tool call IDs to tool names, to recognize a subagent's result."""
+
+    seen: set[str] = field(default_factory=set)
+    """Message IDs read so far, to read a replayed span once."""
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -159,11 +163,26 @@ def _read_all(transcripts: Sequence[Path]) -> Iterator[tuple[str, dict[str, obje
 
 
 def _parse_timestamp(value: object) -> datetime | None:
+    """A message's time; one with no offset is taken as UTC."""
     try:
         timestamp = datetime.fromisoformat(value) if isinstance(value, str) else None
     except ValueError:
         timestamp = None
+    if timestamp is not None and timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
     return timestamp
+
+
+def _is_in_range(
+    entry: dict[str, object],
+    since: datetime | None,
+    until: datetime | None,
+) -> bool:
+    """Whether a message's time is in the range, or it has none."""
+    timestamp = _parse_timestamp(entry.get('timestamp'))
+    return timestamp is None or (
+        (since is None or timestamp >= since) and (until is None or timestamp < until)
+    )
 
 
 def _ends_turn(entry: dict[str, object]) -> bool:
@@ -190,12 +209,17 @@ class _Window:
     """Where the lines stood after the last turn end, and its message."""
 
     def add(
-        self, transcript: str, uuid: str, lines: list[str], ends_turn: bool
+        self,
+        transcript: str,
+        uuid: str,
+        lines: list[str],
+        ends_turn: bool,
     ) -> bool:
         """Keep a message's lines; or, if they don't fit, end the window.
 
         A full window is cut back to its last turn end, if it has one, so a
-        window holds whole turns where it can. Its first message always fits.
+        window holds whole turns where it can. The first message that prints
+        anything always fits.
 
         Returns:
             Whether the message was kept.
@@ -209,7 +233,7 @@ class _Window:
         size = sum(len(line) + 1 for line in new)
         fits = (
             self.max_chars is None
-            or self.cursor is None
+            or not self.lines
             or self._chars + size <= self.max_chars
         )
         if fits:
@@ -238,7 +262,9 @@ def read_turns(
 
     The range filters each message by its own time, since a session's
     transcripts aren't always in time order: one moved into a session can
-    hold older messages than the one it replaced.
+    hold older messages than the one it replaced. A message whose ID the read
+    has already seen is skipped, since a transcript can replay a span with the
+    same IDs; a cursor is then always a message's first copy.
 
     Args:
         transcripts: The session's transcripts, oldest first.
@@ -259,17 +285,15 @@ def read_turns(
     scope = transcripts if after is not None or since is not None else transcripts[-1:]
     for transcript, entry in _read_all(scope):
         uuid = entry.get('uuid')
-        timestamp = _parse_timestamp(entry.get('timestamp'))
         lines = _describe(reader, entry)
-        in_range = timestamp is None or (
-            (since is None or timestamp >= since)
-            and (until is None or timestamp < until)
-        )
-        if started and isinstance(uuid, str) and in_range:
-            if not window.add(transcript, uuid, lines, _ends_turn(entry)):
+        first_copy = isinstance(uuid, str) and uuid not in reader.seen
+        if first_copy and started and _is_in_range(entry, since, until):
+            if not window.add(transcript, str(uuid), lines, _ends_turn(entry)):
                 break
-        elif not started and uuid == after:
+        elif first_copy and not started and uuid == after:
             started = True
+        if isinstance(uuid, str):
+            reader.seen.add(uuid)
     if after is not None and not started:
         raise LookupError(f'{after} is in none of the session\'s transcripts')
     return Turns(lines=window.lines, cursor=window.cursor or after, more=window.full)

@@ -303,3 +303,44 @@ def test_read_turns__windows_end_at_a_turn_end(tmp_path: Path) -> None:
     assert (rest.cursor, rest.more) == ('a2', False)
     tiny = claude_code.read_turns([transcript], max_chars=1)
     assert (tiny.cursor, tiny.more) == ('u0', True)
+
+
+def test_read_turns__a_replayed_span_is_read_once(tmp_path: Path) -> None:
+    turn = [prompt('u1', 'Question'), reply('a1', {'type': 'text', 'text': 'Answer'})]
+    later = [prompt('u2', 'Next'), reply('a2', {'type': 'text', 'text': 'Done'})]
+    transcript = write_transcript(tmp_path, 'a', [*turn, *later, *turn, *later])
+    cursors = []
+    turns = claude_code.read_turns([transcript], max_chars=120)
+    while turns.more:
+        cursors.append(turns.cursor)
+        turns = claude_code.read_turns([transcript], turns.cursor, max_chars=120)
+    cursors.append(turns.cursor)
+    assert cursors == ['a1', 'a2']
+
+
+def test_read_turns__the_first_message_that_prints_always_fits(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            {'type': 'system', 'uuid': 's0', 'timestamp': '2026-12-01T12:00:00Z'},
+            prompt('u1', 'x' * 500),
+        ],
+    )
+    turns = claude_code.read_turns([transcript], max_chars=100)
+    assert turns.lines[1].endswith('x' * 500)
+    assert (turns.cursor, turns.more) == ('u1', False)
+
+
+def test_read_turns__a_timestamp_without_an_offset_is_utc(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [_timed(prompt('u1', 'Naive'), '2026-12-01T10:00:00')],
+    )
+    turns = claude_code.read_turns(
+        [transcript],
+        since=datetime(2026, 12, 1, 9, tzinfo=UTC),
+        until=datetime(2026, 12, 1, 11, tzinfo=UTC),
+    )
+    assert turns.cursor == 'u1'
