@@ -1,0 +1,67 @@
+import json
+import pydantic
+import pytest
+from datetime import UTC
+from datetime import datetime
+from supercompactor import Record
+from tests._records import RECORD_FIELDS
+from tests._records import make_record
+
+
+def test_Record__requires_time() -> None:
+    with pytest.raises(pydantic.ValidationError, match='time'):
+        Record.model_validate(make_record().model_dump(exclude={'time'}))
+
+
+def test_Record__converts_time_to_utc() -> None:
+    record = make_record(time='2026-12-01T06:00:00-06:00')
+    assert record.time == datetime(2026, 12, 1, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    'fields',
+    [
+        pytest.param({'time': '2026-12-01T12:00:00'}, id='naive-time'),
+        pytest.param({'type': 'progress'}, id='unknown-type'),
+        pytest.param({'audience': ''}, id='empty-audience'),
+        pytest.param({'topic': 'Release Notes'}, id='topic-not-a-slug'),
+        pytest.param({'subject': '../etc'}, id='subject-not-path-safe'),
+        pytest.param(
+            {'type': 'decision', 'proposed_type': 'risk'}, id='proposed-off-summary'
+        ),
+        pytest.param({'proposed_type': 'decision'}, id='proposed-existing-type'),
+        pytest.param({'continues': 'Not A Slug'}, id='continues-not-a-slug'),
+    ],
+)
+def test_Record__rejects(fields: dict[str, object]) -> None:
+    with pytest.raises(pydantic.ValidationError):
+        make_record(**fields)
+
+
+def test_Record__requires_audience() -> None:
+    fields = make_record().model_dump()
+    del fields['audience']
+    with pytest.raises(pydantic.ValidationError, match='audience'):
+        Record.model_validate(fields)
+
+
+def test_Record__to_json__leaves_out_unset_optional_fields() -> None:
+    assert json.loads(make_record().to_json()) == RECORD_FIELDS
+
+
+def test_Record__to_json__keeps_fields_it_does_not_know() -> None:
+    record = make_record(priority='high', links=['https://example.com/1'])
+    data = json.loads(record.to_json())
+    assert data['priority'] == 'high'
+    assert data['links'] == ['https://example.com/1']
+
+
+def test_Record__source() -> None:
+    record = make_record(source={'transcript': 't1', 'first': 'u1', 'last': 'a9'})
+    assert json.loads(record.to_json())['source'] == {
+        'transcript': 't1',
+        'first': 'u1',
+        'last': 'a9',
+    }
+    with pytest.raises(pydantic.ValidationError):
+        make_record(source={'first': 'u1'})

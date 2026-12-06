@@ -1,0 +1,277 @@
+import asyncio
+import json
+import os
+import pytest
+import subprocess
+import time
+from pathlib import Path
+from supercompactor import NEEDS_REF
+from supercompactor import GitStore
+from supercompactor import StoreError
+from tests._records import make_record
+
+
+def _git(store_dir: Path, *args: str) -> str:
+    return subprocess.run(
+        ['git', '-C', str(store_dir), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+async def test_GitStore__read__empty_store(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    assert await store.read() == []
+    assert await store.subjects() == []
+    assert await store.records('alpha') == []
+
+
+async def test_GitStore__append__one_commit_per_batch(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    cursor = await store.append(
+        [make_record(), make_record(subject='beta', topic='triage')],
+    )
+    assert _git(store_dir, 'rev-parse', 'HEAD').strip() == cursor
+    assert _git(store_dir, 'log', '--format=%s').splitlines() == [
+        'alpha: summary release_notes; beta: summary triage',
+    ]
+    assert await store.subjects() == ['alpha', 'beta']
+    assert (store_dir / 'alpha' / 'log.jsonl').read_text() == (
+        make_record().to_json() + '\n'
+    )
+
+
+async def test_GitStore__read__since_a_cursor(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    first = await store.append([make_record(text='One.')])
+    second = await store.append(
+        [make_record(text='Two.'), make_record(subject='beta', text='Three.')],
+    )
+    third = await store.append([make_record(text='Four.')])
+
+    everything = await store.read()
+    assert [entry.record['text'] for entry in everything] == [
+        'One.',
+        'Two.',
+        'Three.',
+        'Four.',
+    ]
+    assert [entry.cursor for entry in everything] == [first, second, second, third]
+    assert [entry.record['text'] for entry in await store.read(first)] == [
+        'Two.',
+        'Three.',
+        'Four.',
+    ]
+    assert await store.read(third) == []
+
+
+async def test_GitStore__read__ignores_other_files(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    cursor = await store.append([make_record()])
+    (store_dir / 'README.md').write_text('notes\n')
+    _git(store_dir, 'add', 'README.md')
+    _git(store_dir, 'commit', '-q', '-m', 'Add a README')
+    assert await store.read(cursor) == []
+    assert len(await store.read()) == 1
+
+
+@pytest.mark.parametrize('records', [0, 1])
+async def test_GitStore__read__rejects_an_unknown_cursor(
+    store_dir: Path,
+    records: int,
+) -> None:
+    store = await GitStore.init(store_dir)
+    if records:
+        await store.append([make_record()])
+    with pytest.raises(StoreError, match='not a commit'):
+        await store.read('0' * 40)
+
+
+async def test_GitStore__read__rejects_a_rewritten_log(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    (store_dir / 'alpha' / 'log.jsonl').write_text(
+        make_record(text='Rewritten.').to_json() + '\n',
+    )
+    _git(store_dir, 'commit', '-q', '-am', 'Rewrite')
+    with pytest.raises(StoreError, match='append-only'):
+        await store.read()
+
+
+async def test_GitStore__append__discards_a_crashed_writer_s_partial_line(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(text='One.')])
+    with open(store_dir / 'alpha' / 'log.jsonl', 'a', encoding='utf-8') as file:
+        file.write('{"time": "2026-12-01T')
+    (store_dir / 'beta').mkdir()
+    (store_dir / 'beta' / 'log.jsonl').write_text('{"partial')
+
+    await store.append(
+        [make_record(text='Two.'), make_record(subject='beta', text='Three.')],
+    )
+
+    assert [record['text'] for record in await store.records('alpha')] == [
+        'One.',
+        'Two.',
+    ]
+    assert [record['text'] for record in await store.records('beta')] == ['Three.']
+    assert _git(store_dir, 'status', '--porcelain') == ''
+
+
+async def test_GitStore__append__concurrent_writers(store_dir: Path) -> None:
+    await GitStore.init(store_dir)
+    subjects = [f'subject{i}' for i in range(8)]
+    await asyncio.gather(
+        *(
+            GitStore(store_dir).append([make_record(subject=subject)])
+            for subject in subjects
+        ),
+    )
+    assert await GitStore(store_dir).subjects() == sorted(subjects)
+    assert len(_git(store_dir, 'log', '--format=%H').splitlines()) == len(subjects)
+
+
+async def test_GitStore__records__as_committed(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(priority='high')])
+    assert await store.records('alpha') == [
+        json.loads(make_record(priority='high').to_json()),
+    ]
+
+
+async def test_GitStore__append__moves_the_needs_ref(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    assert _git(store_dir, 'for-each-ref', NEEDS_REF) == ''
+    needs = await store.append([make_record(), make_record(type='needs_user')])
+    await store.append([make_record(text='Later.')])
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == needs
+    assert _git(store_dir, 'symbolic-ref', '--short', 'HEAD').strip() == 'main'
+
+
+@pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\x85'])
+async def test_GitStore__read__unicode_line_separators(
+    store_dir: Path,
+    separator: str,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(text=f'One{separator}two.')])
+    assert [entry.record['text'] for entry in await store.read()] == [
+        f'One{separator}two.',
+    ]
+    assert [record['text'] for record in await store.records('alpha')] == [
+        f'One{separator}two.',
+    ]
+
+
+async def test_GitStore__read__a_corrupt_line(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    (store_dir / 'alpha').mkdir()
+    (store_dir / 'alpha' / 'log.jsonl').write_text('{"not json\n')
+    _git(store_dir, 'add', '.')
+    _git(store_dir, 'commit', '-q', '-m', 'Corrupt')
+    with pytest.raises(StoreError, match="isn't JSON"):
+        await store.read()
+    with pytest.raises(StoreError, match="isn't JSON"):
+        await store.records('alpha')
+
+
+async def test_GitStore__append__not_a_store_inside_another_repo(
+    tmp_path: Path,
+) -> None:
+    _git(tmp_path, 'init', '-q')
+    with pytest.raises(StoreError, match='not a store'):
+        await GitStore(tmp_path / 'store').append([make_record()])
+    assert _git(tmp_path, 'status', '--porcelain', '--untracked-files=all') == ''
+
+
+async def test_GitStore__append__ignores_git_dir_in_the_environment(
+    tmp_path: Path,
+    store_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = tmp_path / 'other'
+    other.mkdir()
+    _git(other, 'init', '-q')
+    store = await GitStore.init(store_dir)
+    monkeypatch.setenv('GIT_DIR', str(other / '.git'))
+    monkeypatch.setenv('GIT_WORK_TREE', str(other))
+    await store.append([make_record(type='needs_user')])
+    monkeypatch.delenv('GIT_DIR')
+    monkeypatch.delenv('GIT_WORK_TREE')
+    assert _git(other, 'for-each-ref') == ''
+    assert len(await store.read()) == 1
+
+
+async def test_GitStore__despite_the_user_s_git_config(
+    tmp_path: Path,
+    store_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    excludes = tmp_path / 'excludes'
+    excludes.write_text('alpha/\n')
+    settings = {'log.showRoot': 'false', 'core.excludesFile': str(excludes)}
+    monkeypatch.setenv('GIT_CONFIG_COUNT', str(len(settings)))
+    for i, (key, value) in enumerate(settings.items()):
+        monkeypatch.setenv(f'GIT_CONFIG_KEY_{i}', key)
+        monkeypatch.setenv(f'GIT_CONFIG_VALUE_{i}', value)
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(text='One.')])
+    with open(store_dir / 'alpha' / 'log.jsonl', 'a', encoding='utf-8') as file:
+        file.write('{"partial')
+    await store.append([make_record(text='Two.')])
+    assert [entry.record['text'] for entry in await store.read()] == ['One.', 'Two.']
+
+
+async def test_GitStore__append__refuses_a_log_without_a_final_newline(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    (store_dir / 'alpha').mkdir()
+    (store_dir / 'alpha' / 'log.jsonl').write_text(make_record().to_json())
+    _git(store_dir, 'add', '.')
+    _git(store_dir, 'commit', '-q', '-m', 'No newline')
+    with pytest.raises(StoreError, match='newline'):
+        await store.append([make_record()])
+    assert len(await store.read()) == 1
+
+
+async def test_GitStore__append__clears_a_dead_writer_s_index_lock(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    index_lock = store_dir / '.git' / 'index.lock'
+    index_lock.touch()
+    old = time.time() - 120
+    os.utime(index_lock, (old, old))
+    await store.append([make_record()])
+    assert not index_lock.exists()
+
+
+async def test_GitStore__append__survives_a_stale_needs_lock(
+    store_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = await GitStore.init(store_dir)
+    first = await store.append([make_record(type='needs_user')])
+    needs_lock = store_dir / '.git' / 'refs' / 'heads' / 'needs.lock'
+    needs_lock.touch()
+    await store.append([make_record(text='Routine.')])
+    second = await store.append([make_record(type='needs_user', text='Again.')])
+    assert len(await store.read()) == 3
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == first
+    assert 'not moved' in caplog.text
+    needs_lock.unlink()
+    await store.append([make_record(text='Later.')])
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == second
+
+
+async def test_GitStore__append__heals_the_needs_ref(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    needs = await store.append([make_record(type='needs_user')])
+    _git(store_dir, 'update-ref', '-d', NEEDS_REF)
+    await store.append([make_record(text='Later.')])
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == needs

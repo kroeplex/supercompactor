@@ -20,8 +20,54 @@ and readers sum the stream (Σ) into each session's current state.
 
 ## Status
 
-Early. The design is proposal [0001](docs/issues/0001.md); the package is a
-skeleton.
+Early. The stream, the git driver, the Claude Code adapter and a summarizer
+brief are built; the reconciler isn't yet. The design is proposal
+[0001](docs/issues/0001.md), and what's built is described in
+[the design doc](docs/design.md).
+
+## Quick start
+
+Requires Python 3.14 and git.
+
+```console
+$ pip install git+https://github.com/kroeplex/supercompactor.git
+$ supercompactor init ~/fleet
+$ export SUPERCOMPACTOR_STORE=~/fleet
+
+$ supercompactor append --subject docs <<'EOF'
+{"type": "needs_user", "topic": "release_notes", "title": "Release notes for 2.0", "text": "Asked whether the migration steps go in the notes or the upgrade guide.", "audience": "team"}
+EOF
+3f1c0a9e5b…
+
+$ supercompactor read --since 1d2e…
+{"cursor": "3f1c0a9e5b…", "record": {"time": "2026-12-01T14:20:45Z", "subject": "docs", "type": "needs_user", …}}
+
+$ supercompactor snapshot
+# docs
+
+Updated 2026-12-01 14:20Z
+
+## Needs the user
+
+### release_notes: Release notes for 2.0
+…
+```
+
+A summarizer is a Claude Code session given the
+[summarizer brief](docs/summarizer.md). It finds its subject's transcript and
+reads it with the adapter:
+
+```console
+$ supercompactor claude-code transcript local_1234…
+/Users/me/.claude/projects/-Users-me-src-app/5f0e….jsonl
+$ supercompactor claude-code turns local_1234… --after 8c1d…
+--- transcript 5f0e… ---
+[2026-12-01T14:19:02.113Z] user: Can you draft the 2.0 release notes?
+[2026-12-01T14:19:05.870Z] assistant: Drafting them from the merged PRs.
+  → Bash {"command": "gh pr list --state merged --limit 50"}
+…
+next: --after 0b7a…
+```
 
 ## Pieces
 
