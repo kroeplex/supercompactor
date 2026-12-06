@@ -13,7 +13,7 @@ as written.
 | `STORE` | The stream's path. |
 | `AUDIENCE` | The audience labels, and which places are private. |
 | `ORCHESTRATOR` | The session whose questions you answer. |
-| `STATE` | A directory of your own, for your botwatch config and state. |
+| `STATE` | A directory of your own, for your botwatch config, state and cursor. |
 
 ---
 
@@ -29,17 +29,14 @@ observe; you don't take part.
    If it differs from the one you watch, re-arm your wait (below) on the new
    one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
-   CURSOR`, with the cursor from the `next:` line of your last read. A
-   `--- transcript ID ---` line names the transcript the lines after it come
-   from.
+   CURSOR`, with the cursor in `STATE/cursor`. A `--- transcript ID ---` line
+   names the transcript the lines after it come from. With no cursor yet, or
+   one `turns` can't find, read the recent past only: `supercompactor
+   claude-code turns SESSION | tail -n 300`.
 3. **Write records** for what changed, if anything (below).
-4. **Wait again,** and end your turn.
-
-**On your first wake,** or if you've lost the cursor, see what's recorded
-already with `supercompactor snapshot --store STORE --subject SUBJECT`. Take
-the cursor from the `source.last` of your latest record, the last line of
-`supercompactor read --store STORE --subject SUBJECT`. With none, read the
-recent past only: `supercompactor claude-code turns SESSION | tail -n 300`.
+4. **Save the cursor** from the `next:` line to `STATE/cursor`, after the
+   records, so a wake cut short is read again.
+5. **Wait again,** and end your turn.
 
 Nothing new worth a record is the common case: write nothing, and say nothing
 beyond a word.
@@ -62,7 +59,7 @@ sources:
     delay: 2m
 ```
 
-Run `botwatch --config STATE/watch.yaml --state STATE/state.yaml` in the
+Run `botwatch run --config STATE/watch.yaml --state STATE/state.yaml` in the
 background. When it exits, do a wake, then run it again with `--ack SEQ`, the
 `seq` of the last line it printed. An exit with no output is a quiet timeout:
 just wait again.
