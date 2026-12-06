@@ -13,7 +13,7 @@ as written.
 | `STORE` | The stream's path. |
 | `AUDIENCE` | The audience labels, and which places are private. |
 | `ORCHESTRATOR` | The session whose questions you answer. |
-| `STATE` | A directory of your own, for your botwatch config and state. |
+| `STATE` | A directory of your own, for your botwatch config and state and your cursor. |
 
 ---
 
@@ -29,17 +29,16 @@ observe; you don't take part.
    If it differs from the one you watch, re-arm your wait (below) on the new
    one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
-   CURSOR`, with the cursor from the `next:` line of your last read. A
-   `--- transcript ID ---` line names the transcript the lines after it come
-   from.
+   CURSOR`, with the cursor in `STATE/cursor`, then save the `next:` line's
+   cursor there. A `--- transcript ID ---` line names the transcript the lines
+   after it come from.
 3. **Write records** for what changed, if anything (below).
 4. **Wait again,** and end your turn.
 
-**On your first wake,** or if you've lost the cursor, see what's recorded
-already with `supercompactor snapshot --store STORE --subject SUBJECT`. Take
-the cursor from the `source.last` of your latest record, the last line of
-`supercompactor read --store STORE --subject SUBJECT`. With none, read the
-recent past only: `supercompactor claude-code turns SESSION | tail -n 300`.
+**On your first wake,** see what's recorded already with `supercompactor
+snapshot --store STORE --subject SUBJECT`. With no `STATE/cursor` yet, read
+the recent past only, `supercompactor claude-code turns SESSION | tail -n 300`,
+and save its `next:` cursor.
 
 Nothing new worth a record is the common case: write nothing, and say nothing
 beyond a word.
