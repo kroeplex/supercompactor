@@ -7,16 +7,16 @@ needs a rough picture of who is on what. Reading every transcript is too much,
 and being woken at the end of every turn of every session is worse: most wakes
 carry nothing, and each one re-reads the orchestrator's whole context.
 
-supercompactor gives each watched session a *summarizer*: a session on a small
-model that follows the transcript and writes short, typed records about it, such
-as "decided X", "waiting on the user", "this topic is done". The watched
-sessions are never touched. The orchestrator reads the records since its last
-cursor, gets woken only for the ones that need it, and leaves the rest for when
-it chooses to look.
+supercompactor gives each watched session a *summarizer*: a session on a
+smaller model that follows the transcript and writes short, typed records about
+it, such as "decided X", "waiting on the user", "this topic is done". The
+watched sessions are left untouched. The orchestrator reads the records since
+its last cursor, gets woken only for the ones that need it, and leaves the rest
+for when it chooses to look.
 
 Like a delta-sigma converter, which encodes a signal as a stream of small
 changes and recovers it by summing them, each summarizer (σ) emits records (δ),
-and the stream (Σ) sums them into each session's current state.
+and readers sum the stream (Σ) into each session's current state.
 
 ## Status
 
