@@ -8,10 +8,9 @@ from tests._records import RECORD_FIELDS
 from tests._records import make_record
 
 
-def test_Record__defaults_time_to_now() -> None:
-    before = datetime.now(UTC)
-    record = Record.model_validate(make_record().model_dump(exclude={'time'}))
-    assert before <= record.time <= datetime.now(UTC)
+def test_Record__requires_time() -> None:
+    with pytest.raises(pydantic.ValidationError, match='time'):
+        Record.model_validate(make_record().model_dump(exclude={'time'}))
 
 
 def test_Record__converts_time_to_utc() -> None:

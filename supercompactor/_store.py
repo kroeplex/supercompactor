@@ -1,6 +1,6 @@
 """The stream's interface, which every driver implements."""
 
-from ._record import Record
+from . import _record
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -28,7 +28,7 @@ class Store(Protocol):
     back.
     """
 
-    async def append(self, records: Sequence[Record]) -> str:
+    async def append(self, records: Sequence[_record.Record]) -> str:
         """Append records as one batch, and return the cursor after it."""
         ...
 

@@ -1,10 +1,11 @@
-"""Resolving a Claude Code session to its transcript.
+"""Resolving a Claude Code session to its transcripts.
 
 The desktop app keeps one JSON record per session, ``<session ID>.json``, two
 directories deep under its ``claude-code-sessions`` directory. A record's
 ``cliSessionId`` names the session's current transcript, and
 ``priorCliSessionIds`` the ones before it. A transcript is ``<ID>.jsonl`` in a
-per-directory folder under ``~/.claude/projects``.
+per-directory folder under ``~/.claude/projects``. Neither is a documented
+contract, so this reads only the fields it needs.
 """
 
 import os
@@ -15,11 +16,22 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-_SESSION_ID = re.compile(r'^[A-Za-z0-9_-]+$')
+_ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]+$')
 """A session or transcript ID, which is also used in a glob, so no wildcards."""
 
 
-def default_sessions_dir() -> Path:
+def check_id(value: str) -> str:
+    """``value``, if it's a session or transcript ID.
+
+    Raises:
+        ValueError: It isn't.
+    """
+    if not _ID_PATTERN.match(value):
+        raise ValueError(f'not a session ID: {value!r}')
+    return value
+
+
+def find_sessions_dir() -> Path:
     """Where the desktop app keeps its session records on this platform."""
     if sys.platform == 'darwin':
         base = Path.home() / 'Library' / 'Application Support'
@@ -30,7 +42,7 @@ def default_sessions_dir() -> Path:
     return base / 'Claude' / 'claude-code-sessions'
 
 
-def default_projects_dir() -> Path:
+def find_projects_dir() -> Path:
     """Where Claude Code keeps transcripts: ``$CLAUDE_CONFIG_DIR/projects``."""
     config_dir = os.environ.get('CLAUDE_CONFIG_DIR')
     return (Path(config_dir) if config_dir else Path.home() / '.claude') / 'projects'
@@ -73,27 +85,32 @@ class SessionRecord(pydantic.BaseModel):
     spawned_from: SpawnedFrom | None = None
 
 
-def _check_id(value: str) -> str:
-    if not _SESSION_ID.match(value):
-        raise ValueError(f'not a session ID: {value!r}')
-    return value
-
-
-def _latest(paths: Sequence[Path]) -> Path:
+def _pick_latest(paths: Sequence[Path]) -> Path:
     return max(paths, key=lambda path: path.stat().st_mtime)
 
 
+def _read_record(path: Path) -> SessionRecord | None:
+    """A session record, or None if it can't be read as one."""
+    try:
+        record = SessionRecord.model_validate_json(path.read_bytes())
+    except OSError, pydantic.ValidationError:
+        record = None
+    return record
+
+
 def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRecord:
-    """A session's current record.
+    """A session's current record: the most recently active, if there are several.
 
     Raises:
-        LookupError: No record has that ID.
+        LookupError: No readable record has that ID.
     """
-    pattern = f'*/*/{_check_id(session_id)}.json'
-    paths = sorted((sessions_dir or default_sessions_dir()).glob(pattern))
-    if not paths:
-        raise LookupError(f'no session record for {session_id}')
-    records = [SessionRecord.model_validate_json(path.read_bytes()) for path in paths]
+    pattern = f'*/*/{check_id(session_id)}.json'
+    paths = sorted((sessions_dir or find_sessions_dir()).glob(pattern))
+    records = [record for record in map(_read_record, paths) if record is not None]
+    if not records:
+        raise LookupError(
+            f'no readable session record for {session_id} ({len(paths)} found)',
+        )
     return max(records, key=lambda record: record.last_activity_at or 0)
 
 
@@ -103,14 +120,14 @@ def find_transcript(cli_session_id: str, projects_dir: Path | None = None) -> Pa
     Raises:
         LookupError: No transcript has that ID.
     """
-    pattern = f'*/{_check_id(cli_session_id)}.jsonl'
-    paths = list((projects_dir or default_projects_dir()).glob(pattern))
+    pattern = f'*/{check_id(cli_session_id)}.jsonl'
+    paths = list((projects_dir or find_projects_dir()).glob(pattern))
     if not paths:
         raise LookupError(f'no transcript {cli_session_id}')
-    return _latest(paths)
+    return _pick_latest(paths)
 
 
-def session_transcripts(
+def list_transcripts(
     session: SessionRecord,
     projects_dir: Path | None = None,
 ) -> list[Path]:
@@ -121,10 +138,10 @@ def session_transcripts(
     """
     if session.cli_session_id is None:
         raise LookupError(f'session {session.session_id} has no transcript yet')
-    prior: list[Path] = []
-    for cli_session_id in session.prior_cli_session_ids or ():
-        try:
-            prior.append(find_transcript(cli_session_id, projects_dir))
-        except LookupError:
-            pass
+    projects_dir = projects_dir or find_projects_dir()
+    prior = [
+        path
+        for cli_session_id in session.prior_cli_session_ids or ()
+        for path in projects_dir.glob(f'*/{check_id(cli_session_id)}.jsonl')
+    ]
     return [*prior, find_transcript(session.cli_session_id, projects_dir)]

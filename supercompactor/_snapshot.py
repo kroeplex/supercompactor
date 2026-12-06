@@ -3,11 +3,14 @@
 The latest record on a topic wins. A topic whose latest record is ``needs_user``
 needs the user until a later record on it says otherwise, and one whose latest
 record is ``topic_dormant`` is parked until another arrives.
+
+A view limited to some audiences shows a topic only while its latest record is
+in one of them, so neither a record's content nor the state it set reaches a
+broader view than its own.
 """
 
 import pydantic
-from ._record import RECORD_TYPES
-from ._record import Record
+from . import _record
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,7 +38,7 @@ _HEADINGS: dict[TopicState, str] = {
 class Topic:
     slug: str
     state: TopicState
-    latest: Record
+    latest: _record.Record
     """The latest record on the topic, which decides its state."""
 
 
@@ -52,11 +55,11 @@ class Snapshot:
     """Records left out for an unknown type, or failing validation."""
 
 
-def _parse(raw: dict[str, object]) -> Record | None:
+def _parse(raw: dict[str, object]) -> _record.Record | None:
     record = None
-    if raw.get('type') in RECORD_TYPES:
+    if raw.get('type') in _record.RECORD_TYPES:
         try:
-            record = Record.model_validate(raw)
+            record = _record.Record.model_validate(raw)
         except pydantic.ValidationError:
             pass
     return record
@@ -70,23 +73,25 @@ def build(
     """A subject's snapshot from its records, in append order.
 
     Args:
-        audiences: If given, only records whose audience is one of these count.
+        audiences: If given, only topics whose latest record is for one of these
+            audiences are shown.
 
     Returns:
-        None if no record counts.
+        None if no topic is shown.
     """
-    latest: dict[str, Record] = {}
+    latest: dict[str, _record.Record] = {}
     skipped = 0
     for raw in raw_records:
         record = _parse(raw)
         if record is None:
             skipped += 1
-        elif audiences is None or record.audience in audiences:
+        else:
             latest.pop(record.topic, None)
             latest[record.topic] = record
     topics = tuple(
         Topic(slug=slug, state=_STATES.get(record.type, 'open'), latest=record)
         for slug, record in reversed(latest.items())
+        if audiences is None or record.audience in audiences
     )
     return (
         Snapshot(

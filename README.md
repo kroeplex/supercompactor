@@ -61,6 +61,7 @@ reads it with the adapter:
 $ supercompactor claude-code transcript local_1234…
 /Users/me/.claude/projects/-Users-me-src-app/5f0e….jsonl
 $ supercompactor claude-code turns local_1234… --after 8c1d…
+--- transcript 5f0e… ---
 [2026-12-01T14:19:02.113Z] user: Can you draft the 2.0 release notes?
 [2026-12-01T14:19:05.870Z] assistant: Drafting them from the merged PRs.
   → Bash {"command": "gh pr list --state merged --limit 50"}

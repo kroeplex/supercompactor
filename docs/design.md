@@ -10,7 +10,7 @@ A record (`supercompactor.Record`) is one JSON object:
 
 | Field | |
 | --- | --- |
-| `time` | UTC, to the second, such as `2026-12-01T14:02:10Z`. Defaults to now. |
+| `time` | UTC, to the second, such as `2026-12-01T14:02:10Z`. `append` fills in now. |
 | `subject` | Letters, digits, `_` and `-`, up to 64; it names a directory. |
 | `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator` or `topic_dormant`. |
 | `topic` | A snake_case slug, up to 64. |
@@ -35,17 +35,25 @@ one subject's `records`. A cursor is opaque to readers.
 `GitStore` keeps the stream in a local git repo:
 - **Layout:** `<subject>/log.jsonl`, one record per line. Other files in the
   repo are ignored.
-- **Append:** one commit per batch, whose subject line lists each record as
-  `<subject>: <type> <topic>`, separated by `; `. A batch with a `needs_*`
-  record also moves `refs/heads/needs` to its commit.
+- **Isolation:** git runs on the store's own `.git` and work tree, ignoring any
+  enclosing repo and the environment variables that would point it elsewhere. A
+  path without a `.git` directory isn't a store.
+- **Append:** one commit per batch, whose message lists each record as
+  `<subject>: <type> <topic>`, separated by `; `. After each commit,
+  `refs/heads/needs` moves to the latest commit whose message has a `needs_*`
+  record, so a crash between the commit and the move heals at the next append.
+  A log whose committed content doesn't end in a newline is refused.
 - **Concurrency:** appends hold an `flock` on `supercompactor.lock` in the git
-  directory from writing to committing, so writers wait for each other. A
-  writer first undoes any uncommitted change to the logs it writes, which can
-  only be a crashed writer's.
+  directory from writing to committing, so writers wait for each other.
+- **Recovery,** under the lock: an `index.lock` older than a minute is taken to
+  be a dead writer's and removed, and uncommitted changes to the logs being
+  written, such as a partial line, are undone.
 - **Read:** the cursor is a commit. Reading after it lists the lines each later
-  commit added to a log, in commit order. A cursor that isn't in `HEAD`'s
-  history, or a commit that removed a line, is an error.
-- **Commits** skip hooks and signing, since nobody is there to answer a prompt.
+  commit added to a log, in commit order, splitting on `\n` only. A cursor that
+  isn't in `HEAD`'s history, a commit that removed a line, or a line that isn't
+  a JSON object is an error.
+- **Commits** skip hooks and signing, since nobody is there to answer a prompt,
+  and logs are added even if an excludes pattern matches them.
 
 ## Snapshots
 
@@ -53,7 +61,8 @@ A subject's snapshot is built from its records. The latest record on a topic
 decides the topic's state: `needs_user`, `needs_orchestrator`, `dormant` (from
 `topic_dormant`), or `open` for any other type. Records of an unknown type, or
 that fail validation, are skipped and counted. A list of audience labels limits
-the snapshot to records with one of them.
+the snapshot to topics whose latest record has one of them, so neither a
+record's content nor the state it set reaches a broader view.
 
 Markdown renders topics needing the user first, then the orchestrator, then
 open ones, in full, and dormant ones as a list.
@@ -64,17 +73,25 @@ open ones, in full, and dormant ones as a list.
 - **Session records** are found as `*/*/<session ID>.json` under the desktop
   app's `claude-code-sessions` directory (on macOS, in `~/Library/Application
   Support/Claude`). If there's more than one, such as after an account switch,
-  the one with the latest `lastActivityAt` wins.
+  the one with the latest `lastActivityAt` wins; one that can't be parsed is
+  skipped.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
   exist, then its `cliSessionId`.
-- **Turns** are a condensed view of a transcript after a message ID: the main
-  thread's prompts, replies, tool calls and tool results, one line each,
-  labelled by who spoke (the user, or another session for a peer message).
-  Prompts and replies are cut to 4,000 characters, and tool inputs and results
-  to 300. Thinking and subagents' own messages are left out, and so is a last
-  line still being written. The cursor is the last message ID read.
+- **Turns** are a condensed view of a session's transcripts after a message ID,
+  which is looked up in each transcript, oldest first; the read goes on from
+  there through the current one. Without a message ID, only the current
+  transcript is read. A `--- transcript <ID> ---` line starts each
+  transcript's part.
+  - Each prompt, reply, tool call and tool result is a line, labelled `user`,
+    `peer <name>` for another session's message, `compacted` for a compaction
+    summary, or `assistant`.
+  - `<system-reminder>` text, other meta prompts, thinking, subagents' own
+    messages and a last line still being written are left out.
+  - Prompts, replies and subagents' results are cut to 4,000 characters, and
+    other tool inputs and results to 300.
+  - The cursor is the last message ID read.
 
 ## The command
 
@@ -90,5 +107,5 @@ open ones, in full, and dormant ones as a list.
 | `claude-code turns SESSION [--after ID]` | Print the condensed turns, then `next: --after ID`. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`. Exit status 2 means
-a bad command line or input, and 1 that the store or a session couldn't do
-what was asked.
+a bad command line or input on stdin, and 1 that the store, a session or the
+file system couldn't do what was asked.

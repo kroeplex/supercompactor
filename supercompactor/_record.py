@@ -65,7 +65,7 @@ class Record(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra='allow', frozen=True)
 
     time: Annotated[datetime, pydantic.AfterValidator(_to_utc)]
-    """When the summarizer wrote it; now, if left out."""
+    """When the summarizer wrote it."""
 
     subject: SubjectId
     type: RecordType
@@ -95,13 +95,6 @@ class Record(pydantic.BaseModel):
 
     proposed_type: _Text | None = None
     """On a ``summary``, the type the summarizer would have used had it existed."""
-
-    @pydantic.model_validator(mode='before')
-    @classmethod
-    def _default_time(cls, data: object) -> object:
-        if isinstance(data, dict) and 'time' not in data:
-            data = {**data, 'time': datetime.now(UTC)}
-        return data
 
     @pydantic.model_validator(mode='after')
     def _check_proposed_type(self) -> Self:

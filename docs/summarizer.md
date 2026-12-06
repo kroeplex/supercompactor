@@ -10,7 +10,7 @@ as written.
 | --- | --- |
 | `SUBJECT` | The subject's ID, which names its records. |
 | `SESSION` | The subject's Claude Code session ID. |
-| `STORE` | The stream's path. Export it as `$SUPERCOMPACTOR_STORE`. |
+| `STORE` | The stream's path. |
 | `AUDIENCE` | The audience labels, and which places are private. |
 | `ORCHESTRATOR` | The session whose questions you answer. |
 | `STATE` | A directory of your own, for your botwatch config and state. |
@@ -29,14 +29,17 @@ observe; you don't take part.
    If it differs from the one you watch, re-arm your wait (below) on the new
    one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
-   CURSOR`, with the cursor from the `next:` line of your last read. On your
-   first wake, or if you've lost the cursor, take the `source.last` of your
-   latest record (`supercompactor read --subject SUBJECT | tail -1`), or read
-   without `--after` and skim.
-3. **Write records** for what changed, if anything (below):
-   `supercompactor append --subject SUBJECT`, with one JSON object per line on
-   stdin.
+   CURSOR`, with the cursor from the `next:` line of your last read. A
+   `--- transcript ID ---` line names the transcript the lines after it come
+   from.
+3. **Write records** for what changed, if anything (below).
 4. **Wait again,** and end your turn.
+
+**On your first wake,** or if you've lost the cursor, see what's recorded
+already with `supercompactor snapshot --store STORE --subject SUBJECT`. Take
+the cursor from the `source.last` of your latest record, the last line of
+`supercompactor read --store STORE --subject SUBJECT`. With none, read the
+recent past only: `supercompactor claude-code turns SESSION | tail -n 300`.
 
 Nothing new worth a record is the common case: write nothing, and say nothing
 beyond a word.
@@ -69,6 +72,14 @@ just wait again.
 {"type": "summary", "topic": "release_notes", "title": "Release notes for 2.0", "text": "Drafted the notes from the merged PRs; two entries still need wording.", "audience": "team", "links": ["https://example.com/pulls/412"], "source": {"transcript": "TRANSCRIPT_ID", "first": "UUID", "last": "UUID"}}
 ```
 
+Append with a quoted heredoc, so nothing in a record's text reaches the shell:
+
+```bash
+supercompactor append --store STORE --subject SUBJECT <<'EOF'
+{"type": "summary", …}
+EOF
+```
+
 `append` fills in `time`, and `subject` from `--subject`.
 
 **Types.** Use these; don't invent one.
@@ -88,8 +99,8 @@ write further records on that topic with the same `needs_*` type, and once the
 wait ends, the next record on the topic clears it.
 
 **Topics.** A topic is one effort, named by a short snake_case slug such as
-`release_notes`. Reuse your slugs, which `supercompactor snapshot --subject
-SUBJECT` lists. Start a new one for a new effort, with `continues` naming the
+`release_notes`. Reuse your slugs, which `supercompactor snapshot --store STORE
+--subject SUBJECT` lists. Start a new one for a new effort, with `continues` naming the
 old slug if it grew out of one. Keep `title` current as the topic evolves.
 
 **Text.** One to four sentences: what changed, and what's next. Be concrete:

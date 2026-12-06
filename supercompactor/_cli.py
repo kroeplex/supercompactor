@@ -8,12 +8,14 @@ import pydantic
 import pydantic_core
 import sys
 from . import __version__
+from . import _git_store
+from . import _record
 from . import _snapshot
 from . import _store
 from . import claude_code
-from ._git_store import GitStore
-from ._record import Record
 from collections.abc import Sequence
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 from typing import TextIO
@@ -32,17 +34,19 @@ def _fail(message: str, status: int = _USAGE_ERROR) -> NoReturn:
     raise SystemExit(status)
 
 
-def _store_path(args: argparse.Namespace) -> Path:
+def _get_store(args: argparse.Namespace) -> _git_store.GitStore:
     path: Path | None = args.store
     if path is None:
         variable = os.environ.get(_STORE_VARIABLE)
         if not variable:
             _fail(f'no store: pass --store or set ${_STORE_VARIABLE}')
         path = Path(variable)
-    return path
+    return _git_store.GitStore(path)
 
 
-def _parse_records(stdin: TextIO, subject: str | None) -> list[Record]:
+def _parse_records(stdin: TextIO, subject: str | None) -> list[_record.Record]:
+    """Records from JSON lines, each given the current time if it has none."""
+    now = datetime.now(UTC)
     records = []
     for number, line in enumerate(stdin, start=1):
         if line.strip():
@@ -50,11 +54,12 @@ def _parse_records(stdin: TextIO, subject: str | None) -> list[Record]:
                 data = json.loads(line)
                 if not isinstance(data, dict):
                     raise ValueError('not a JSON object')
+                data.setdefault('time', now)
                 if subject is not None:
                     data.setdefault('subject', subject)
                     if data['subject'] != subject:
                         raise ValueError(f'subject is not {subject!r}')
-                records.append(Record.model_validate(data))
+                records.append(_record.Record.model_validate(data))
             except pydantic.ValidationError as error:
                 _fail(f'line {number}: {_describe_errors(error)}')
             except ValueError as error:
@@ -74,25 +79,25 @@ def _describe_errors(error: pydantic.ValidationError) -> str:
 
 
 async def _init(args: argparse.Namespace) -> None:
-    await GitStore.init(args.store_dir)
+    await _git_store.GitStore.init(args.store_dir)
 
 
 async def _append(args: argparse.Namespace) -> None:
     records = _parse_records(sys.stdin, args.subject)
     if not records:
         _fail('no records on stdin')
-    print(await GitStore(_store_path(args)).append(records))
+    print(await _get_store(args).append(records))
 
 
 async def _read(args: argparse.Namespace) -> None:
     subjects = set(args.subject or ())
-    for entry in await GitStore(_store_path(args)).read(args.since):
+    for entry in await _get_store(args).read(args.since):
         if not subjects or entry.record.get('subject') in subjects:
             print(json.dumps({'cursor': entry.cursor, 'record': entry.record}))
 
 
 async def _snapshot_command(args: argparse.Namespace) -> None:
-    store = GitStore(_store_path(args))
+    store = _get_store(args)
     audiences = frozenset(args.audience) if args.audience else None
     snapshots = []
     for subject in args.subject or await store.subjects():
@@ -107,15 +112,15 @@ async def _snapshot_command(args: argparse.Namespace) -> None:
 
 async def _transcript(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
-    paths = claude_code.session_transcripts(session, args.projects_dir)
+    paths = claude_code.list_transcripts(session, args.projects_dir)
     for path in paths if args.all else paths[-1:]:
         print(path)
 
 
 async def _turns(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
-    transcript = claude_code.session_transcripts(session, args.projects_dir)[-1]
-    turns = claude_code.read_turns(transcript, args.after)
+    transcripts = claude_code.list_transcripts(session, args.projects_dir)
+    turns = claude_code.read_turns(transcripts, args.after)
     for line in turns.lines:
         print(line)
     if turns.cursor is not None:
@@ -130,18 +135,30 @@ def _add_store_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _parse_session_id(text: str) -> str:
+    try:
+        session_id = claude_code.check_id(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return session_id
+
+
 def _add_session_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('session_id', help='the desktop session\'s ID')
+    parser.add_argument(
+        'session_id',
+        type=_parse_session_id,
+        help='the desktop session\'s ID',
+    )
     parser.add_argument(
         '--sessions-dir',
         type=Path,
         help='the desktop app\'s session records'
-        f' (default: {claude_code.default_sessions_dir()})',
+        f' (default: {claude_code.find_sessions_dir()})',
     )
     parser.add_argument(
         '--projects-dir',
         type=Path,
-        help=f'Claude Code\'s transcripts (default: {claude_code.default_projects_dir()})',
+        help=f'Claude Code\'s transcripts (default: {claude_code.find_projects_dir()})',
     )
 
 
@@ -227,7 +244,5 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = _make_parser().parse_args(argv)
     try:
         asyncio.run(args.run(args))
-    except (_store.StoreError, LookupError) as error:
+    except (_store.StoreError, LookupError, OSError) as error:
         _fail(str(error), _FAILURE)
-    except ValueError as error:
-        _fail(str(error))

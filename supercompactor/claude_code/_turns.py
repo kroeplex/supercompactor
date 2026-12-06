@@ -1,22 +1,31 @@
-"""A condensed, readable view of a transcript, for a summarizer to read.
+"""A condensed, readable view of a session's transcripts, for a summarizer.
 
 A transcript is JSON lines, one per message or event. This keeps the main
 thread's prompts, replies and tool calls, shortens tool inputs and results, and
-drops thinking and subagents' own messages; a subagent's result still shows as
-its tool call's result. The format isn't a documented contract, so what this
-reads is kept to a few fields.
+drops thinking, subagents' own messages and text the harness injects; a
+subagent's result still shows as its tool call's result. The format isn't a
+documented contract, so what this reads is kept to a few fields.
 """
 
 import json
+import re
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 TEXT_CHARS = 4000
-"""Prompts and replies are cut to this many characters."""
+"""Prompts, replies and subagents' results are cut to this many characters."""
 
 TOOL_CHARS = 300
-"""Tool inputs and results are cut to this many characters."""
+"""Tool inputs and other tool results are cut to this many characters."""
+
+_SUBAGENT_TOOLS = frozenset({'Agent', 'Task'})
+"""Tools whose result is a subagent's report, read like a reply."""
+
+_HARNESS_TEXT = re.compile(r'<system-reminder>.*?</system-reminder>', re.DOTALL)
+"""Text the harness adds to a prompt, which isn't anyone's words."""
 
 
 @dataclass(frozen=True)
@@ -24,6 +33,14 @@ class Turns:
     lines: list[str]
     cursor: str | None
     """The last message read, to pass as ``after`` next time; None if none was."""
+
+
+@dataclass
+class _Reader:
+    """What a read has seen so far, across a session's transcripts."""
+
+    tool_names: dict[str, str] = field(default_factory=dict)
+    """Tool call IDs to tool names, to recognize a subagent's result."""
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -43,44 +60,65 @@ def _flatten(content: object) -> str:
         )
     else:
         text = ''
-    return text
+    return _HARNESS_TEXT.sub('', text)
 
 
-def _describe_prompt(entry: dict[str, object], content: object) -> Iterator[str]:
+def _name_speaker(entry: dict[str, object]) -> str | None:
+    """Who a prompt is from, or None for one the harness made up."""
     origin = entry.get('origin')
     kind = origin.get('kind') if isinstance(origin, dict) else None
-    speaker = kind if isinstance(kind, str) and kind != 'human' else 'user'
+    if entry.get('isCompactSummary'):
+        speaker: str | None = 'compacted'
+    elif kind == 'peer' and isinstance(origin, dict):
+        sender = origin.get('name') or origin.get('from') or ''
+        speaker = f'peer {sender}'.strip()
+    elif entry.get('isMeta'):
+        speaker = None
+    else:
+        speaker = 'user'
+    return speaker
+
+
+def _describe_prompt(
+    reader: _Reader,
+    entry: dict[str, object],
+    content: object,
+) -> Iterator[str]:
+    speaker = _name_speaker(entry)
     blocks = content if isinstance(content, list) else [content]
-    for block in blocks:
+    for block in blocks if speaker is not None else []:
         if isinstance(block, dict) and block.get('type') == 'tool_result':
+            tool = reader.tool_names.get(str(block.get('tool_use_id')))
+            limit = TEXT_CHARS if tool in _SUBAGENT_TOOLS else TOOL_CHARS
             result = _flatten(block.get('content'))
-            yield f'  ← {_shorten(result, TOOL_CHARS)}'
+            yield f'  ← {_shorten(result, limit)}'
         else:
             text = _flatten([block] if isinstance(block, dict) else block)
             if text.strip():
                 yield f'{speaker}: {_shorten(text, TEXT_CHARS)}'
 
 
-def _describe_reply(content: object) -> Iterator[str]:
+def _describe_reply(reader: _Reader, content: object) -> Iterator[str]:
     for block in content if isinstance(content, list) else []:
         if isinstance(block, dict) and block.get('type') == 'text':
             text = str(block.get('text', ''))
             yield f'assistant: {_shorten(text, TEXT_CHARS)}'
         elif isinstance(block, dict) and block.get('type') == 'tool_use':
-            name = block.get('name')
+            name = str(block.get('name'))
+            reader.tool_names[str(block.get('id'))] = name
             arguments = json.dumps(block.get('input'), ensure_ascii=False)
             yield f'  → {name} {_shorten(arguments, TOOL_CHARS)}'
 
 
-def _describe(entry: dict[str, object]) -> list[str]:
+def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
     lines: list[str] = []
     if not entry.get('isSidechain'):
         if entry.get('type') == 'user':
-            lines = list(_describe_prompt(entry, content))
+            lines = list(_describe_prompt(reader, entry, content))
         elif entry.get('type') == 'assistant':
-            lines = list(_describe_reply(content))
+            lines = list(_describe_reply(reader, content))
     timestamp = entry.get('timestamp')
     if lines and isinstance(timestamp, str):
         lines[0] = f'[{timestamp}] {lines[0]}'
@@ -96,24 +134,40 @@ def _parse_line(raw: str) -> dict[str, object]:
     return entry if isinstance(entry, dict) else {}
 
 
-def read_turns(transcript: Path, after: str | None = None) -> Turns:
-    """What's in a transcript after the message ``after``, or all of it.
+def _read_entries(transcript: Path) -> Iterator[dict[str, object]]:
+    with open(transcript, encoding='utf-8', errors='replace') as file:
+        for raw in file:
+            yield _parse_line(raw)
+
+
+def read_turns(transcripts: Sequence[Path], after: str | None = None) -> Turns:
+    """What a session's transcripts hold after the message ``after``.
+
+    Args:
+        transcripts: The session's transcripts, oldest first.
+        after: The last message read. If None, only the last transcript is read,
+            from its start.
 
     Raises:
-        LookupError: ``after`` isn't in the transcript.
+        LookupError: ``after`` isn't in any of the transcripts.
     """
+    reader = _Reader()
     lines: list[str] = []
     cursor = None
     found = after is None
-    with open(transcript, encoding='utf-8') as file:
-        for raw in file:
-            entry = _parse_line(raw)
+    for transcript in transcripts if after is not None else transcripts[-1:]:
+        header = f'--- transcript {transcript.stem} ---'
+        for entry in _read_entries(transcript):
             uuid = entry.get('uuid')
+            described = _describe(reader, entry)
             if found and isinstance(uuid, str):
-                lines.extend(_describe(entry))
+                if described and header:
+                    lines.append(header)
+                    header = ''
+                lines.extend(described)
                 cursor = uuid
             elif uuid == after:
                 found = True
     if not found:
-        raise LookupError(f'{after} is not in {transcript}')
+        raise LookupError(f'{after} is in none of the session\'s transcripts')
     return Turns(lines=lines, cursor=cursor or after)

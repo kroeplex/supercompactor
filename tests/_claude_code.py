@@ -21,7 +21,7 @@ def write_transcript(
     return path
 
 
-def prompt(uuid: str, text: str, **fields: object) -> dict[str, object]:
+def prompt(uuid: str, text: object, **fields: object) -> dict[str, object]:
     return {
         'type': 'user',
         'uuid': uuid,
@@ -47,7 +47,7 @@ def reply(uuid: str, *blocks: dict[str, object], **fields: object) -> dict[str, 
     }
 
 
-def tool_result(uuid: str, content: object) -> dict[str, object]:
+def tool_result(uuid: str, tool_use_id: str, content: object) -> dict[str, object]:
     return {
         'type': 'user',
         'uuid': uuid,
@@ -56,7 +56,7 @@ def tool_result(uuid: str, content: object) -> dict[str, object]:
         'message': {
             'role': 'user',
             'content': [
-                {'type': 'tool_result', 'tool_use_id': 't1', 'content': content}
+                {'type': 'tool_result', 'tool_use_id': tool_use_id, 'content': content},
             ],
         },
     }
