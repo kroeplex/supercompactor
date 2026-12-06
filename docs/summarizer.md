@@ -29,10 +29,13 @@ observe; you don't take part.
    If it differs from the one you watch, re-arm your wait (below) on the new
    one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
-   CURSOR`, with the cursor in `STATE/cursor`. A `--- transcript ID ---` line
-   names the transcript the lines after it come from. With no cursor yet, or
-   one `turns` can't find, read the recent past only: `supercompactor
-   claude-code turns SESSION | tail -n 300`.
+   CURSOR --max-chars 100000`, with the cursor in `STATE/cursor`. A
+   `--- transcript ID ---` line names the transcript the lines after it come
+   from. With no cursor yet, or one `turns` can't find, read the recent past
+   only: `supercompactor claude-code turns SESSION | tail -n 300`; on your
+   first read, also save the time of its first message to `STATE/start`. If
+   the read says `[--max-chars reached; more to read]`, you're behind: see
+   [Catching up](#catching-up).
 3. **Write records** for what changed, if anything (below).
 4. **Save the cursor** from the `next:` line to `STATE/cursor`, after the
    records, so a wake cut short is read again.
@@ -40,6 +43,35 @@ observe; you don't take part.
 
 Nothing new worth a record is the common case: write nothing, and say nothing
 beyond a word.
+
+## Catching up
+
+When a read says there's more, work through it one window at a time: write the
+window's records, save its cursor, and read the next window with the new
+cursor, until a read doesn't say there's more.
+
+- **Every window but the last is backfill** (see [Records](#records)). The
+  last window is live again.
+- **To keep your context small,** hand each window to a subagent instead of
+  reading it yourself. Give it this brief's Records and Rules sections, your
+  inputs, and the exact `turns` command for its window, and tell it that it
+  handles only that window and only writes records: its records are backfill
+  if its read says there's more, and always when backfilling an earlier range.
+  It reports back only the `next:` cursor and whether the read said there's
+  more. Save the cursor yourself once it has.
+- **Once caught up,** look at the backfilled topics in your snapshot, and write
+  a live record on each one whose wait or work is still current, so a pending
+  `needs_*` reaches the orchestrator.
+
+## Backfilling an earlier range
+
+To summarize history from before your own reading began, such as the week
+before you started: read `supercompactor claude-code turns SESSION --from
+START --until END --max-chars 100000`, with `END` the time in `STATE/start`,
+then read on with `--after` the `next:` cursor and the same `--from` and
+`--until`, until a read doesn't say there's more. Keep this cursor apart from
+your live one, in `STATE/backfill-cursor`. Every record is backfill, and
+subagents can take the windows as above.
 
 ## Waiting
 
@@ -79,6 +111,11 @@ EOF
 ```
 
 `append` fills in `time`, and `subject` from `--subject`.
+
+**Backfill.** A record written while catching up on past turns gets
+`"backfill": true` and an `as_of`, the time of its last source message (the
+timestamp that starts its line in `turns`), so readers don't take it as news
+or let it override a newer record.
 
 **Types.** Use these; don't invent one.
 

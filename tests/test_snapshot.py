@@ -125,7 +125,105 @@ def test_to_json() -> None:
         {
             'subject': 'alpha',
             'updated': '2026-12-01T12:00:00Z',
-            'topics': [{'topic': 'release_notes', 'state': 'open', 'record': _raw()}],
+            'topics': [
+                {
+                    'topic': 'release_notes',
+                    'state': 'open',
+                    'backfill': False,
+                    'record': _raw(),
+                },
+            ],
             'skipped': 0,
+        },
+    ]
+
+
+def test_build__a_backfilled_record_doesn_t_override_a_newer_one() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [
+            _raw(type='needs_user', time='2026-12-01T12:00:00Z', text='Live.'),
+            _raw(
+                time='2026-12-02T12:00:00Z',
+                as_of='2026-11-28T12:00:00Z',
+                backfill=True,
+                text='Old.',
+            ),
+        ],
+    )
+    assert snapshot is not None
+    assert snapshot.topics[0].latest.text == 'Live.'
+    assert snapshot.topics[0].state == 'needs_user'
+
+
+def test_build__orders_topics_by_when_they_happened() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [
+            _raw(topic='recent', time='2026-12-01T12:00:00Z'),
+            _raw(
+                topic='older',
+                time='2026-12-02T12:00:00Z',
+                as_of='2026-11-28T12:00:00Z',
+                backfill=True,
+            ),
+        ],
+    )
+    assert snapshot is not None
+    assert [topic.slug for topic in snapshot.topics] == ['recent', 'older']
+    assert snapshot.updated == snapshot.topics[0].latest.time
+
+
+def test_render_markdown__lists_backfilled_topics_apart() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [
+            _raw(topic='live', title='Live work'),
+            _raw(
+                topic='past',
+                title='Past wait',
+                type='needs_user',
+                as_of='2026-11-28T12:00:00Z',
+                backfill=True,
+            ),
+        ],
+    )
+    assert snapshot is not None
+    markdown = _snapshot.render_markdown(snapshot)
+    assert 'Needs the user' not in markdown
+    assert markdown.endswith(
+        '## Backfilled, not seen since\n'
+        '\n'
+        '- **past:** Past wait (needs_user, 2026-11-28 12:00Z)\n'
+    )
+
+
+def test_build__ties_go_to_the_later_append() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [_raw(topic='first'), _raw(topic='second'), _raw(topic='third')],
+    )
+    assert snapshot is not None
+    assert [topic.slug for topic in snapshot.topics] == ['third', 'second', 'first']
+
+
+def test_build__a_backfilled_topic_out_of_view_is_hidden() -> None:
+    raw_records = [
+        _raw(
+            audience='private',
+            as_of='2026-11-28T12:00:00Z',
+            backfill=True,
+        ),
+    ]
+    assert _snapshot.build('alpha', raw_records, frozenset({'team'})) is None
+    snapshot = _snapshot.build('alpha', raw_records, frozenset({'private'}))
+    assert snapshot is not None
+    assert snapshot.topics[0].backfill
+    assert _snapshot.to_json([snapshot])[0]['topics'] == [
+        {
+            'topic': 'release_notes',
+            'state': 'open',
+            'backfill': True,
+            'record': raw_records[0],
         },
     ]

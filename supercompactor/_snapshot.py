@@ -1,8 +1,11 @@
 """A subject's current state, derived from its records.
 
-The latest record on a topic wins. A topic whose latest record is ``needs_user``
-needs the user until a later record on it says otherwise, and one whose latest
-record is ``topic_dormant`` is parked until another arrives.
+The latest record on a topic wins, by when what it describes happened (its
+``as_of``, or else its ``time``), so a backfilled record about the past doesn't
+override a newer one. A topic whose latest record is ``needs_user`` needs the
+user until a later record on it says otherwise, and one whose latest record is
+``topic_dormant`` is parked until another arrives. A topic whose latest record
+is backfilled is history: it's listed apart, not as current.
 
 A view limited to some audiences shows a topic only while its latest record is
 in one of them, so neither a record's content nor the state it set reaches a
@@ -41,15 +44,20 @@ class Topic:
     latest: _record.Record
     """The latest record on the topic, which decides its state."""
 
+    @property
+    def backfill(self) -> bool:
+        """The topic hasn't been seen since a catch-up, so it may be stale."""
+        return self.latest.backfill
+
 
 @dataclass(frozen=True)
 class Snapshot:
     subject: str
     updated: datetime
-    """When the subject's latest record was written."""
+    """When the latest thing its records describe happened."""
 
     topics: tuple[Topic, ...]
-    """Most recently updated first."""
+    """The most recent first, by when their latest record's events happened."""
 
     skipped: int
     """Records left out for an unknown type, or failing validation."""
@@ -73,6 +81,7 @@ def build(
     """A subject's snapshot from its records, in append order.
 
     Args:
+        raw_records: The subject's records, in append order, which breaks ties.
         audiences: If given, only topics whose latest record is for one of these
             audiences are shown.
 
@@ -85,18 +94,25 @@ def build(
         record = _parse(raw)
         if record is None:
             skipped += 1
-        else:
+        elif (
+            record.topic not in latest
+            or record.happened >= latest[record.topic].happened
+        ):
             latest.pop(record.topic, None)
             latest[record.topic] = record
     topics = tuple(
         Topic(slug=slug, state=_STATES.get(record.type, 'open'), latest=record)
-        for slug, record in reversed(latest.items())
+        for slug, record in sorted(
+            reversed(latest.items()),
+            key=lambda item: item[1].happened,
+            reverse=True,
+        )
         if audiences is None or record.audience in audiences
     )
     return (
         Snapshot(
             subject=subject,
-            updated=max(topic.latest.time for topic in topics),
+            updated=max(topic.latest.happened for topic in topics),
             topics=topics,
             skipped=skipped,
         )
@@ -117,32 +133,50 @@ def _render_topic(topic: Topic) -> list[str]:
         '',
         f'{record.text}',
         '',
-        f'_{record.type}, {_format_time(record.time)}, audience `{record.audience}`_',
+        f'_{record.type}, {_format_time(record.happened)},'
+        f' audience `{record.audience}`_',
     ]
     if record.links:
         lines.extend(['', *(f'- {link}' for link in record.links)])
     return lines
 
 
-def _render_dormant(topic: Topic) -> str:
+def _render_listed(topic: Topic) -> str:
+    """A topic in one line, with its state if it's backfilled."""
+    state = f'{topic.latest.type}, ' if topic.backfill else ''
     return (
         f'- **{topic.slug}:** {topic.latest.title}'
-        f' ({_format_time(topic.latest.time)})'
+        f' ({state}{_format_time(topic.latest.happened)})'
     )
 
 
 def render_markdown(snapshot: Snapshot) -> str:
-    """A snapshot as Markdown, with open topics in full and dormant ones listed."""
+    """A snapshot as Markdown.
+
+    Current topics needing someone and open ones are in full; dormant ones are
+    listed, and so are backfilled ones, apart, since they may be stale.
+    """
     lines = [f'# {snapshot.subject}', '', f'Updated {_format_time(snapshot.updated)}']
+    current = [topic for topic in snapshot.topics if not topic.backfill]
     for state, heading in _HEADINGS.items():
-        topics = [topic for topic in snapshot.topics if topic.state == state]
+        topics = [topic for topic in current if topic.state == state]
         if topics:
             lines.extend(['', f'## {heading}'])
             if state == 'dormant':
-                lines.extend(['', *(_render_dormant(topic) for topic in topics)])
+                lines.extend(['', *(_render_listed(topic) for topic in topics)])
             else:
                 for topic in topics:
                     lines.extend(['', *_render_topic(topic)])
+    backfilled = [topic for topic in snapshot.topics if topic.backfill]
+    if backfilled:
+        lines.extend(
+            [
+                '',
+                '## Backfilled, not seen since',
+                '',
+                *(_render_listed(topic) for topic in backfilled),
+            ],
+        )
     if snapshot.skipped:
         lines.extend(['', f'_Skipped {snapshot.skipped} unknown or invalid records._'])
     return '\n'.join(lines) + '\n'
@@ -158,6 +192,7 @@ def to_json(snapshots: Sequence[Snapshot]) -> list[dict[str, object]]:
                 {
                     'topic': topic.slug,
                     'state': topic.state,
+                    'backfill': topic.backfill,
                     'record': topic.latest.model_dump(
                         mode='json', exclude_defaults=True
                     ),

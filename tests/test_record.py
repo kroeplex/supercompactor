@@ -65,3 +65,16 @@ def test_Record__source() -> None:
     }
     with pytest.raises(pydantic.ValidationError):
         make_record(source={'first': 'u1'})
+
+
+def test_Record__as_of_and_backfill() -> None:
+    record = make_record(as_of='2026-11-30T10:00:00Z', backfill=True)
+    assert record.happened == record.as_of
+    assert json.loads(record.to_json())['as_of'] == '2026-11-30T10:00:00Z'
+    assert make_record().happened == make_record().time
+    assert 'as_of' not in json.loads(make_record().to_json())
+
+
+def test_Record__rejects_as_of_after_time() -> None:
+    with pytest.raises(pydantic.ValidationError, match='as_of'):
+        make_record(as_of='2026-12-02T00:00:00Z')
