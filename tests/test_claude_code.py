@@ -1,3 +1,4 @@
+import os
 import pytest
 from pathlib import Path
 from supercompactor import claude_code
@@ -66,6 +67,22 @@ def test_list_transcripts__oldest_first_skipping_missing(tmp_path: Path) -> None
     sessions_dir, projects_dir, old, current = write_history(tmp_path, [])
     session = claude_code.find_session('local_1', sessions_dir)
     assert claude_code.list_transcripts(session, projects_dir) == [old, current]
+
+
+def test_list_transcripts__the_latest_copy_of_each(tmp_path: Path) -> None:
+    sessions_dir, projects_dir, old, current = write_history(tmp_path, [])
+    copy = projects_dir / 'elsewhere' / old.name
+    copy.parent.mkdir()
+    copy.write_text('')
+    os.utime(old, (0, 0))
+    session = claude_code.find_session('local_1', sessions_dir)
+    assert claude_code.list_transcripts(session, projects_dir) == [copy, current]
+
+
+def test_find_session__skips_a_record_with_a_malformed_id(tmp_path: Path) -> None:
+    write_session(tmp_path, 'account', sessionId='local_1', priorCliSessionIds=['../x'])
+    with pytest.raises(LookupError):
+        claude_code.find_session('local_1', tmp_path)
 
 
 def test_list_transcripts__none_yet(tmp_path: Path) -> None:
@@ -138,6 +155,30 @@ def test_read_turns__leaves_out_what_the_harness_adds(tmp_path: Path) -> None:
         '--- transcript a ---',
         '[2026-12-01T12:00:00.000Z] user: Ship it',
         '[2026-12-01T12:00:00.000Z] compacted: Earlier, the user asked for X.',
+    ]
+
+
+def test_read_turns__labels_prompts_by_origin(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            prompt('u1', 'Hello', origin={'kind': 'human'}, turnOrigin='human'),
+            prompt(
+                'u2',
+                'Task done',
+                origin={'kind': 'task-notification'},
+                turnOrigin='task_notification',
+            ),
+            prompt('u3', 'A session finished', turnOrigin='host_synthetic'),
+            prompt('u4', 'tick', isMeta=True, turnOrigin='scheduled'),
+        ],
+    )
+    assert claude_code.read_turns([transcript]).lines[1:] == [
+        '[2026-12-01T12:00:00.000Z] user: Hello',
+        '[2026-12-01T12:00:00.000Z] task-notification: Task done',
+        '[2026-12-01T12:00:00.000Z] host_synthetic: A session finished',
+        '[2026-12-01T12:00:00.000Z] scheduled: tick',
     ]
 
 

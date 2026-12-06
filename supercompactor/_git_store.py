@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import time
 from . import _record
@@ -46,6 +47,8 @@ _REPO_VARIABLES = frozenset(
     },
 )
 """Environment variables that would point git at another repo or index."""
+
+_LOGGER = logging.getLogger(__name__)
 
 _COMMIT_OPTIONS = ('-c', 'commit.gpgsign=false')
 """Store commits are machine-written, so a signing prompt has no one to answer it."""
@@ -202,7 +205,11 @@ class GitStore:
                     )
 
     async def _sync_needs(self) -> None:
-        """Move ``NEEDS_REF`` to the latest commit with a ``needs_*`` record."""
+        """Move ``NEEDS_REF`` to the latest commit with a ``needs_*`` record.
+
+        A failure is logged rather than raised, since the records it follows
+        have landed; the next append tries again.
+        """
         latest = await self._git(
             'log',
             '-1',
@@ -211,8 +218,14 @@ class GitStore:
             f'--grep={_NEEDS_GREP}',
             'HEAD',
         )
-        if latest.strip():
-            await self._git('update-ref', NEEDS_REF, latest.strip())
+        current = await self._git('for-each-ref', '--format=%(objectname)', NEEDS_REF)
+        if latest.strip() and latest.strip() != current.strip():
+            try:
+                await self._git('update-ref', NEEDS_REF, latest.strip())
+            except GitError as error:
+                _LOGGER.warning(
+                    '%s not moved; the next append retries: %s', NEEDS_REF, error
+                )
 
     async def append(self, records: Sequence[_record.Record]) -> str:
         if not records:

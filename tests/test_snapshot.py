@@ -43,7 +43,18 @@ def test_build__states_follow_the_latest_type() -> None:
     }
 
 
-def test_build__counts_only_the_audiences_given() -> None:
+def test_build__shows_only_topics_whose_latest_record_is_in_view() -> None:
+    raw_records = [
+        _raw(type='needs_user', audience='team'),
+        _raw(type='summary', audience='private', text='Settled privately.'),
+    ]
+    assert _snapshot.build('alpha', raw_records, frozenset({'team'})) is None
+    snapshot = _snapshot.build('alpha', raw_records, frozenset({'team', 'private'}))
+    assert snapshot is not None
+    assert snapshot.topics[0].latest.text == 'Settled privately.'
+
+
+def test_build__shows_only_the_audiences_given() -> None:
     raw_records = [
         _raw(topic='public', audience='team'),
         _raw(topic='private', audience='private'),

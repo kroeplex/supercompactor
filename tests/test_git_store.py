@@ -251,6 +251,24 @@ async def test_GitStore__append__clears_a_dead_writer_s_index_lock(
     assert not index_lock.exists()
 
 
+async def test_GitStore__append__survives_a_stale_needs_lock(
+    store_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = await GitStore.init(store_dir)
+    first = await store.append([make_record(type='needs_user')])
+    needs_lock = store_dir / '.git' / 'refs' / 'heads' / 'needs.lock'
+    needs_lock.touch()
+    await store.append([make_record(text='Routine.')])
+    second = await store.append([make_record(type='needs_user', text='Again.')])
+    assert len(await store.read()) == 3
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == first
+    assert 'not moved' in caplog.text
+    needs_lock.unlink()
+    await store.append([make_record(text='Later.')])
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == second
+
+
 async def test_GitStore__append__heals_the_needs_ref(store_dir: Path) -> None:
     store = await GitStore.init(store_dir)
     needs = await store.append([make_record(type='needs_user')])

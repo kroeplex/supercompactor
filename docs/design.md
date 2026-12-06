@@ -42,6 +42,8 @@ one subject's `records`. A cursor is opaque to readers.
   `<subject>: <type> <topic>`, separated by `; `. After each commit,
   `refs/heads/needs` moves to the latest commit whose message has a `needs_*`
   record, so a crash between the commit and the move heals at the next append.
+  A failed move is logged as a warning rather than failing the append, whose
+  records have landed.
   A log whose committed content doesn't end in a newline is refused.
 - **Concurrency:** appends hold an `flock` on `supercompactor.lock` in the git
   directory from writing to committing, so writers wait for each other.
@@ -73,8 +75,8 @@ open ones, in full, and dormant ones as a list.
 - **Session records** are found as `*/*/<session ID>.json` under the desktop
   app's `claude-code-sessions` directory (on macOS, in `~/Library/Application
   Support/Claude`). If there's more than one, such as after an account switch,
-  the one with the latest `lastActivityAt` wins; one that can't be parsed is
-  skipped.
+  the one with the latest `lastActivityAt` wins; one that can't be parsed, or
+  whose transcript IDs aren't IDs, is skipped.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
@@ -84,11 +86,14 @@ open ones, in full, and dormant ones as a list.
   there through the current one. Without a message ID, only the current
   transcript is read. A `--- transcript <ID> ---` line starts each
   transcript's part.
-  - Each prompt, reply, tool call and tool result is a line, labelled `user`,
-    `peer <name>` for another session's message, `compacted` for a compaction
-    summary, or `assistant`.
-  - `<system-reminder>` text, other meta prompts, thinking, subagents' own
-    messages and a last line still being written are left out.
+  - Each prompt, reply, tool call and tool result is a line. A reply is
+    labelled `assistant`; a prompt by its origin's kind, or failing that its
+    turn's: `user` for a human, `peer <name>` for another session's message,
+    and the kind itself otherwise, such as `task-notification` or
+    `scheduled`. A compaction summary is labelled `compacted`.
+  - `<system-reminder>` text, meta prompts with no origin, thinking,
+    subagents' own messages and a last line still being written are left
+    out.
   - Prompts, replies and subagents' results are cut to 4,000 characters, and
     other tool inputs and results to 300.
   - The cursor is the last message ID read.

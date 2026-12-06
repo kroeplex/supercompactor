@@ -8,6 +8,7 @@ per-directory folder under ``~/.claude/projects``. Neither is a documented
 contract, so this reads only the fields it needs.
 """
 
+import contextlib
 import os
 import pydantic
 import pydantic.alias_generators
@@ -15,6 +16,7 @@ import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Annotated
 
 _ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]+$')
 """A session or transcript ID, which is also used in a glob, so no wildcards."""
@@ -71,10 +73,12 @@ class SessionRecord(pydantic.BaseModel):
     )
 
     session_id: str
-    cli_session_id: str | None = None
+    cli_session_id: Annotated[str, pydantic.AfterValidator(check_id)] | None = None
     """The current transcript's ID."""
 
-    prior_cli_session_ids: tuple[str, ...] | None = None
+    prior_cli_session_ids: (
+        tuple[Annotated[str, pydantic.AfterValidator(check_id)], ...] | None
+    ) = None
     """Earlier transcripts' IDs, oldest first."""
 
     title: str | None = None
@@ -138,10 +142,8 @@ def list_transcripts(
     """
     if session.cli_session_id is None:
         raise LookupError(f'session {session.session_id} has no transcript yet')
-    projects_dir = projects_dir or find_projects_dir()
-    prior = [
-        path
-        for cli_session_id in session.prior_cli_session_ids or ()
-        for path in projects_dir.glob(f'*/{check_id(cli_session_id)}.jsonl')
-    ]
+    prior = []
+    for cli_session_id in session.prior_cli_session_ids or ():
+        with contextlib.suppress(LookupError):
+            prior.append(find_transcript(cli_session_id, projects_dir))
     return [*prior, find_transcript(session.cli_session_id, projects_dir)]

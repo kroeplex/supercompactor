@@ -64,14 +64,21 @@ def _flatten(content: object) -> str:
 
 
 def _name_speaker(entry: dict[str, object]) -> str | None:
-    """Who a prompt is from, or None for one the harness made up."""
+    """Who or what a prompt is from, or None for meta text from nowhere.
+
+    A prompt names its origin's kind, such as ``human``, ``peer`` or
+    ``task-notification``, or failing that its turn's, such as ``scheduled``.
+    """
     origin = entry.get('origin')
-    kind = origin.get('kind') if isinstance(origin, dict) else None
+    origin = origin if isinstance(origin, dict) else {}
+    kind = origin.get('kind') or entry.get('turnOrigin')
     if entry.get('isCompactSummary'):
         speaker: str | None = 'compacted'
-    elif kind == 'peer' and isinstance(origin, dict):
+    elif kind == 'peer':
         sender = origin.get('name') or origin.get('from') or ''
         speaker = f'peer {sender}'.strip()
+    elif isinstance(kind, str) and kind != 'human':
+        speaker = kind
     elif entry.get('isMeta'):
         speaker = None
     else:
