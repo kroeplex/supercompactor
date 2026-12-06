@@ -29,10 +29,12 @@ observe; you don't take part.
    If it differs from the one you watch, re-arm your wait (below) on the new
    one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
-   CURSOR`, with the cursor in `STATE/cursor`. A `--- transcript ID ---` line
-   names the transcript the lines after it come from. With no cursor yet, or
-   one `turns` can't find, read the recent past only: `supercompactor
-   claude-code turns SESSION | tail -n 300`.
+   CURSOR --max-chars 100000`, with the cursor in `STATE/cursor`. A
+   `--- transcript ID ---` line names the transcript the lines after it come
+   from. With no cursor yet, or one `turns` can't find, read the recent past
+   only: `supercompactor claude-code turns SESSION | tail -n 300`. If the read
+   ends with `[--max-chars reached; more to read]`, you're behind: see
+   [Catching up](#catching-up).
 3. **Write records** for what changed, if anything (below).
 4. **Save the cursor** from the `next:` line to `STATE/cursor`, after the
    records, so a wake cut short is read again.
@@ -40,6 +42,29 @@ observe; you don't take part.
 
 Nothing new worth a record is the common case: write nothing, and say nothing
 beyond a word.
+
+## Catching up
+
+When a read says there's more, work through it one window at a time: write the
+window's records, save its cursor, and read the next window with the new
+cursor, until a read ends without saying there's more.
+
+- **Every window but the last is backfill:** give its records
+  `"backfill": true`, and an `as_of`, the time of the record's last source
+  message. The last window is live again.
+- **To keep your context small,** hand each window to a subagent: give it the
+  Records section of this brief, the window, the `AUDIENCE` input and your
+  current snapshot, and have it append the window's records. Save the cursor
+  yourself once it has.
+
+## Backfilling an earlier range
+
+To summarize history from before your own reading began, such as the week
+before you started: read `supercompactor claude-code turns SESSION --from
+START --until END --max-chars 100000`, with `END` where your own reading
+began, then read on with `--after` the `next:` cursor and the same `--from` and
+`--until`, until a read doesn't say there's more. Keep this cursor apart from
+your live one, in `STATE/backfill-cursor`. Every record is backfill, as above.
 
 ## Waiting
 

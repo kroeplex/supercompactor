@@ -22,10 +22,10 @@ LOG_NAME = 'log.jsonl'
 """Each subject's log, at ``<subject>/log.jsonl``."""
 
 NEEDS_REF = 'refs/heads/needs'
-"""The latest commit with a ``needs_*`` record, for a reader to wait on."""
+"""The latest commit with a live ``needs_*`` record, for a reader to wait on."""
 
 _NEEDS_GREP = ': needs_'
-"""How a commit message names a ``needs_*`` record (see ``_describe``)."""
+"""How a commit message names a live ``needs_*`` record (see ``_describe``)."""
 
 _LOG_PATHSPEC = f':(glob)*/{LOG_NAME}'
 
@@ -59,9 +59,15 @@ class GitError(_store.StoreError):
 
 
 def _describe(records: Sequence[_record.Record]) -> str:
-    """A commit message naming each record, which ``NEEDS_REF`` relies on."""
+    """A commit message naming each record, which ``NEEDS_REF`` relies on.
+
+    A backfilled record reads ``<subject>: backfill <type> <topic>``, so a
+    backfilled ``needs_*`` record doesn't move ``NEEDS_REF``.
+    """
     return '; '.join(
-        f'{record.subject}: {record.type} {record.topic}' for record in records
+        f'{record.subject}: {'backfill ' if record.backfill else ''}'
+        f'{record.type} {record.topic}'
+        for record in records
     )
 
 

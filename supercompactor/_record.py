@@ -55,6 +55,18 @@ def _to_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _format_time(value: datetime) -> str:
+    return value.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+_Time = Annotated[
+    datetime,
+    pydantic.AfterValidator(_to_utc),
+    pydantic.PlainSerializer(_format_time),
+]
+"""A UTC time, written to the second, such as ``2026-12-01T14:02:10Z``."""
+
+
 class Record(pydantic.BaseModel):
     """One record, as a summarizer writes it.
 
@@ -64,7 +76,7 @@ class Record(pydantic.BaseModel):
 
     model_config = pydantic.ConfigDict(extra='allow', frozen=True)
 
-    time: Annotated[datetime, pydantic.AfterValidator(_to_utc)]
+    time: _Time
     """When the summarizer wrote it."""
 
     subject: SubjectId
@@ -93,20 +105,30 @@ class Record(pydantic.BaseModel):
 
     source: Source | None = None
 
+    as_of: _Time | None = None
+    """When what it describes happened, if well before ``time``: the time of its
+    last source message."""
+
+    backfill: bool = False
+    """Written while catching up on past turns, so not news to a reader."""
+
     proposed_type: _Text | None = None
     """On a ``summary``, the type the summarizer would have used had it existed."""
 
     @pydantic.model_validator(mode='after')
-    def _check_proposed_type(self) -> Self:
+    def _check(self) -> Self:
         if self.proposed_type is not None and self.type != 'summary':
             raise ValueError('proposed_type goes only on a summary')
         if self.proposed_type in RECORD_TYPES:
             raise ValueError(f'{self.proposed_type!r} is a type already; use it')
+        if self.as_of is not None and self.as_of > self.time:
+            raise ValueError('as_of is after time, when the record was written')
         return self
 
-    @pydantic.field_serializer('time')
-    def _serialize_time(self, value: datetime) -> str:
-        return value.strftime('%Y-%m-%dT%H:%M:%SZ')
+    @property
+    def happened(self) -> datetime:
+        """When what the record describes happened: ``as_of``, or else ``time``."""
+        return self.as_of or self.time
 
     def to_json(self) -> str:
         """The record as one JSON line, leaving out optional fields not set."""

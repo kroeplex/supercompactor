@@ -155,6 +155,27 @@ def test_main__claude_code(run: Run, tmp_path: Path) -> None:
         '[2026-12-01T12:00:01.000Z] assistant: Hi.\n'
         'next: --after a1\n'
     )
+    window = ('--from', '2026-12-01T00:00:00Z', '--until', '2026-12-02T00:00:00Z')
+    assert run(
+        'claude-code', 'turns', 'local_1', *window, '--max-chars', '1', *dirs
+    ) == (
+        '--- transcript b ---\n'
+        '[2026-12-01T12:00:00.000Z] user: Hello\n'
+        '[--max-chars reached; more to read]\n'
+        'next: --after u1\n'
+    )
+
+
+@pytest.mark.parametrize(
+    'option',
+    [('--from', '2026-12-01'), ('--from', 'soon'), ('--max-chars', '0')],
+)
+def test_main__claude_code__turns__bad_window(
+    run: Run, option: tuple[str, str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        run('claude-code', 'turns', 'local_1', *option)
+    assert excinfo.value.code == 2
 
 
 @pytest.mark.parametrize(

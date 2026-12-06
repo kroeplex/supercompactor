@@ -1,5 +1,7 @@
 import os
 import pytest
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 from supercompactor import claude_code
 from tests._claude_code import prompt
@@ -241,3 +243,63 @@ def test_read_turns__stops_at_a_line_still_being_written(tmp_path: Path) -> None
         file.write('{"type": "assistant", "uuid": "a1", "mess')
     turns = claude_code.read_turns([transcript])
     assert turns.cursor == 'u1'
+
+
+def _timed(entry: dict[str, object], timestamp: str) -> dict[str, object]:
+    return {**entry, 'timestamp': timestamp}
+
+
+def test_read_turns__a_time_range_across_out_of_order_transcripts(
+    tmp_path: Path,
+) -> None:
+    placeholder = write_transcript(
+        tmp_path,
+        'a',
+        [_timed(prompt('p1', 'Placeholder'), '2026-12-05T10:00:00Z')],
+    )
+    history = write_transcript(
+        tmp_path,
+        'b',
+        [
+            _timed(prompt('u1', 'Too early'), '2026-11-20T10:00:00Z'),
+            _timed(prompt('u2', 'In range'), '2026-12-01T10:00:00Z'),
+            _timed(
+                reply('a2', {'type': 'text', 'text': 'Done.'}), '2026-12-01T10:01:00Z'
+            ),
+            _timed(prompt('u3', 'Too late'), '2026-12-06T10:00:00Z'),
+        ],
+    )
+    turns = claude_code.read_turns(
+        [placeholder, history],
+        since=datetime(2026, 11, 29, tzinfo=UTC),
+        until=datetime(2026, 12, 5, tzinfo=UTC),
+    )
+    assert turns.lines == [
+        '--- transcript b ---',
+        '[2026-12-01T10:00:00Z] user: In range',
+        '[2026-12-01T10:01:00Z] assistant: Done.',
+    ]
+    assert (turns.cursor, turns.more) == ('a2', False)
+
+
+def test_read_turns__windows_end_at_a_turn_end(tmp_path: Path) -> None:
+    entries = []
+    for i in range(3):
+        entries += [
+            prompt(f'u{i}', f'Question {i}'),
+            reply(f'a{i}', {'type': 'text', 'text': f'Answer {i}'}),
+        ]
+    transcript = write_transcript(tmp_path, 'a', entries)
+    first = claude_code.read_turns(
+        [transcript], since=datetime(2026, 1, 1, tzinfo=UTC), max_chars=250
+    )
+    assert first.lines[-1].endswith('Answer 1')
+    assert (first.cursor, first.more) == ('a1', True)
+    rest = claude_code.read_turns([transcript], first.cursor, max_chars=250)
+    assert rest.lines[1:] == [
+        '[2026-12-01T12:00:00.000Z] user: Question 2',
+        '[2026-12-01T12:00:01.000Z] assistant: Answer 2',
+    ]
+    assert (rest.cursor, rest.more) == ('a2', False)
+    tiny = claude_code.read_turns([transcript], max_chars=1)
+    assert (tiny.cursor, tiny.more) == ('u0', True)

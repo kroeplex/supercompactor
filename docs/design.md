@@ -19,6 +19,8 @@ A record (`supercompactor.Record`) is one JSON object:
 | `links` | Optional list of strings. |
 | `continues`, `related` | Optional slug, and list of slugs. |
 | `source` | Optional: `transcript`, and optionally `first` and `last`. |
+| `as_of` | Optional, a time like `time` and not after it. |
+| `backfill` | Optional, `true` for a record written while catching up. |
 | `proposed_type` | Optional, on a `summary` only, and not an existing type. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
@@ -39,9 +41,10 @@ one subject's `records`. A cursor is opaque to readers.
   enclosing repo and the environment variables that would point it elsewhere. A
   path without a `.git` directory isn't a store.
 - **Append:** one commit per batch, whose message lists each record as
-  `<subject>: <type> <topic>`, separated by `; `. After each commit,
-  `refs/heads/needs` moves to the latest commit whose message has a `needs_*`
-  record, so a crash between the commit and the move heals at the next append.
+  `<subject>: <type> <topic>`, or `<subject>: backfill <type> <topic>` for a
+  backfilled one, separated by `; `. After each commit, `refs/heads/needs`
+  moves to the latest commit whose message has a live `needs_*` record, so a
+  crash between the commit and the move heals at the next append.
   A failed move is logged as a warning rather than failing the append, whose
   records have landed.
   A log whose committed content doesn't end in a newline is refused.
@@ -59,15 +62,18 @@ one subject's `records`. A cursor is opaque to readers.
 
 ## Snapshots
 
-A subject's snapshot is built from its records. The latest record on a topic
-decides the topic's state: `needs_user`, `needs_orchestrator`, `dormant` (from
-`topic_dormant`), or `open` for any other type. Records of an unknown type, or
+A subject's snapshot is built from its records. A topic's latest record, by
+when what it describes happened (`as_of`, or else `time`, with ties going to
+the later append), decides the topic's state: `needs_user`,
+`needs_orchestrator`, `dormant` (from `topic_dormant`), or `open` for any other
+type. Topics are ordered the same way, most recent first. Records of an unknown type, or
 that fail validation, are skipped and counted. A list of audience labels limits
 the snapshot to topics whose latest record has one of them, so neither a
 record's content nor the state it set reaches a broader view.
 
 Markdown renders topics needing the user first, then the orchestrator, then
-open ones, in full, and dormant ones as a list.
+open ones, in full, and dormant ones as a list. Topics whose latest record is
+backfilled are listed last, apart, with their type, since they may be stale.
 
 ## The Claude Code adapter
 
@@ -84,8 +90,15 @@ open ones, in full, and dormant ones as a list.
 - **Turns** are a condensed view of a session's transcripts after a message ID,
   which is looked up in each transcript, oldest first; the read goes on from
   there through the current one. Without a message ID, only the current
-  transcript is read. A `--- transcript <ID> ---` line starts each
-  transcript's part.
+  transcript is read, unless a time range is given. A `--- transcript <ID> ---`
+  line starts each transcript's part.
+  - **A time range** keeps the messages within it, judged one by one, since a
+    session's transcripts aren't always in time order: one moved into a
+    session can hold older messages than the one it replaced. Without a
+    message ID, it reads every transcript.
+  - **A size limit** ends the read at the last turn end once the output would
+    pass it, or after the first message if no turn end fits, and says there's
+    more.
   - Each prompt, reply, tool call and tool result is a line. A reply is
     labelled `assistant`; a prompt by its origin's kind, or failing that its
     turn's: `user` for a human, `peer <name>` for another session's message,
@@ -109,7 +122,7 @@ open ones, in full, and dormant ones as a list.
 | `read [--since CURSOR] [--subject S]…` | Print `{"cursor", "record"}` lines. |
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
-| `claude-code turns SESSION [--after ID]` | Print the condensed turns, then `next: --after ID`. |
+| `claude-code turns SESSION [--after ID \| --from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the

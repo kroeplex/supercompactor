@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import datetime
 from pathlib import Path
 
 TEXT_CHARS = 4000
@@ -33,6 +34,9 @@ class Turns:
     lines: list[str]
     cursor: str | None
     """The last message read, to pass as ``after`` next time; None if none was."""
+
+    more: bool = False
+    """The read stopped at ``max_chars``, with more to come."""
 
 
 @dataclass
@@ -147,34 +151,125 @@ def _read_entries(transcript: Path) -> Iterator[dict[str, object]]:
             yield _parse_line(raw)
 
 
-def read_turns(transcripts: Sequence[Path], after: str | None = None) -> Turns:
-    """What a session's transcripts hold after the message ``after``.
+def _read_all(transcripts: Sequence[Path]) -> Iterator[tuple[str, dict[str, object]]]:
+    """Each transcript's ID with each of its entries, in order."""
+    for transcript in transcripts:
+        for entry in _read_entries(transcript):
+            yield transcript.stem, entry
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        timestamp = None
+    return timestamp
+
+
+def _ends_turn(entry: dict[str, object]) -> bool:
+    message = entry.get('message')
+    return (
+        entry.get('type') == 'assistant'
+        and not entry.get('isSidechain')
+        and isinstance(message, dict)
+        and message.get('stop_reason') == 'end_turn'
+    )
+
+
+@dataclass
+class _Window:
+    """The messages a read keeps, up to ``max_chars`` of output."""
+
+    max_chars: int | None
+    lines: list[str] = field(default_factory=list)
+    cursor: str | None = None
+    full: bool = False
+    _chars: int = 0
+    _transcript: str | None = None
+    _turn_end: tuple[int, str] | None = None
+    """Where the lines stood after the last turn end, and its message."""
+
+    def add(
+        self, transcript: str, uuid: str, lines: list[str], ends_turn: bool
+    ) -> bool:
+        """Keep a message's lines; or, if they don't fit, end the window.
+
+        A full window is cut back to its last turn end, if it has one, so a
+        window holds whole turns where it can. Its first message always fits.
+
+        Returns:
+            Whether the message was kept.
+        """
+        header = (
+            [f'--- transcript {transcript} ---']
+            if lines and transcript != self._transcript
+            else []
+        )
+        new = [*header, *lines]
+        size = sum(len(line) + 1 for line in new)
+        fits = (
+            self.max_chars is None
+            or self.cursor is None
+            or self._chars + size <= self.max_chars
+        )
+        if fits:
+            self.lines.extend(new)
+            self._chars += size
+            self.cursor = uuid
+            self._transcript = transcript if lines else self._transcript
+            self._turn_end = (len(self.lines), uuid) if ends_turn else self._turn_end
+        else:
+            self.full = True
+            if self._turn_end is not None:
+                cut, self.cursor = self._turn_end
+                del self.lines[cut:]
+        return fits
+
+
+def read_turns(
+    transcripts: Sequence[Path],
+    after: str | None = None,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    max_chars: int | None = None,
+) -> Turns:
+    """What a session's transcripts hold after a message, within a time range.
+
+    The range filters each message by its own time, since a session's
+    transcripts aren't always in time order: one moved into a session can
+    hold older messages than the one it replaced.
 
     Args:
         transcripts: The session's transcripts, oldest first.
-        after: The last message read. If None, only the last transcript is read,
-            from its start.
+        after: The last message read. If None and ``since`` is None too, only
+            the last transcript is read, from its start.
+        since: Keep only messages at or after this time. Without ``after``,
+            every transcript is read.
+        until: Keep only messages before this time.
+        max_chars: Stop once the output would grow past this many characters,
+            at the last turn end if there is one, and report ``more``.
 
     Raises:
         LookupError: ``after`` isn't in any of the transcripts.
     """
     reader = _Reader()
-    lines: list[str] = []
-    cursor = None
-    found = after is None
-    for transcript in transcripts if after is not None else transcripts[-1:]:
-        header = f'--- transcript {transcript.stem} ---'
-        for entry in _read_entries(transcript):
-            uuid = entry.get('uuid')
-            described = _describe(reader, entry)
-            if found and isinstance(uuid, str):
-                if described and header:
-                    lines.append(header)
-                    header = ''
-                lines.extend(described)
-                cursor = uuid
-            elif uuid == after:
-                found = True
-    if not found:
+    window = _Window(max_chars)
+    started = after is None
+    scope = transcripts if after is not None or since is not None else transcripts[-1:]
+    for transcript, entry in _read_all(scope):
+        uuid = entry.get('uuid')
+        timestamp = _parse_timestamp(entry.get('timestamp'))
+        lines = _describe(reader, entry)
+        in_range = timestamp is None or (
+            (since is None or timestamp >= since)
+            and (until is None or timestamp < until)
+        )
+        if started and isinstance(uuid, str) and in_range:
+            if not window.add(transcript, uuid, lines, _ends_turn(entry)):
+                break
+        elif not started and uuid == after:
+            started = True
+    if after is not None and not started:
         raise LookupError(f'{after} is in none of the session\'s transcripts')
-    return Turns(lines=lines, cursor=cursor or after)
+    return Turns(lines=window.lines, cursor=window.cursor or after, more=window.full)

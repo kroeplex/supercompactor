@@ -120,9 +120,17 @@ async def _transcript(args: argparse.Namespace) -> None:
 async def _turns(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
     transcripts = claude_code.list_transcripts(session, args.projects_dir)
-    turns = claude_code.read_turns(transcripts, args.after)
+    turns = claude_code.read_turns(
+        transcripts,
+        args.after,
+        since=args.since,
+        until=args.until,
+        max_chars=args.max_chars,
+    )
     for line in turns.lines:
         print(line)
+    if turns.more:
+        print('[--max-chars reached; more to read]')
     if turns.cursor is not None:
         print(f'next: --after {turns.cursor}')
 
@@ -133,6 +141,26 @@ def _add_store_argument(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help=f'the store\'s directory (default: ${_STORE_VARIABLE})',
     )
+
+
+def _parse_time(text: str) -> datetime:
+    try:
+        time = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f'not a time: {text!r}') from error
+    if time.tzinfo is None:
+        raise argparse.ArgumentTypeError(f'not a time with a timezone: {text!r}')
+    return time
+
+
+def _parse_positive(text: str) -> int:
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f'not a positive number: {text!r}')
+    return number
 
 
 def _parse_session_id(text: str) -> str:
@@ -229,12 +257,35 @@ def _make_parser() -> argparse.ArgumentParser:
 
     turns = adapter_commands.add_parser(
         'turns',
-        help='print a condensed view of a session\'s current transcript',
-        description='Print what a session\'s current transcript holds after a'
-        ' message, condensed, then the cursor to pass next time.',
+        help='print a condensed view of a session\'s transcripts',
+        description='Print what a session\'s transcripts hold after a message or'
+        ' a time, condensed, then the cursor to pass next time. With neither,'
+        ' print the current transcript.',
     )
     _add_session_arguments(turns)
-    turns.add_argument('--after', metavar='UUID', help='the last message read')
+    start = turns.add_mutually_exclusive_group()
+    start.add_argument('--after', metavar='UUID', help='the last message read')
+    start.add_argument(
+        '--from',
+        dest='since',
+        type=_parse_time,
+        metavar='TIME',
+        help='keep only messages at or after this time, such as'
+        ' 2026-11-29T00:00:00Z, reading all the session\'s transcripts',
+    )
+    turns.add_argument(
+        '--until',
+        type=_parse_time,
+        metavar='TIME',
+        help='keep only messages before this time',
+    )
+    turns.add_argument(
+        '--max-chars',
+        type=_parse_positive,
+        metavar='N',
+        help='stop at a turn end once the output would pass N characters,'
+        ' saying there is more',
+    )
     turns.set_defaults(run=_turns)
 
     return parser

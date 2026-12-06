@@ -275,3 +275,24 @@ async def test_GitStore__append__heals_the_needs_ref(store_dir: Path) -> None:
     _git(store_dir, 'update-ref', '-d', NEEDS_REF)
     await store.append([make_record(text='Later.')])
     assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == needs
+
+
+async def test_GitStore__append__a_backfilled_needs_record_doesn_t_move_needs(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    live = await store.append([make_record(type='needs_user')])
+    await store.append(
+        [
+            make_record(
+                type='needs_user',
+                topic='old_wait',
+                as_of='2026-11-28T12:00:00Z',
+                backfill=True,
+            ),
+        ],
+    )
+    assert _git(store_dir, 'log', '-1', '--format=%s').strip() == (
+        'alpha: backfill needs_user old_wait'
+    )
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == live
