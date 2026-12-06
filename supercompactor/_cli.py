@@ -1,14 +1,233 @@
 """The ``supercompactor`` command."""
 
 import argparse
+import asyncio
+import json
+import os
+import pydantic
+import pydantic_core
+import sys
 from . import __version__
+from . import _snapshot
+from . import _store
+from . import claude_code
+from ._git_store import GitStore
+from ._record import Record
 from collections.abc import Sequence
+from pathlib import Path
+from typing import NoReturn
+from typing import TextIO
+
+_STORE_VARIABLE = 'SUPERCOMPACTOR_STORE'
+
+_USAGE_ERROR = 2
+"""The exit status for a bad command line or input."""
+
+_FAILURE = 1
+"""The exit status when the store or a session can't do what was asked."""
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def _fail(message: str, status: int = _USAGE_ERROR) -> NoReturn:
+    print(f'supercompactor: {message}', file=sys.stderr)
+    raise SystemExit(status)
+
+
+def _store_path(args: argparse.Namespace) -> Path:
+    path: Path | None = args.store
+    if path is None:
+        variable = os.environ.get(_STORE_VARIABLE)
+        if not variable:
+            _fail(f'no store: pass --store or set ${_STORE_VARIABLE}')
+        path = Path(variable)
+    return path
+
+
+def _parse_records(stdin: TextIO, subject: str | None) -> list[Record]:
+    records = []
+    for number, line in enumerate(stdin, start=1):
+        if line.strip():
+            try:
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    raise ValueError('not a JSON object')
+                if subject is not None:
+                    data.setdefault('subject', subject)
+                    if data['subject'] != subject:
+                        raise ValueError(f'subject is not {subject!r}')
+                records.append(Record.model_validate(data))
+            except pydantic.ValidationError as error:
+                _fail(f'line {number}: {_describe_errors(error)}')
+            except ValueError as error:
+                _fail(f'line {number}: {error}')
+    return records
+
+
+def _describe_error(detail: pydantic_core.ErrorDetails) -> str:
+    location = '.'.join(str(part) for part in detail['loc']) or 'record'
+    return f'{location}: {detail['msg']}'
+
+
+def _describe_errors(error: pydantic.ValidationError) -> str:
+    return '; '.join(
+        _describe_error(detail) for detail in error.errors(include_url=False)
+    )
+
+
+async def _init(args: argparse.Namespace) -> None:
+    await GitStore.init(args.store_dir)
+
+
+async def _append(args: argparse.Namespace) -> None:
+    records = _parse_records(sys.stdin, args.subject)
+    if not records:
+        _fail('no records on stdin')
+    print(await GitStore(_store_path(args)).append(records))
+
+
+async def _read(args: argparse.Namespace) -> None:
+    subjects = set(args.subject or ())
+    for entry in await GitStore(_store_path(args)).read(args.since):
+        if not subjects or entry.record.get('subject') in subjects:
+            print(json.dumps({'cursor': entry.cursor, 'record': entry.record}))
+
+
+async def _snapshot_command(args: argparse.Namespace) -> None:
+    store = GitStore(_store_path(args))
+    audiences = frozenset(args.audience) if args.audience else None
+    snapshots = []
+    for subject in args.subject or await store.subjects():
+        snapshot = _snapshot.build(subject, await store.records(subject), audiences)
+        if snapshot is not None:
+            snapshots.append(snapshot)
+    if args.json:
+        print(json.dumps(_snapshot.to_json(snapshots), indent=2))
+    elif snapshots:
+        print('\n'.join(_snapshot.render_markdown(snapshot) for snapshot in snapshots))
+
+
+async def _transcript(args: argparse.Namespace) -> None:
+    session = claude_code.find_session(args.session_id, args.sessions_dir)
+    paths = claude_code.session_transcripts(session, args.projects_dir)
+    for path in paths if args.all else paths[-1:]:
+        print(path)
+
+
+async def _turns(args: argparse.Namespace) -> None:
+    session = claude_code.find_session(args.session_id, args.sessions_dir)
+    transcript = claude_code.session_transcripts(session, args.projects_dir)[-1]
+    turns = claude_code.read_turns(transcript, args.after)
+    for line in turns.lines:
+        print(line)
+    if turns.cursor is not None:
+        print(f'next: --after {turns.cursor}')
+
+
+def _add_store_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        '--store',
+        type=Path,
+        help=f'the store\'s directory (default: ${_STORE_VARIABLE})',
+    )
+
+
+def _add_session_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('session_id', help='the desktop session\'s ID')
+    parser.add_argument(
+        '--sessions-dir',
+        type=Path,
+        help='the desktop app\'s session records'
+        f' (default: {claude_code.default_sessions_dir()})',
+    )
+    parser.add_argument(
+        '--projects-dir',
+        type=Path,
+        help=f'Claude Code\'s transcripts (default: {claude_code.default_projects_dir()})',
+    )
+
+
+def _make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='supercompactor',
         description='Compact agent sessions into a stream of typed records.',
     )
     parser.add_argument('--version', action='version', version=__version__)
-    parser.parse_args(argv)
+    commands = parser.add_subparsers(required=True, metavar='COMMAND')
+
+    init = commands.add_parser('init', help='create a git store')
+    init.add_argument('store_dir', type=Path, metavar='STORE')
+    init.set_defaults(run=_init)
+
+    append = commands.add_parser(
+        'append',
+        help='append records, one JSON object per line on stdin, as one commit',
+        description='Append records, one JSON object per line on stdin, and print'
+        ' the cursor after them. A record without a time gets the current one.',
+    )
+    _add_store_argument(append)
+    append.add_argument('--subject', help='the subject of records that name none')
+    append.set_defaults(run=_append)
+
+    read = commands.add_parser(
+        'read',
+        help='print records after a cursor, one per line with its cursor',
+    )
+    _add_store_argument(read)
+    read.add_argument('--since', metavar='CURSOR', help='the last cursor read')
+    read.add_argument(
+        '--subject',
+        action='append',
+        help='only this subject\'s records (repeatable; default: all)',
+    )
+    read.set_defaults(run=_read)
+
+    snapshot = commands.add_parser('snapshot', help='render subjects\' current state')
+    _add_store_argument(snapshot)
+    snapshot.add_argument(
+        '--subject',
+        action='append',
+        help='a subject to render (repeatable; default: all)',
+    )
+    snapshot.add_argument(
+        '--audience',
+        action='append',
+        help='count only records for this audience (repeatable; default: all)',
+    )
+    snapshot.add_argument('--json', action='store_true', help='print JSON')
+    snapshot.set_defaults(run=_snapshot_command)
+
+    adapter = commands.add_parser('claude-code', help='read Claude Code sessions')
+    adapter_commands = adapter.add_subparsers(required=True, metavar='COMMAND')
+
+    transcript = adapter_commands.add_parser(
+        'transcript',
+        help='print a session\'s current transcript path',
+    )
+    _add_session_arguments(transcript)
+    transcript.add_argument(
+        '--all',
+        action='store_true',
+        help='print earlier transcripts too, oldest first',
+    )
+    transcript.set_defaults(run=_transcript)
+
+    turns = adapter_commands.add_parser(
+        'turns',
+        help='print a condensed view of a session\'s current transcript',
+        description='Print what a session\'s current transcript holds after a'
+        ' message, condensed, then the cursor to pass next time.',
+    )
+    _add_session_arguments(turns)
+    turns.add_argument('--after', metavar='UUID', help='the last message read')
+    turns.set_defaults(run=_turns)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _make_parser().parse_args(argv)
+    try:
+        asyncio.run(args.run(args))
+    except (_store.StoreError, LookupError) as error:
+        _fail(str(error), _FAILURE)
+    except ValueError as error:
+        _fail(str(error))
