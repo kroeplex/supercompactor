@@ -73,16 +73,21 @@ class GitError(_store.StoreError):
     """A git command failed."""
 
 
-def _describe(records: Sequence[_record.Record]) -> str:
+def _describe(
+    records: Sequence[_record.Record],
+    repeats: frozenset[int] = frozenset(),
+) -> str:
     """A commit message naming each record, which ``NEEDS_REF`` relies on.
 
-    A backfilled record reads ``<subject>: backfill <type> <topic>``, so a
-    backfilled ``needs_*`` record doesn't reach ``NEEDS_REF``.
+    A backfilled record reads ``<subject>: backfill <type> <topic>``, and a
+    repeated ask, by its index in ``repeats``, ``<subject>: still <type>
+    <topic>``, so neither reaches ``NEEDS_REF``.
     """
     return _SEPARATOR.join(
-        f'{record.subject}: {'backfill ' if record.backfill else ''}'
+        f'{record.subject}: '
+        f'{'backfill ' if record.backfill else 'still ' if i in repeats else ''}'
         f'{record.type} {record.topic}'
-        for record in records
+        for i, record in enumerate(records)
     )
 
 
@@ -312,6 +317,37 @@ class GitStore:
                 '%s not moved; the next append retries: %s', NEEDS_REF, error
             )
 
+    async def _find_repeats(self, records: Sequence[_record.Record]) -> frozenset[int]:
+        """Which live ``needs_*`` records repeat their topic's current ask.
+
+        A live ``needs_*`` record is a new ask if its topic's latest live record,
+        committed or earlier in the batch, has another type; otherwise the wait
+        it describes was already asked about.
+
+        Returns:
+            The repeats' indexes in ``records``.
+        """
+        latest: dict[str, dict[str, _record.Record]] = {}
+        for subject in {record.subject for record in records}:
+            stored = map(_record.parse_stored, await self.records(subject))
+            latest[subject] = _record.find_latest(
+                record
+                for record in stored
+                if record is not None and not record.backfill
+            )
+        repeats = set()
+        for i, record in enumerate(records):
+            if not record.backfill:
+                previous = latest[record.subject].get(record.topic)
+                if (
+                    record.type.startswith('needs_')
+                    and previous is not None
+                    and previous.type == record.type
+                ):
+                    repeats.add(i)
+                latest[record.subject][record.topic] = record
+        return frozenset(repeats)
+
     async def append(self, records: Sequence[_record.Record]) -> str:
         if not records:
             raise ValueError('nothing to append')
@@ -323,6 +359,7 @@ class GitStore:
         paths = sorted(lines)
         async with self._locked():
             await self._restore(paths)
+            repeats = await self._find_repeats(records)
             for path in paths:
                 self._check_ends_in_newline(path)
             for path, new_lines in lines.items():
@@ -337,7 +374,7 @@ class GitStore:
                 '-q',
                 '--no-verify',
                 '-m',
-                _describe(records),
+                _describe(records, repeats),
                 '--',
                 *paths,
             )

@@ -2,6 +2,7 @@
 
 import pydantic
 import typing
+from collections.abc import Iterable
 from datetime import UTC
 from datetime import datetime
 from typing import Annotated
@@ -133,3 +134,31 @@ class Record(pydantic.BaseModel):
     def to_json(self) -> str:
         """The record as one JSON line, leaving out optional fields not set."""
         return self.model_dump_json(exclude_defaults=True)
+
+
+def parse_stored(raw: dict[str, object]) -> Record | None:
+    """A stored record, or None for one of an unknown type or failing validation."""
+    record = None
+    if raw.get('type') in RECORD_TYPES:
+        try:
+            record = Record.model_validate(raw)
+        except pydantic.ValidationError:
+            pass
+    return record
+
+
+def find_latest(records: Iterable[Record]) -> dict[str, Record]:
+    """Each topic's latest record, by when what it describes happened.
+
+    Ties go to the later record. Topics come in the order their latest record
+    was found.
+    """
+    latest: dict[str, Record] = {}
+    for record in records:
+        if (
+            record.topic not in latest
+            or record.happened >= latest[record.topic].happened
+        ):
+            latest.pop(record.topic, None)
+            latest[record.topic] = record
+    return latest

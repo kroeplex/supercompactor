@@ -131,7 +131,9 @@ When none fits, write a `summary` with `proposed_type`, the type you'd want.
 
 The latest record on a topic decides its state. So while a wait continues,
 write further records on that topic with the same `needs_*` type, and once the
-wait ends, the next record on the topic clears it.
+wait ends, the next record on the topic clears it. A repeated `needs_*` type
+doesn't wake the orchestrator again; a new wait, or a switch between the two,
+does.
 
 **Topics.** A topic is one effort, named by a short snake_case slug such as
 `release_notes`. Reuse your slugs, which `supercompactor snapshot --store STORE

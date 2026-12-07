@@ -41,11 +41,15 @@ one subject's `records`. A cursor is opaque to readers.
   enclosing repo and the environment variables that would point it elsewhere. A
   path without a `.git` directory isn't a store.
 - **Append:** one commit per batch, whose message lists each record as
-  `<subject>: <type> <topic>`, or `<subject>: backfill <type> <topic>` for a
-  backfilled one, separated by `; `. A log whose committed content doesn't end
+  `<subject>: <type> <topic>`, separated by `; `. A backfilled record reads
+  `<subject>: backfill <type> <topic>`, and a repeated ask
+  `<subject>: still <type> <topic>`: a live `needs_*` record whose topic's
+  latest live record, committed or earlier in the batch, has the same type. A log whose committed content doesn't end
   in a newline is refused.
 - **Asks:** `refs/heads/needs` is a chain of its own, with one commit for
-  each batch on `main` that has a live `needs_*` record. Each has an empty
+  each batch on `main` with a new ask: a live `needs_*` record that isn't a
+  repeat, so a topic entering a wait or switching between `needs_user` and
+  `needs_orchestrator`. Each has an empty
   tree, a subject listing the batch's live `needs_*` records, and a
   `Main: <commit>` line naming the batch's commit on `main`, so a reader
   waiting on the ref sees one new commit per ask. A chain continued from a ref
