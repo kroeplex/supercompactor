@@ -124,14 +124,17 @@ backfilled are listed last, apart, with their type, since they may be stale.
     past it, cut back to the last turn end if the read has one, and says
     there's more. The first message that prints anything is kept whatever its
     size.
-  - Each prompt, reply, tool call and tool result is a line. A reply is
-    labelled `assistant`; a prompt by its origin's kind, or failing that its
-    turn's: `user` for a human, `peer <name>` for another session's message,
-    and the kind itself otherwise, such as `task-notification` or
-    `scheduled`. A compaction summary is labelled `compacted`.
-  - `<system-reminder>` text, meta prompts with no origin, thinking,
-    subagents' own messages and a last line still being written are left
-    out.
+  - Each prompt, reply, tool call and tool result is a line, including a
+    prompt that arrives while a turn is running, which a transcript holds as a
+    `queued_command` attachment. A reply is labelled `assistant`; a prompt by
+    its origin's kind, or failing that its turn's: `user` for a human,
+    `peer <name>` for another session's message, and the kind itself
+    otherwise, such as `task-notification` or `scheduled`. A queued task
+    notification with no origin is labelled `task-notification`, and a
+    compaction summary `compacted`.
+  - `<system-reminder>` text, meta prompts with no origin, other attachments,
+    thinking, subagents' own messages and a last line still being written are
+    left out.
   - Prompts, replies and subagents' results are cut to 4,000 characters, and
     other tool inputs and results to 300.
   - The cursor is the last message ID read.

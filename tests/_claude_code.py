@@ -32,6 +32,22 @@ def prompt(uuid: str, text: object, **fields: object) -> dict[str, object]:
     }
 
 
+def queued(uuid: str, text: object, **fields: object) -> dict[str, object]:
+    """A prompt that arrived while a turn was running."""
+    return {
+        'type': 'attachment',
+        'uuid': uuid,
+        'timestamp': '2026-12-01T12:00:00.500Z',
+        'isSidechain': False,
+        'attachment': {
+            'type': 'queued_command',
+            'commandMode': 'prompt',
+            'prompt': text,
+            **fields,
+        },
+    }
+
+
 def reply(uuid: str, *blocks: dict[str, object], **fields: object) -> dict[str, object]:
     return {
         'type': 'assistant',
