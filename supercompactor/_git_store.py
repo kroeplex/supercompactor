@@ -22,19 +22,19 @@ LOG_NAME = 'log.jsonl'
 """Each subject's log, at ``<subject>/log.jsonl``."""
 
 NEEDS_REF = 'refs/heads/needs'
-"""A chain of its own, one commit per live ``needs_*`` batch, for a reader to wait on.
+"""A chain of its own, one commit per batch with a new ask, for a reader to wait on.
 
-Each commit has an empty tree, a subject naming the batch's live ``needs_*``
-records, and a ``Main:`` trailer naming the commit on ``main`` that holds them,
-so a reader waiting on the ref is woken once per ask, not for every commit
-``main`` got in between.
+Each commit has an empty tree, a subject naming the batch's new asks, and a
+``Main:`` trailer naming the commit on ``main`` that holds them, so a reader
+waiting on the ref is woken once per new ask, not for every commit ``main``
+got in between.
 """
 
 _MAIN_TRAILER = 'Main'
 """The trailer on a ``NEEDS_REF`` commit naming its commit on ``main``."""
 
 _NEEDS_GREP = ': needs_'
-"""How a commit message names a live ``needs_*`` record (see ``_describe``)."""
+"""How a commit message names a new ask (see ``_describe_record``)."""
 
 _SEPARATOR = '; '
 """Between the records a commit message names."""
@@ -73,16 +73,30 @@ class GitError(_store.StoreError):
     """A git command failed."""
 
 
-def _describe(records: Sequence[_record.Record]) -> str:
-    """A commit message naming each record, which ``NEEDS_REF`` relies on.
+def _describe_record(record: _record.Record, repeat: bool) -> str:
+    """How a commit message names a record.
 
-    A backfilled record reads ``<subject>: backfill <type> <topic>``, so a
-    backfilled ``needs_*`` record doesn't reach ``NEEDS_REF``.
+    A backfilled record reads ``<subject>: backfill <type> <topic>``, and a
+    repeated ask ``<subject>: still <type> <topic>``, so neither matches
+    ``_NEEDS_GREP`` and reaches ``NEEDS_REF``; any other record reads
+    ``<subject>: <type> <topic>``.
     """
+    if record.backfill:
+        marker = 'backfill '
+    elif repeat:
+        marker = 'still '
+    else:
+        marker = ''
+    return f'{record.subject}: {marker}{record.type} {record.topic}'
+
+
+def _describe(
+    records: Sequence[_record.Record],
+    repeats: frozenset[int] = frozenset(),
+) -> str:
+    """A commit message naming each record; ``repeats`` holds repeated asks' indexes."""
     return _SEPARATOR.join(
-        f'{record.subject}: {'backfill ' if record.backfill else ''}'
-        f'{record.type} {record.topic}'
-        for record in records
+        _describe_record(record, i in repeats) for i, record in enumerate(records)
     )
 
 
@@ -251,7 +265,7 @@ class GitStore:
         return lines[-1] if lines else tip
 
     async def _find_asks(self, tip: str) -> list[tuple[str, str]]:
-        """The live ``needs_*`` commits on ``main`` missing from the chain.
+        """The commits on ``main`` with a new ask that the chain is missing.
 
         They're the ones after the commit the chain's tip names, oldest first.
         With no tip, or one naming a commit outside ``main``'s history, only
@@ -278,7 +292,7 @@ class GitStore:
         ]
 
     async def _sync_needs(self) -> None:
-        """Add a ``NEEDS_REF`` commit for each live ``needs_*`` batch it lacks.
+        """Add a ``NEEDS_REF`` commit for each batch with a new ask it lacks.
 
         A failure is logged rather than raised, since the records it follows
         have landed; the next append adds what's missing.
@@ -312,6 +326,50 @@ class GitStore:
                 '%s not moved; the next append retries: %s', NEEDS_REF, error
             )
 
+    async def _find_repeats(self, records: Sequence[_record.Record]) -> frozenset[int]:
+        """Which live ``needs_*`` records repeat their topic's current ask.
+
+        A live ``needs_*`` record repeats an ask when its topic's latest record,
+        backfilled ones included, committed or earlier in the batch, is a live
+        one of the same type. So a topic entering a wait, switching between the
+        two, or picking up again after a catch-up is a new ask. A log that
+        can't be read for this is logged, and its asks all count as new.
+
+        Returns:
+            The repeats' indexes in ``records``.
+        """
+        asking = {
+            record.subject
+            for record in records
+            if record.type.startswith('needs_') and not record.backfill
+        }
+        latest: dict[str, dict[str, _record.Record]] = {}
+        for subject in asking:
+            try:
+                stored = map(_record.parse_stored, await self.records(subject))
+                latest[subject] = _record.find_latest(
+                    record for record in stored if record is not None
+                )
+            except _store.StoreError as error:
+                _LOGGER.warning('%s: every ask counts as new: %s', subject, error)
+        repeats = set()
+        for i, record in enumerate(records):
+            topics = latest.get(record.subject)
+            previous = topics.get(record.topic) if topics is not None else None
+            if (
+                record.type.startswith('needs_')
+                and not record.backfill
+                and previous is not None
+                and not previous.backfill
+                and previous.type == record.type
+            ):
+                repeats.add(i)
+            if topics is not None and (
+                previous is None or record.happened >= previous.happened
+            ):
+                topics[record.topic] = record
+        return frozenset(repeats)
+
     async def append(self, records: Sequence[_record.Record]) -> str:
         if not records:
             raise ValueError('nothing to append')
@@ -323,6 +381,7 @@ class GitStore:
         paths = sorted(lines)
         async with self._locked():
             await self._restore(paths)
+            repeats = await self._find_repeats(records)
             for path in paths:
                 self._check_ends_in_newline(path)
             for path, new_lines in lines.items():
@@ -337,7 +396,7 @@ class GitStore:
                 '-q',
                 '--no-verify',
                 '-m',
-                _describe(records),
+                _describe(records, repeats),
                 '--',
                 *paths,
             )

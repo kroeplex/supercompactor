@@ -12,7 +12,6 @@ in one of them, so neither a record's content nor the state it set reaches a
 broader view than its own.
 """
 
-import pydantic
 from . import _record
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -63,16 +62,6 @@ class Snapshot:
     """Records left out for an unknown type, or failing validation."""
 
 
-def _parse(raw: dict[str, object]) -> _record.Record | None:
-    record = None
-    if raw.get('type') in _record.RECORD_TYPES:
-        try:
-            record = _record.Record.model_validate(raw)
-        except pydantic.ValidationError:
-            pass
-    return record
-
-
 def build(
     subject: str,
     raw_records: Iterable[dict[str, object]],
@@ -88,18 +77,9 @@ def build(
     Returns:
         None if no topic is shown.
     """
-    latest: dict[str, _record.Record] = {}
-    skipped = 0
-    for raw in raw_records:
-        record = _parse(raw)
-        if record is None:
-            skipped += 1
-        elif (
-            record.topic not in latest
-            or record.happened >= latest[record.topic].happened
-        ):
-            latest.pop(record.topic, None)
-            latest[record.topic] = record
+    parsed = [_record.parse_stored(raw) for raw in raw_records]
+    latest = _record.find_latest(record for record in parsed if record is not None)
+    skipped = parsed.count(None)
     topics = tuple(
         Topic(slug=slug, state=_STATES.get(record.type, 'open'), latest=record)
         for slug, record in sorted(
