@@ -42,17 +42,30 @@ one subject's `records`. A cursor is opaque to readers.
   path without a `.git` directory isn't a store.
 - **Append:** one commit per batch, whose message lists each record as
   `<subject>: <type> <topic>`, or `<subject>: backfill <type> <topic>` for a
-  backfilled one, separated by `; `. After each commit, `refs/heads/needs`
-  moves to the latest commit whose message has a live `needs_*` record, so a
-  crash between the commit and the move heals at the next append.
-  A failed move is logged as a warning rather than failing the append, whose
-  records have landed.
-  A log whose committed content doesn't end in a newline is refused.
+  backfilled one, separated by `; `. A log whose committed content doesn't end
+  in a newline is refused.
+- **Asks:** `refs/heads/needs` is a chain of its own, with one commit for
+  each batch on `main` that has a live `needs_*` record. Each has an empty
+  tree, a subject listing the batch's live `needs_*` records, and a
+  `Main: <commit>` line naming the batch's commit on `main`, so a reader
+  waiting on the ref sees one new commit per ask. A chain continued from a ref
+  in the previous form runs on into `main`'s history below the switch, so a
+  reader tells asks by their `Main:` line.
+  - After each append, the chain gains a commit for every such batch after the
+    one its tip names, so a crash between the two heals at the next append.
+    A failure is logged as a warning rather than failing the append, whose
+    records have landed.
+  - The `Main:` line is read from the commit body directly, whatever the
+    user's trailer config. A tip without one is taken as a commit on `main`
+    and continued from. With no tip, or one that names a commit outside
+    `main`'s history, only the latest ask is added.
 - **Concurrency:** appends hold an `flock` on `supercompactor.lock` in the git
-  directory from writing to committing, so writers wait for each other.
-- **Recovery,** under the lock: an `index.lock` older than a minute is taken to
-  be a dead writer's and removed, and uncommitted changes to the logs being
-  written, such as a partial line, are undone.
+  directory for the whole append, from writing the logs to extending the
+  chain, so writers wait for each other.
+- **Recovery,** under the lock: an `index.lock`, `main.lock` or `needs.lock`
+  older than a minute is taken to be a dead writer's and removed, and
+  uncommitted changes to the logs being written, such as a partial line, are
+  undone.
 - **Read:** the cursor is a commit. Reading after it lists the lines each later
   commit added to a log, in commit order, splitting on `\n` only. A cursor that
   isn't in `HEAD`'s history, a commit that removed a line, or a line that isn't
