@@ -453,3 +453,106 @@ async def test_GitStore__append__a_backfilled_wait_doesn_t_make_a_live_ask_a_rep
     )
     live = await store.append([make_record(type='needs_user')])
     assert _read_asks(store_dir) == [('alpha: needs_user release_notes', live)]
+
+
+async def test_GitStore__append__a_wait_picked_up_after_a_catch_up_is_new(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user', time='2026-12-01T10:00:00Z')])
+    await store.append(
+        [
+            make_record(
+                time='2026-12-02T09:00:00Z',
+                as_of='2026-12-01T11:00:00Z',
+                backfill=True,
+                text='Answered.',
+            ),
+            make_record(
+                type='needs_user',
+                time='2026-12-02T09:00:00Z',
+                as_of='2026-12-01T12:00:00Z',
+                backfill=True,
+                text='Asked something else.',
+            ),
+        ],
+    )
+    picked_up = await store.append(
+        [make_record(type='needs_user', time='2026-12-02T09:05:00Z')],
+    )
+    assert _read_asks(store_dir)[0] == ('alpha: needs_user release_notes', picked_up)
+
+
+async def test_GitStore__append__a_new_wait_of_the_same_type_after_an_answer(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user', text='Ship it?')])
+    batch = await store.append(
+        [
+            make_record(text='The user said ship.'),
+            make_record(type='needs_user', text='Which channel?'),
+        ],
+    )
+    assert _read_asks(store_dir)[0] == ('alpha: needs_user release_notes', batch)
+
+
+async def test_GitStore__append__a_backfilled_wait_earlier_in_the_batch(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    batch = await store.append(
+        [
+            make_record(
+                type='needs_user',
+                as_of='2026-11-30T12:00:00Z',
+                backfill=True,
+            ),
+            make_record(type='needs_user'),
+        ],
+    )
+    assert _read_asks(store_dir) == [('alpha: needs_user release_notes', batch)]
+
+
+async def test_GitStore__append__asks_are_per_subject(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    alpha = await store.append([make_record(type='needs_user')])
+    beta = await store.append([make_record(type='needs_user', subject='beta')])
+    assert [main for _, main in _read_asks(store_dir)] == [beta, alpha]
+
+
+async def test_GitStore__append__only_a_needs_record_repeats(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    await store.append([make_record(text='More.')])
+    assert _git(store_dir, 'log', '-1', '--format=%s').strip() == (
+        'alpha: summary release_notes'
+    )
+
+
+async def test_GitStore__append__the_latest_committed_record_is_by_when_it_happened(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user', time='2026-12-01T12:00:00Z')])
+    await store.append(
+        [make_record(time='2026-12-01T12:10:00Z', as_of='2026-12-01T11:00:00Z')],
+    )
+    await store.append([make_record(type='needs_user', time='2026-12-01T12:20:00Z')])
+    assert _git(store_dir, 'log', '-1', '--format=%s').strip() == (
+        'alpha: still needs_user release_notes'
+    )
+
+
+async def test_GitStore__append__an_unreadable_log_counts_every_ask_as_new(
+    store_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user')])
+    with open(store_dir / 'alpha' / 'log.jsonl', 'a', encoding='utf-8') as file:
+        file.write('not json\n')
+    _git(store_dir, 'commit', '-q', '-am', 'Corrupt')
+    again = await store.append([make_record(type='needs_user')])
+    assert _read_asks(store_dir)[0][1] == again
+    assert 'every ask counts as new' in caplog.text

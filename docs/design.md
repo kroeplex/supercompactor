@@ -43,16 +43,19 @@ one subject's `records`. A cursor is opaque to readers.
 - **Append:** one commit per batch, whose message lists each record as
   `<subject>: <type> <topic>`, separated by `; `. A backfilled record reads
   `<subject>: backfill <type> <topic>`, and a repeated ask
-  `<subject>: still <type> <topic>`: a live `needs_*` record whose topic's
-  latest live record, committed or earlier in the batch, has the same type. A log whose committed content doesn't end
+  `<subject>: still <type> <topic>`. A log whose committed content doesn't end
   in a newline is refused.
-- **Asks:** `refs/heads/needs` is a chain of its own, with one commit for
-  each batch on `main` with a new ask: a live `needs_*` record that isn't a
-  repeat, so a topic entering a wait or switching between `needs_user` and
-  `needs_orchestrator`. Each has an empty
-  tree, a subject listing the batch's live `needs_*` records, and a
-  `Main: <commit>` line naming the batch's commit on `main`, so a reader
-  waiting on the ref sees one new commit per ask. A chain continued from a ref
+- **Repeated asks:** a live `needs_*` record repeats an ask when its topic's
+  latest record, by when it happened, backfilled ones included, committed or
+  earlier in the batch, is a live record of the same type. Any other live
+  `needs_*` record is a new ask: a topic entering a wait, switching between
+  `needs_user` and `needs_orchestrator`, or picking a wait up after a
+  catch-up. Only subjects with a live `needs_*` record in the batch are read
+  for this, and a log that can't be read is logged and its asks count as new.
+- **Asks:** `refs/heads/needs` is a chain of its own, with one commit for each
+  batch on `main` with a new ask. Each has an empty tree, a subject listing the
+  batch's new asks, and a `Main: <commit>` line naming the batch's commit on
+  `main`, so a reader waiting on the ref sees one new commit per new ask. A chain continued from a ref
   in the previous form runs on into `main`'s history below the switch, so a
   reader tells asks by their `Main:` line.
   - After each append, the chain gains a commit for every such batch after the

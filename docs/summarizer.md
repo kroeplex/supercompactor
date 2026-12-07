@@ -133,7 +133,9 @@ The latest record on a topic decides its state. So while a wait continues,
 write further records on that topic with the same `needs_*` type, and once the
 wait ends, the next record on the topic clears it. A repeated `needs_*` type
 doesn't wake the orchestrator again; a new wait, or a switch between the two,
-does.
+does. When a wait ends and another of the same type starts on the topic, write
+a record ending the first, such as a `summary` of the answer, before the new
+`needs_*` in the same append; otherwise the new one reads as the same wait.
 
 **Topics.** A topic is one effort, named by a short snake_case slug such as
 `release_notes`. Reuse your slugs, which `supercompactor snapshot --store STORE
