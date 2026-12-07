@@ -297,3 +297,50 @@ def read_turns(
     if after is not None and not started:
         raise LookupError(f'{after} is in none of the session\'s transcripts')
     return Turns(lines=window.lines, cursor=window.cursor or after, more=window.full)
+
+
+@dataclass(frozen=True)
+class Times:
+    """When things happened in a session's transcripts."""
+
+    last_turn_end: datetime | None
+    """When the latest main-thread turn ended, in any of the transcripts."""
+
+    message: datetime | None
+    """When the message asked about was written, if it was found."""
+
+
+def _find_message(text: str, uuid: str) -> dict[str, object]:
+    """The transcript entry with ID ``uuid`` in ``text``, or nothing."""
+    entry: dict[str, object] = {}
+    index = text.find(uuid) if uuid else -1
+    while index != -1 and entry.get('uuid') != uuid:
+        start = text.rfind('\n', 0, index) + 1
+        end = text.find('\n', index)
+        end = len(text) if end == -1 else end
+        entry = _parse_line(text[start:end])
+        index = text.find(uuid, end)
+    return entry if entry.get('uuid') == uuid else {}
+
+
+def read_times(transcripts: Sequence[Path], uuid: str | None = None) -> Times:
+    """When a session's latest turn ended, and when message ``uuid`` was written.
+
+    Transcripts aren't always in time order, so each is read, and the latest
+    turn end of all of them counts.
+    """
+    last_turn_end: datetime | None = None
+    message: datetime | None = None
+    for transcript in transcripts:
+        text = transcript.read_text(encoding='utf-8', errors='replace')
+        lines = (line for line in reversed(text.split('\n')) if 'end_turn' in line)
+        turn_end = next(
+            (entry for entry in map(_parse_line, lines) if _ends_turn(entry)),
+            {},
+        )
+        ended = _parse_timestamp(turn_end.get('timestamp'))
+        if ended is not None and (last_turn_end is None or ended > last_turn_end):
+            last_turn_end = ended
+        if message is None and uuid:
+            message = _parse_timestamp(_find_message(text, uuid).get('timestamp'))
+    return Times(last_turn_end=last_turn_end, message=message)

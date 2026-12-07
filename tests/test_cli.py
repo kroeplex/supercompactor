@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from supercompactor import __version__
 from supercompactor import _cli
+from supercompactor import _status
 from tests._claude_code import prompt
 from tests._claude_code import reply
 from tests._claude_code import write_history
@@ -202,3 +203,42 @@ def test_main__claude_code__bad_session(
     with pytest.raises(SystemExit) as excinfo:
         run('claude-code', 'turns', session_id, *dirs)
     assert excinfo.value.code == status
+
+
+def test_main__status(
+    run: Run,
+    store_dir: Path,
+    tmp_path: Path,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    run('init', str(store_dir))
+    run('append', '--store', str(store_dir), stdin=make_record().to_json())
+    states = tmp_path / 'states'
+    (states / 'alpha').mkdir(parents=True)
+    mocker.patch.object(_status, 'find_watched_configs', return_value=frozenset())
+    output = run('status', '--store', str(store_dir), '--states', str(states), '--json')
+    assert [(item['subject'], item['state']) for item in json.loads(output)] == [
+        ('alpha', 'stopped'),
+    ]
+    assert run('status', '--store', str(store_dir), '--states', str(states)).startswith(
+        'subject'
+    )
+
+
+@pytest.mark.parametrize(
+    'argv',
+    [
+        pytest.param(('--stale', '15'), id='no-unit'),
+        pytest.param(('--stale', 'soon'), id='not-a-duration'),
+        pytest.param(('--states', '/nonexistent'), id='missing-states'),
+    ],
+)
+def test_main__status__bad_arguments(
+    run: Run,
+    store_dir: Path,
+    argv: tuple[str, ...],
+) -> None:
+    run('init', str(store_dir))
+    with pytest.raises(SystemExit) as excinfo:
+        run('status', '--store', str(store_dir), '--states', str(store_dir), *argv)
+    assert excinfo.value.code == 2

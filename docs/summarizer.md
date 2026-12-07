@@ -13,7 +13,23 @@ as written.
 | `STORE` | The stream's path. |
 | `AUDIENCE` | The audience labels, and which places are private. |
 | `ORCHESTRATOR` | The session whose questions you answer. |
-| `STATE` | A directory of your own, for your botwatch config, state and cursor. |
+| `STATE` | A directory of your own, named `SUBJECT`, in the directory holding every summarizer's (`STATES`). |
+
+### Keeping summarizers alive
+
+A summarizer's watch is a background command, so it ends with the app or the
+session's process, and nothing then wakes the summarizer to start it again; a
+session's own timers end the same way. Run a keeper that outlives them, such as
+a scheduled task in the Claude desktop app every 30 minutes, with a prompt
+like:
+
+> Run `supercompactor status --store STORE --states STATES --json`. For each
+> subject whose `state` is `stopped` and that has a `summarizer`, send that
+> session the message "Your watch has stopped; restart it as your brief's
+> Staying alive section says." Do nothing else.
+
+`supercompactor status` also shows a summarizer that has fallen behind its
+subject.
 
 ---
 
@@ -92,9 +108,22 @@ sources:
 ```
 
 Run `botwatch run --config STATE/watch.yaml --state STATE/state.yaml` in the
-background. When it exits, do a wake, then run it again with `--ack SEQ`, the
-`seq` of the last line it printed. An exit with no output is a quiet timeout:
-just wait again.
+background, with `STATE` as an absolute path. When it exits, do a wake, then
+run it again with `--ack SEQ`, the `seq` of the last line it printed. An exit
+with no output is a quiet timeout: just wait again.
+
+## Staying alive
+
+Your watch ends if the app restarts or your session's process does, and then
+nothing wakes you. So:
+
+- **Leave a trail.** Keep `SESSION` in `STATE/session` and your own session ID
+  in `STATE/summarizer`, so `supercompactor status` and a keeper can find you.
+- **Start a watch only when none runs.** Before starting one, check
+  `supercompactor status --store STORE --states STATES --subject SUBJECT`:
+  `stopped` means none runs. Two runs on one state file conflict.
+- **When a message says your watch has stopped,** check the same way, start
+  it if it's stopped, and do a wake to catch up on what you missed.
 
 ## Records
 

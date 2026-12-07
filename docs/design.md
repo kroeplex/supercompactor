@@ -136,6 +136,25 @@ backfilled are listed last, apart, with their type, since they may be stale.
     other tool inputs and results to 300.
   - The cursor is the last message ID read.
 
+## Status
+
+`supercompactor status` tells whether each subject's summarizer is keeping up.
+It reads a directory holding a state directory per summarizer, named for its
+subject, with its botwatch config (`watch.yaml`), its subject's session ID
+(`session`), its own session ID (`summarizer`) and its cursor (`cursor`). For
+each subject in the store or that directory:
+
+- **watching:** whether a botwatch process on this machine runs that config,
+  from `ps`, with a relative config resolved against its process's working
+  directory (`lsof`).
+- **last turn end:** the latest main-thread turn end in the subject's
+  transcripts, and **cursor at,** when the message in `cursor` was written.
+- **last record:** when the summarizer last wrote a record.
+- **state:** `stopped` without a watch; `behind` when the last turn end is
+  older than `--stale` (15 minutes by default) and newer than the cursor;
+  `unknown` when the files or transcripts to tell are missing, with a note
+  saying which; and `ok` otherwise.
+
 ## The command
 
 `supercompactor` (`supercompactor._cli`):
@@ -148,7 +167,9 @@ backfilled are listed last, apart, with their type, since they may be stale.
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
+| `status [--states DIR] [--subject S]… [--stale DURATION] [--json]` | Show whether each subject's summarizer is keeping up. |
 
-The store comes from `--store` or `$SUPERCOMPACTOR_STORE`. Exit status 2 means
+The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states
+from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the
 file system couldn't do what was asked.

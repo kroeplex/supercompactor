@@ -344,3 +344,25 @@ def test_read_turns__a_timestamp_without_an_offset_is_utc(tmp_path: Path) -> Non
         until=datetime(2026, 12, 1, 11, tzinfo=UTC),
     )
     assert turns.cursor == 'u1'
+
+
+def test_read_times(tmp_path: Path) -> None:
+    newer = write_transcript(
+        tmp_path,
+        'a',
+        [
+            _timed(
+                reply('a1', {'type': 'text', 'text': 'One'}), '2026-12-02T10:00:00Z'
+            ),
+            _timed(prompt('u2', 'Two'), '2026-12-02T10:05:00Z'),
+        ],
+    )
+    older = write_transcript(
+        tmp_path,
+        'b',
+        [_timed(reply('b1', {'type': 'text', 'text': 'Old'}), '2026-12-01T10:00:00Z')],
+    )
+    times = claude_code.read_times([newer, older], 'b1')
+    assert times.last_turn_end == datetime(2026, 12, 2, 10, tzinfo=UTC)
+    assert times.message == datetime(2026, 12, 1, 10, tzinfo=UTC)
+    assert claude_code.read_times([newer], 'missing').message is None
