@@ -11,16 +11,22 @@ from . import __version__
 from . import _git_store
 from . import _record
 from . import _snapshot
+from . import _status
 from . import _store
 from . import claude_code
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import NoReturn
 from typing import TextIO
 
 _STORE_VARIABLE = 'SUPERCOMPACTOR_STORE'
+
+_STATES_VARIABLE = 'SUPERCOMPACTOR_STATES'
+
+_DURATION_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 
 _USAGE_ERROR = 2
 """The exit status for a bad command line or input."""
@@ -110,6 +116,33 @@ async def _snapshot_command(args: argparse.Namespace) -> None:
         print('\n'.join(_snapshot.render_markdown(snapshot) for snapshot in snapshots))
 
 
+def _get_states(args: argparse.Namespace) -> Path:
+    path: Path | None = args.states
+    if path is None:
+        variable = os.environ.get(_STATES_VARIABLE)
+        if not variable:
+            _fail(f'no states: pass --states or set ${_STATES_VARIABLE}')
+        path = Path(variable)
+    if not path.is_dir():
+        _fail(f'{path} is not a directory')
+    return path
+
+
+async def _status_command(args: argparse.Namespace) -> None:
+    options = _status.Options(stale=args.stale, now=datetime.now(UTC))
+    statuses = await _status.check(
+        _get_store(args),
+        _get_states(args),
+        options,
+        args.subject or (),
+        all_subjects=args.all,
+    )
+    if args.json:
+        print(json.dumps(_status.to_json(statuses), indent=2))
+    else:
+        print(_status.render_text(statuses), end='')
+
+
 async def _transcript(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
     paths = claude_code.list_transcripts(session, args.projects_dir)
@@ -151,6 +184,13 @@ def _parse_time(text: str) -> datetime:
     if time.tzinfo is None:
         raise argparse.ArgumentTypeError(f'not a time with a timezone: {text!r}')
     return time
+
+
+def _parse_duration(text: str) -> timedelta:
+    number, unit = text[:-1], text[-1:]
+    if not number.isdigit() or unit not in _DURATION_UNITS:
+        raise argparse.ArgumentTypeError(f'not a duration such as 15m: {text!r}')
+    return timedelta(seconds=int(number) * _DURATION_UNITS[unit])
 
 
 def _parse_positive(text: str) -> int:
@@ -239,6 +279,45 @@ def _make_parser() -> argparse.ArgumentParser:
     )
     snapshot.add_argument('--json', action='store_true', help='print JSON')
     snapshot.set_defaults(run=_snapshot_command)
+
+    status = commands.add_parser(
+        'status',
+        help='show whether each subject\'s summarizer is keeping up',
+        description='Show, for each subject with a state directory, whether its'
+        ' summarizer\'s watch is running, when its transcript\'s last turn'
+        ' ended, when the message its summarizer last read was written, when'
+        ' the oldest turn end after that message was written, and when the'
+        ' summarizer last wrote a record. A subject is stopped without a'
+        ' running watch, behind when a turn that ended more than --stale ago'
+        ' is unread, and unknown when that can\'t be told.',
+    )
+    _add_store_argument(status)
+    status.add_argument(
+        '--states',
+        type=Path,
+        help='the directory holding a state directory per subject'
+        f' (default: ${_STATES_VARIABLE})',
+    )
+    subjects = status.add_mutually_exclusive_group()
+    subjects.add_argument(
+        '--subject',
+        action='append',
+        help='a subject to show (repeatable; default: those with a state directory)',
+    )
+    subjects.add_argument(
+        '--all',
+        action='store_true',
+        help='show the store\'s subjects without a state directory too',
+    )
+    status.add_argument(
+        '--stale',
+        type=_parse_duration,
+        default=timedelta(minutes=15),
+        metavar='DURATION',
+        help='how long a turn end can go unread, such as 15m (the default)',
+    )
+    status.add_argument('--json', action='store_true', help='print JSON')
+    status.set_defaults(run=_status_command)
 
     adapter = commands.add_parser('claude-code', help='read Claude Code sessions')
     adapter_commands = adapter.add_subparsers(required=True, metavar='COMMAND')

@@ -344,3 +344,81 @@ def test_read_turns__a_timestamp_without_an_offset_is_utc(tmp_path: Path) -> Non
         until=datetime(2026, 12, 1, 11, tzinfo=UTC),
     )
     assert turns.cursor == 'u1'
+
+
+def _ended(uuid: str, timestamp: str, **fields: object) -> dict[str, object]:
+    """A main-thread turn end, unless ``fields`` say otherwise."""
+    return _timed(reply(uuid, {'type': 'text', 'text': 'Done.'}, **fields), timestamp)
+
+
+def test_read_times(tmp_path: Path) -> None:
+    newer = write_transcript(
+        tmp_path,
+        'a',
+        [
+            _ended('a1', '2026-12-02T10:00:00Z'),
+            _timed(prompt('u2', 'Two'), '2026-12-02T10:05:00Z'),
+        ],
+    )
+    older = write_transcript(tmp_path, 'b', [_ended('b1', '2026-12-01T10:00:00Z')])
+    assert claude_code.read_times([newer, older], 'b1') == claude_code.Times(
+        last_turn_end=datetime(2026, 12, 2, 10, tzinfo=UTC),
+        found=True,
+        message=datetime(2026, 12, 1, 10, tzinfo=UTC),
+        oldest_unread=None,
+    )
+
+
+def test_read_times__the_oldest_unread_main_thread_turn_end(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            _ended('r0', '2026-12-01T10:00:00Z'),
+            _timed(prompt('u1', 'Next'), '2026-12-01T10:01:00Z'),
+            _ended('s1', '2026-12-01T10:02:00Z', isSidechain=True),
+            _ended('r1', '2026-12-01T10:05:00Z'),
+            _timed(prompt('u2', 'Last'), '2026-12-01T12:50:00Z'),
+            _ended('r2', '2026-12-01T12:55:00Z'),
+        ],
+    )
+    times = claude_code.read_times([transcript], 'r0')
+    assert times.oldest_unread == datetime(2026, 12, 1, 10, 5, tzinfo=UTC)
+    assert times.last_turn_end == datetime(2026, 12, 1, 12, 55, tzinfo=UTC)
+
+
+def test_read_times__from_the_cursor_s_first_copy_counting_a_replay_once(
+    tmp_path: Path,
+) -> None:
+    earlier = write_transcript(
+        tmp_path,
+        'a',
+        [
+            _ended('t0', '2026-12-01T09:00:00Z'),
+            _timed(prompt('c1', 'Cursor'), '2026-12-01T10:00:00Z'),
+            _ended('x1', '2026-12-01T10:30:00Z'),
+        ],
+    )
+    replaying = write_transcript(
+        tmp_path,
+        'b',
+        [
+            _ended('t0', '2026-12-01T09:00:00Z'),
+            _timed(prompt('c1', 'Cursor'), '2026-12-01T11:00:00Z'),
+            _ended('x2', '2026-12-01T11:30:00Z'),
+        ],
+    )
+    times = claude_code.read_times([earlier, replaying], 'c1')
+    assert times.message == datetime(2026, 12, 1, 10, tzinfo=UTC)
+    assert times.oldest_unread == datetime(2026, 12, 1, 10, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize('after', [None, 'missing'])
+def test_read_times__without_the_message(tmp_path: Path, after: str | None) -> None:
+    transcript = write_transcript(tmp_path, 'a', [_ended('a1', '2026-12-01T10:00:00Z')])
+    assert claude_code.read_times([transcript], after) == claude_code.Times(
+        last_turn_end=datetime(2026, 12, 1, 10, tzinfo=UTC),
+        found=False,
+        message=None,
+        oldest_unread=None,
+    )

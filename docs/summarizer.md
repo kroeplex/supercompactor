@@ -2,7 +2,9 @@
 
 The prompt for a summarizer (σ) session. Whoever starts one, such as a
 reconciler or an orchestrator, fills in the inputs below and gives it the rest
-as written.
+as written. How a summarizer waits and stays alive depends on what drives its
+session: [Driver: the Claude desktop app](#driver-the-claude-desktop-app) covers
+the desktop app, and a different driver replaces that section.
 
 ## Inputs
 
@@ -13,7 +15,29 @@ as written.
 | `STORE` | The stream's path. |
 | `AUDIENCE` | The audience labels, and which places are private. |
 | `ORCHESTRATOR` | The session whose questions you answer. |
-| `STATE` | A directory of your own, for your botwatch config, state and cursor. |
+| `STATE` | A directory of your own, named `SUBJECT`, in the directory holding every summarizer's (`STATES`). |
+
+## Keeping summarizers alive
+
+Under the desktop app, a summarizer's watch is a background command, so it ends
+with the app or the session's process, and nothing then wakes the summarizer to
+start it again; a session's own timers end the same way. Run a keeper that
+outlives them, such as a scheduled task in the desktop app every 30 minutes,
+with a prompt like:
+
+> Run:
+>
+> ```bash
+> supercompactor status --store STORE --states STATES --json \
+>   | jq '[.[] | select(.state == "stopped" and .summarizer)]'
+> ```
+>
+> Send each subject's `summarizer` session it lists the message "Your watch may
+> have stopped. Check it as your brief's Staying alive section says: if it's
+> stopped, start it and do a wake; otherwise do nothing." Do nothing else.
+
+`supercompactor status` also shows a summarizer that has fallen behind its
+subject.
 
 ---
 
@@ -73,9 +97,14 @@ then read on with `--after` the `next:` cursor and the same `--from` and
 your live one, in `STATE/backfill-cursor`. Every record is backfill, and
 subagents can take the windows as above.
 
-## Waiting
+## Driver: the Claude desktop app
 
-Wait with botwatch's file source (botwatch 0.11 or later) on the transcript,
+The desktop app runs your session, and wakes you when a background command
+exits or another session messages you.
+
+### Waiting
+
+Wait with botwatch's file source (botwatch 0.12 or later) on the transcript,
 filtered to turn ends, in a background command so you stay idle and can answer
 questions meanwhile. A config in `STATE/watch.yaml`, with `TRANSCRIPT` the path
 from step 1:
@@ -92,9 +121,24 @@ sources:
 ```
 
 Run `botwatch run --config STATE/watch.yaml --state STATE/state.yaml` in the
-background. When it exits, do a wake, then run it again with `--ack SEQ`, the
-`seq` of the last line it printed. An exit with no output is a quiet timeout:
-just wait again.
+background, with `STATE` as an absolute path. When it exits, do a wake, then
+run it again with `--ack SEQ`, the `seq` of the last line it printed. A run
+that exits having printed nothing either reached its quiet timeout, so just
+wait again, or, exiting 143, was replaced by a newer run on the same state
+file, so don't start another.
+
+### Staying alive
+
+Your watch ends if the app restarts or your session's process does, and then
+nothing wakes you. So:
+
+- **Leave a trail,** so `supercompactor status` and a keeper can find you:
+  `SESSION` in `STATE/session`, and in `STATE/summarizer` your own desktop
+  session ID, the same kind as `SESSION` (`local_…`), which your session tools
+  report.
+- **When a message says your watch has stopped,** check `supercompactor status
+  --store STORE --states STATES --subject SUBJECT`. If it says `stopped`, start
+  the watch and do a wake to catch up on what you missed; otherwise do nothing.
 
 ## Records
 

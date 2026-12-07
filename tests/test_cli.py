@@ -202,3 +202,47 @@ def test_main__claude_code__bad_session(
     with pytest.raises(SystemExit) as excinfo:
         run('claude-code', 'turns', session_id, *dirs)
     assert excinfo.value.code == status
+
+
+def test_main__status(run: Run, store_dir: Path, tmp_path: Path) -> None:
+    run('init', str(store_dir))
+    run('append', '--store', str(store_dir), stdin=make_record().to_json())
+    run(
+        'append',
+        '--store',
+        str(store_dir),
+        stdin=make_record(subject='beta').to_json(),
+    )
+    states = tmp_path / 'states'
+    (states / 'alpha').mkdir(parents=True)
+    status = ('status', '--store', str(store_dir), '--states', str(states))
+    shown = json.loads(run(*status, '--json'))
+    assert [(item['subject'], item['state']) for item in shown] == [
+        ('alpha', 'stopped'),
+    ]
+    shown = json.loads(run(*status, '--all', '--json'))
+    assert [(item['subject'], item['state']) for item in shown] == [
+        ('alpha', 'stopped'),
+        ('beta', 'unknown'),
+    ]
+    assert run(*status).startswith('subject')
+
+
+@pytest.mark.parametrize(
+    'argv',
+    [
+        pytest.param(('--stale', '15'), id='no-unit'),
+        pytest.param(('--stale', 'soon'), id='not-a-duration'),
+        pytest.param(('--states', '/nonexistent'), id='missing-states'),
+        pytest.param(('--subject', 'alpha', '--all'), id='subject-and-all'),
+    ],
+)
+def test_main__status__bad_arguments(
+    run: Run,
+    store_dir: Path,
+    argv: tuple[str, ...],
+) -> None:
+    run('init', str(store_dir))
+    with pytest.raises(SystemExit) as excinfo:
+        run('status', '--store', str(store_dir), '--states', str(store_dir), *argv)
+    assert excinfo.value.code == 2
