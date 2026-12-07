@@ -42,12 +42,20 @@ one subject's `records`. A cursor is opaque to readers.
   path without a `.git` directory isn't a store.
 - **Append:** one commit per batch, whose message lists each record as
   `<subject>: <type> <topic>`, or `<subject>: backfill <type> <topic>` for a
-  backfilled one, separated by `; `. After each commit, `refs/heads/needs`
-  moves to the latest commit whose message has a live `needs_*` record, so a
-  crash between the commit and the move heals at the next append.
-  A failed move is logged as a warning rather than failing the append, whose
-  records have landed.
-  A log whose committed content doesn't end in a newline is refused.
+  backfilled one, separated by `; `. A log whose committed content doesn't end
+  in a newline is refused.
+- **Asks:** `refs/heads/needs` is a chain of its own, apart from `main`, with
+  one commit for each batch on `main` that has a live `needs_*` record. Each
+  has an empty tree, a subject listing the batch's live `needs_*` records, and
+  a `Main: <commit>` trailer naming the batch's commit on `main`, so a reader
+  waiting on the ref sees one new commit per ask.
+  - After each append, the chain gains a commit for every such batch after the
+    one its tip names, so a crash between the two heals at the next append.
+    A failure is logged as a warning rather than failing the append, whose
+    records have landed.
+  - A tip with no trailer is taken as a commit on `main` and continued from.
+    With no tip, or one that names a commit outside `main`'s history, the
+    chain starts from the latest ask only.
 - **Concurrency:** appends hold an `flock` on `supercompactor.lock` in the git
   directory from writing to committing, so writers wait for each other.
 - **Recovery,** under the lock: an `index.lock` older than a minute is taken to

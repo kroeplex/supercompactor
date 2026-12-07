@@ -142,16 +142,6 @@ async def test_GitStore__records__as_committed(store_dir: Path) -> None:
     ]
 
 
-async def test_GitStore__append__moves_the_needs_ref(store_dir: Path) -> None:
-    store = await GitStore.init(store_dir)
-    await store.append([make_record()])
-    assert _git(store_dir, 'for-each-ref', NEEDS_REF) == ''
-    needs = await store.append([make_record(), make_record(type='needs_user')])
-    await store.append([make_record(text='Later.')])
-    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == needs
-    assert _git(store_dir, 'symbolic-ref', '--short', 'HEAD').strip() == 'main'
-
-
 @pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\x85'])
 async def test_GitStore__read__unicode_line_separators(
     store_dir: Path,
@@ -251,33 +241,43 @@ async def test_GitStore__append__clears_a_dead_writer_s_index_lock(
     assert not index_lock.exists()
 
 
-async def test_GitStore__append__survives_a_stale_needs_lock(
+def _asks(store_dir: Path) -> list[tuple[str, str]]:
+    """Each ``needs`` commit's subject and the commit on main it names, newest first."""
+    log = _git(
+        store_dir,
+        'log',
+        '--format=%s%x00%(trailers:key=Main,valueonly)%x00',
+        NEEDS_REF,
+    )
+    entries = [entry.strip() for entry in log.split('\x00')]
+    pairs = list(zip(entries[::2], entries[1::2]))
+    return [(subject, main) for subject, main in pairs if main]
+
+
+async def test_GitStore__append__adds_one_needs_commit_per_ask(
     store_dir: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     store = await GitStore.init(store_dir)
-    first = await store.append([make_record(type='needs_user')])
-    needs_lock = store_dir / '.git' / 'refs' / 'heads' / 'needs.lock'
-    needs_lock.touch()
-    await store.append([make_record(text='Routine.')])
-    second = await store.append([make_record(type='needs_user', text='Again.')])
-    assert len(await store.read()) == 3
-    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == first
-    assert 'not moved' in caplog.text
-    needs_lock.unlink()
+    await store.append([make_record()])
+    assert _git(store_dir, 'for-each-ref', NEEDS_REF) == ''
+    first = await store.append(
+        [make_record(topic='routine'), make_record(type='needs_user')],
+    )
+    tip = _git(store_dir, 'rev-parse', NEEDS_REF).strip()
     await store.append([make_record(text='Later.')])
-    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == second
+    second = await store.append(
+        [make_record(type='needs_orchestrator', topic='handoff')],
+    )
+    assert _asks(store_dir) == [
+        ('alpha: needs_orchestrator handoff', second),
+        ('alpha: needs_user release_notes', first),
+    ]
+    assert _git(store_dir, 'rev-list', '--count', f'{tip}..{NEEDS_REF}').strip() == '1'
+    assert _git(store_dir, 'ls-tree', NEEDS_REF) == ''
+    assert _git(store_dir, 'symbolic-ref', '--short', 'HEAD').strip() == 'main'
 
 
-async def test_GitStore__append__heals_the_needs_ref(store_dir: Path) -> None:
-    store = await GitStore.init(store_dir)
-    needs = await store.append([make_record(type='needs_user')])
-    _git(store_dir, 'update-ref', '-d', NEEDS_REF)
-    await store.append([make_record(text='Later.')])
-    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == needs
-
-
-async def test_GitStore__append__a_backfilled_needs_record_doesn_t_move_needs(
+async def test_GitStore__append__a_backfilled_needs_record_adds_no_ask(
     store_dir: Path,
 ) -> None:
     store = await GitStore.init(store_dir)
@@ -295,4 +295,44 @@ async def test_GitStore__append__a_backfilled_needs_record_doesn_t_move_needs(
     assert _git(store_dir, 'log', '-1', '--format=%s').strip() == (
         'alpha: backfill needs_user old_wait'
     )
-    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == live
+    assert _asks(store_dir) == [('alpha: needs_user release_notes', live)]
+
+
+async def test_GitStore__append__survives_a_stale_needs_lock(
+    store_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = await GitStore.init(store_dir)
+    first = await store.append([make_record(type='needs_user')])
+    needs_lock = store_dir / '.git' / 'refs' / 'heads' / 'needs.lock'
+    needs_lock.touch()
+    second = await store.append([make_record(type='needs_user', text='Again.')])
+    assert len(await store.read()) == 2
+    assert [main for _, main in _asks(store_dir)] == [first]
+    assert 'not moved' in caplog.text
+    needs_lock.unlink()
+    await store.append([make_record(text='Later.')])
+    assert [main for _, main in _asks(store_dir)] == [second, first]
+
+
+async def test_GitStore__append__restarts_a_deleted_needs_chain(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user')])
+    latest = await store.append([make_record(type='needs_user', text='Again.')])
+    _git(store_dir, 'update-ref', '-d', NEEDS_REF)
+    await store.append([make_record(text='Later.')])
+    assert [main for _, main in _asks(store_dir)] == [latest]
+
+
+async def test_GitStore__append__continues_a_needs_ref_on_main(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    old = await store.append([make_record(type='needs_user')])
+    _git(store_dir, 'update-ref', NEEDS_REF, old)
+    await store.append([make_record(text='Routine.')])
+    new = await store.append([make_record(type='needs_user', text='Again.')])
+    assert _git(store_dir, 'rev-list', '--count', f'{old}..{NEEDS_REF}').strip() == '1'
+    assert _asks(store_dir) == [('alpha: needs_user release_notes', new)]

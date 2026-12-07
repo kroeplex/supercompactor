@@ -22,7 +22,16 @@ LOG_NAME = 'log.jsonl'
 """Each subject's log, at ``<subject>/log.jsonl``."""
 
 NEEDS_REF = 'refs/heads/needs'
-"""The latest commit with a live ``needs_*`` record, for a reader to wait on."""
+"""A chain of its own, one commit per live ``needs_*`` batch, for a reader to wait on.
+
+Each commit has an empty tree, a subject naming the batch's live ``needs_*``
+records, and a ``Main:`` trailer naming the commit on ``main`` that holds them,
+so a reader waiting on the ref is woken once per ask, not for every commit
+``main`` got in between.
+"""
+
+_MAIN_TRAILER = 'Main'
+"""The trailer on a ``NEEDS_REF`` commit naming its commit on ``main``."""
 
 _NEEDS_GREP = ': needs_'
 """How a commit message names a live ``needs_*`` record (see ``_describe``)."""
@@ -62,7 +71,7 @@ def _describe(records: Sequence[_record.Record]) -> str:
     """A commit message naming each record, which ``NEEDS_REF`` relies on.
 
     A backfilled record reads ``<subject>: backfill <type> <topic>``, so a
-    backfilled ``needs_*`` record doesn't move ``NEEDS_REF``.
+    backfilled ``needs_*`` record doesn't reach ``NEEDS_REF``.
     """
     return '; '.join(
         f'{record.subject}: {'backfill ' if record.backfill else ''}'
@@ -120,6 +129,7 @@ class GitStore:
         }
         process = await asyncio.create_subprocess_exec(
             *command,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=environment,
@@ -210,24 +220,83 @@ class GitStore:
                         f'{path} doesn\'t end in a newline, so it can\'t be appended to',
                     )
 
-    async def _sync_needs(self) -> None:
-        """Move ``NEEDS_REF`` to the latest commit with a live ``needs_*`` record.
+    async def _is_ancestor(self, commit: str) -> bool:
+        try:
+            await self._git('merge-base', '--is-ancestor', commit, 'HEAD')
+        except GitError:
+            is_ancestor = False
+        else:
+            is_ancestor = True
+        return is_ancestor
 
-        A failure is logged rather than raised, since the records it follows
-        have landed; the next append tries again.
+    async def _find_asks(self, tip: str) -> list[tuple[str, str]]:
+        """The live ``needs_*`` commits on ``main`` missing from the chain.
+
+        They're the ones after the commit the chain's tip names, oldest first.
+        A tip without a ``Main:`` trailer is a commit on ``main`` itself. With no
+        tip, or one whose commit isn't in ``main``'s history, only the latest
+        ask counts, so a fresh chain doesn't replay old ones.
+
+        Returns:
+            Each ask's commit and its message's subject.
         """
-        latest = await self._git(
+        recorded = ''
+        if tip:
+            trailer = await self._git(
+                'log',
+                '-1',
+                f'--format=%(trailers:key={_MAIN_TRAILER},valueonly)',
+                tip,
+            )
+            recorded = trailer.strip() or tip
+        since = (
+            ('--reverse', f'{recorded}..HEAD')
+            if recorded and await self._is_ancestor(recorded)
+            else ('-1', 'HEAD')
+        )
+        log = await self._git(
             'log',
-            '-1',
-            '--format=%H',
+            *since,
+            '--format=%H %s',
             '--fixed-strings',
             f'--grep={_NEEDS_GREP}',
-            'HEAD',
         )
-        current = await self._git('for-each-ref', '--format=%(objectname)', NEEDS_REF)
-        if latest.strip() and latest.strip() != current.strip():
+        return [
+            (commit, subject)
+            for commit, _, subject in (line.partition(' ') for line in log.splitlines())
+        ]
+
+    async def _sync_needs(self) -> None:
+        """Add a ``NEEDS_REF`` commit for each live ``needs_*`` batch it lacks.
+
+        A failure is logged rather than raised, since the records it follows
+        have landed; the next append adds what's missing.
+        """
+        tip = (
+            await self._git('for-each-ref', '--format=%(objectname)', NEEDS_REF)
+        ).strip()
+        asks = await self._find_asks(tip)
+        if asks:
             try:
-                await self._git('update-ref', NEEDS_REF, latest.strip())
+                tree = (await self._git('mktree')).strip()
+                parent = tip
+                for commit, subject in asks:
+                    ask = '; '.join(
+                        part for part in subject.split('; ') if _NEEDS_GREP in part
+                    )
+                    parent = (
+                        await self._git(
+                            'commit-tree',
+                            '--no-gpg-sign',
+                            tree,
+                            *(('-p', parent) if parent else ()),
+                            '-m',
+                            ask,
+                            '-m',
+                            f'{_MAIN_TRAILER}: {commit}',
+                        )
+                    ).strip()
+                await self._git('update-ref', NEEDS_REF, parent)
             except GitError as error:
                 _LOGGER.warning(
                     '%s not moved; the next append retries: %s', NEEDS_REF, error
