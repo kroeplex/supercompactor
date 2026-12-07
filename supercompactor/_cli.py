@@ -135,6 +135,7 @@ async def _status_command(args: argparse.Namespace) -> None:
         _get_states(args),
         options,
         args.subject or (),
+        all_subjects=args.all,
     )
     if args.json:
         print(json.dumps(_status.to_json(statuses), indent=2))
@@ -282,12 +283,13 @@ def _make_parser() -> argparse.ArgumentParser:
     status = commands.add_parser(
         'status',
         help='show whether each subject\'s summarizer is keeping up',
-        description='Show, for each subject, whether its summarizer\'s watch is'
-        ' running, when its transcript\'s last turn ended, when the message its'
-        ' summarizer last read was written, and when it last wrote a record.'
-        ' A subject is stopped without a running watch, behind when a turn'
-        ' ended more than --stale ago and is unread, and unknown when that'
-        ' can\'t be told.',
+        description='Show, for each subject with a state directory, whether its'
+        ' summarizer\'s watch is running, when its transcript\'s last turn'
+        ' ended, when the message its summarizer last read was written, when'
+        ' the oldest turn end after that message was written, and when the'
+        ' summarizer last wrote a record. A subject is stopped without a'
+        ' running watch, behind when a turn that ended more than --stale ago'
+        ' is unread, and unknown when that can\'t be told.',
     )
     _add_store_argument(status)
     status.add_argument(
@@ -296,10 +298,16 @@ def _make_parser() -> argparse.ArgumentParser:
         help='the directory holding a state directory per subject'
         f' (default: ${_STATES_VARIABLE})',
     )
-    status.add_argument(
+    subjects = status.add_mutually_exclusive_group()
+    subjects.add_argument(
         '--subject',
         action='append',
-        help='a subject to show (repeatable; default: all)',
+        help='a subject to show (repeatable; default: those with a state directory)',
+    )
+    subjects.add_argument(
+        '--all',
+        action='store_true',
+        help='show the store\'s subjects without a state directory too',
     )
     status.add_argument(
         '--stale',

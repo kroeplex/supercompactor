@@ -140,20 +140,29 @@ backfilled are listed last, apart, with their type, since they may be stale.
 
 `supercompactor status` tells whether each subject's summarizer is keeping up.
 It reads a directory holding a state directory per summarizer, named for its
-subject, with its botwatch config (`watch.yaml`), its subject's session ID
-(`session`), its own session ID (`summarizer`) and its cursor (`cursor`). For
-each subject in the store or that directory:
+subject, with its subject's session ID (`session`), its own session ID
+(`summarizer`), its cursor (`cursor`) and its botwatch state file
+(`state.yaml`). It shows the subjects with a state directory, and with `--all`
+the store's other subjects too, reading them concurrently. For each:
 
-- **watching:** whether a botwatch process on this machine runs that config,
-  from `ps`, with a relative config resolved against its process's working
-  directory (`lsof`).
+- **watching:** whether a botwatch run on this machine holds the lock on the
+  state file: from botwatch 0.12, the lock's sidecar, `state.yaml.lock`, names
+  the host and process ID of the run holding it, and is cleared on release. A
+  missing or cleared sidecar, or one naming another host or a process that has
+  ended, isn't a watch. A sidecar that can't be read fails the command.
 - **last turn end:** the latest main-thread turn end in the subject's
-  transcripts, and **cursor at,** when the message in `cursor` was written.
+  transcripts; **cursor at,** when the message in `cursor` was written; and
+  **oldest unread,** the oldest of the main-thread turn ends after it, in the
+  order `turns` reads them: the transcripts oldest first, from the cursor
+  message's first copy on, a replayed one counted once. Each transcript is read
+  once, parsing only the lines that could be a turn end or the cursor message.
 - **last record:** when the summarizer last wrote a record.
-- **state:** `stopped` without a watch; `behind` when the last turn end is
-  older than `--stale` (15 minutes by default) and newer than the cursor;
-  `unknown` when the files or transcripts to tell are missing, with a note
-  saying which; and `ok` otherwise.
+- **state,** the first that applies: `stopped` without a watch; `behind` when
+  the oldest unread turn end is older than `--stale` (15 minutes by default),
+  or, with no cursor or one that isn't found, the last turn end is; `unknown`
+  when the files or transcripts to tell are missing; and `ok`, which includes a
+  subject with no turn end yet. A note says why a state is `unknown`, and when
+  there's no cursor, it isn't found, or there's no turn end yet.
 
 ## The command
 
@@ -167,7 +176,7 @@ each subject in the store or that directory:
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
-| `status [--states DIR] [--subject S]… [--stale DURATION] [--json]` | Show whether each subject's summarizer is keeping up. |
+| `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--json]` | Show whether each subject's summarizer is keeping up. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states
 from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means

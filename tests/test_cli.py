@@ -9,7 +9,6 @@ from datetime import datetime
 from pathlib import Path
 from supercompactor import __version__
 from supercompactor import _cli
-from supercompactor import _status
 from tests._claude_code import prompt
 from tests._claude_code import reply
 from tests._claude_code import write_history
@@ -205,24 +204,28 @@ def test_main__claude_code__bad_session(
     assert excinfo.value.code == status
 
 
-def test_main__status(
-    run: Run,
-    store_dir: Path,
-    tmp_path: Path,
-    mocker: pytest_mock.MockerFixture,
-) -> None:
+def test_main__status(run: Run, store_dir: Path, tmp_path: Path) -> None:
     run('init', str(store_dir))
     run('append', '--store', str(store_dir), stdin=make_record().to_json())
+    run(
+        'append',
+        '--store',
+        str(store_dir),
+        stdin=make_record(subject='beta').to_json(),
+    )
     states = tmp_path / 'states'
     (states / 'alpha').mkdir(parents=True)
-    mocker.patch.object(_status, 'find_watched_configs', return_value=frozenset())
-    output = run('status', '--store', str(store_dir), '--states', str(states), '--json')
-    assert [(item['subject'], item['state']) for item in json.loads(output)] == [
+    status = ('status', '--store', str(store_dir), '--states', str(states))
+    shown = json.loads(run(*status, '--json'))
+    assert [(item['subject'], item['state']) for item in shown] == [
         ('alpha', 'stopped'),
     ]
-    assert run('status', '--store', str(store_dir), '--states', str(states)).startswith(
-        'subject'
-    )
+    shown = json.loads(run(*status, '--all', '--json'))
+    assert [(item['subject'], item['state']) for item in shown] == [
+        ('alpha', 'stopped'),
+        ('beta', 'unknown'),
+    ]
+    assert run(*status).startswith('subject')
 
 
 @pytest.mark.parametrize(
@@ -231,6 +234,7 @@ def test_main__status(
         pytest.param(('--stale', '15'), id='no-unit'),
         pytest.param(('--stale', 'soon'), id='not-a-duration'),
         pytest.param(('--states', '/nonexistent'), id='missing-states'),
+        pytest.param(('--subject', 'alpha', '--all'), id='subject-and-all'),
     ],
 )
 def test_main__status__bad_arguments(

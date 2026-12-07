@@ -3,19 +3,22 @@
 A summarizer keeps its files in a state directory of its own, named for its
 subject, under one directory for all of them:
 
-- ``watch.yaml``, the botwatch config its wait runs with;
 - ``session``, its subject's session ID;
 - ``summarizer``, its own session ID;
-- ``cursor``, the last message it read.
+- ``cursor``, the last message it read;
+- ``state.yaml``, the state file of its botwatch wait, whose lock sidecar,
+  ``state.yaml.lock``, names the host and process ID of the run holding it
+  (botwatch 0.12 or later).
 
-A subject's state is ``stopped`` when no botwatch process runs that config,
-``behind`` when a turn ended more than a threshold ago and the summarizer's
-cursor is older, ``unknown`` when the files or the transcripts to tell are
-missing, and ``ok`` otherwise.
+A subject's state is the first of these that applies: ``stopped`` when no run
+on this machine holds the lock; ``behind`` when a turn that ended more than a
+threshold ago is unread; ``unknown`` when the files or the transcripts to tell
+are missing; and ``ok``.
 """
 
 import asyncio
 import os
+import socket
 from . import _git_store
 from . import _record
 from . import _store
@@ -28,6 +31,9 @@ from pathlib import Path
 from typing import Literal
 
 State = Literal['stopped', 'behind', 'unknown', 'ok']
+
+_LOCK_NAME = 'state.yaml.lock'
+"""The lock sidecar of the botwatch state file ``state.yaml``."""
 
 _TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 
@@ -47,7 +53,8 @@ class SubjectStatus:
     subject: str
     state: State
     watching: bool | None
-    """Whether a botwatch process runs the summarizer's config; None if unknown."""
+    """Whether a botwatch run holds the lock on the summarizer's state file;
+    None without a state directory."""
 
     session: str | None
     summarizer: str | None
@@ -55,80 +62,42 @@ class SubjectStatus:
     cursor_at: datetime | None
     """When the message the summarizer last read was written."""
 
+    oldest_unread: datetime | None
+    """When the oldest turn end after the cursor was written."""
+
     last_record: datetime | None
     """When the summarizer last wrote a record."""
 
     note: str | None = None
-    """Why something is unknown."""
+    """Why something is unknown, or what the state was judged without."""
 
 
-def _parse_command(command: str) -> str | None:
-    """The config of a botwatch process, as given on its command line, or None.
+def _is_alive(pid: int) -> bool:
+    """Whether process ``pid`` exists, even if it's another user's."""
+    try:
+        os.kill(pid, 0)
+        is_alive = True
+    except PermissionError:
+        is_alive = True
+    except ProcessLookupError:
+        is_alive = False
+    return is_alive
 
-    A botwatch process runs ``botwatch`` as its program or script, or as
-    ``python -m botwatch``; a shell running a command line that names it isn't
-    one.
+
+def is_watching(state_dir: Path) -> bool:
+    """Whether a botwatch run on this machine holds the lock on the state file
+    in ``state_dir``: its sidecar names this host and a live process. A run
+    clears the sidecar as it releases the lock.
+
+    Raises:
+        OSError: The sidecar exists but can't be read.
     """
-    words = command.split()
-    config = None
-    is_botwatch = any(
-        word == 'botwatch' or word.endswith('/botwatch') for word in words[:2]
-    ) or any(
-        words[i] == '-m' and words[i + 1] == 'botwatch'
-        for i in range(min(len(words) - 1, 4))
-    )
-    if is_botwatch:
-        for i, word in enumerate(words):
-            if word == '--config' and i + 1 < len(words):
-                config = words[i + 1]
-            elif word.startswith('--config='):
-                config = word.removeprefix('--config=')
-    return config
-
-
-async def _run(*command: str) -> str:
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    stdout, _ = await process.communicate()
-    return stdout.decode(errors='replace')
-
-
-async def _find_working_dirs(pids: Sequence[str]) -> dict[str, Path]:
-    """Processes' working directories, from ``lsof``, by process ID."""
-    output = await _run('lsof', '-a', '-d', 'cwd', '-Fn', '-p', ','.join(pids))
-    working_dirs: dict[str, Path] = {}
-    pid = ''
-    for line in output.splitlines():
-        if line.startswith('p'):
-            pid = line[1:]
-        elif line.startswith('n') and pid:
-            working_dirs[pid] = Path(line[1:])
-    return working_dirs
-
-
-async def find_watched_configs() -> frozenset[Path]:
-    """The configs that running botwatch processes on this machine were given.
-
-    A config given as a relative path is resolved against its process's
-    working directory.
-    """
-    given: dict[str, Path] = {}
-    for line in (await _run('ps', '-axww', '-o', 'pid=,command=')).splitlines():
-        pid, _, command = line.strip().partition(' ')
-        config = _parse_command(command)
-        if config is not None:
-            given[pid] = Path(os.path.expanduser(config))
-    relative = [pid for pid, config in given.items() if not config.is_absolute()]
-    working_dirs = await _find_working_dirs(relative) if relative else {}
-    return frozenset(
-        (working_dirs.get(pid, Path.cwd()) / config).resolve()
-        for pid, config in given.items()
-        if config.is_absolute() or pid in working_dirs
-    )
+    try:
+        holder = (state_dir / _LOCK_NAME).read_text(encoding='utf-8', errors='replace')
+    except FileNotFoundError:
+        holder = ''
+    host, _, pid = holder.strip().rpartition(' ')
+    return host == socket.gethostname() and pid.isdigit() and _is_alive(int(pid))
 
 
 def _read_value(path: Path) -> str | None:
@@ -150,39 +119,54 @@ async def _find_last_record(
     return max(times, default=None)
 
 
+def _describe_times(cursor: str | None, times: claude_code.Times) -> list[str]:
+    """Notes on what the times lack."""
+    notes: list[str] = []
+    if cursor is None:
+        notes.append('no cursor')
+    elif not times.found:
+        notes.append('cursor not found')
+    if times.last_turn_end is None:
+        notes.append('no turn end yet')
+    return notes
+
+
 def _read_times(
     session_id: str,
     cursor: str | None,
     options: Options,
-) -> tuple[claude_code.Times | None, str | None]:
-    """The subject's times, or None and why not."""
+) -> tuple[claude_code.Times | None, list[str]]:
+    """The subject's times, or None; and notes on them."""
+    times: claude_code.Times | None = None
     try:
         session = claude_code.find_session(session_id, options.sessions_dir)
         transcripts = claude_code.list_transcripts(session, options.projects_dir)
         times = claude_code.read_times(transcripts, cursor)
-        note = None if cursor is None or times.message else 'cursor not found'
+        notes = _describe_times(cursor, times)
     except (LookupError, ValueError, OSError) as error:
-        times = None
-        note = str(error)
-    return times, note
+        notes = [str(error)]
+    return times, notes
 
 
-def _judge(
+def _find_pending(times: claude_code.Times) -> datetime | None:
+    """The unread turn end a subject is behind by, if it's old enough: the
+    oldest after the cursor, or the latest if the cursor wasn't found."""
+    return times.oldest_unread if times.found else times.last_turn_end
+
+
+def judge(
     watching: bool | None,
     times: claude_code.Times | None,
     options: Options,
 ) -> State:
-    behind = (
-        times is not None
-        and times.last_turn_end is not None
-        and (times.message is None or times.message < times.last_turn_end)
-        and options.now - times.last_turn_end > options.stale
-    )
+    """A subject's state, the first that applies of ``stopped``, ``behind``,
+    ``unknown`` and ``ok``."""
+    pending = _find_pending(times) if times is not None else None
     if watching is False:
         state: State = 'stopped'
-    elif behind:
+    elif pending is not None and options.now - pending > options.stale:
         state = 'behind'
-    elif watching is None or times is None or times.last_turn_end is None:
+    elif times is None:
         state = 'unknown'
     else:
         state = 'ok'
@@ -193,27 +177,30 @@ async def check_subject(
     store: _git_store.GitStore,
     subject: str,
     state_dir: Path,
-    watched: frozenset[Path],
     options: Options,
 ) -> SubjectStatus:
     """One subject's status."""
     has_state = state_dir.is_dir()
     session = _read_value(state_dir / 'session')
     cursor = _read_value(state_dir / 'cursor')
-    times, note = (
-        _read_times(session, cursor, options) if session else (None, 'no session file')
-    )
-    watching = (state_dir / 'watch.yaml').resolve() in watched if has_state else None
+    if not has_state:
+        times, notes = None, ['no state directory']
+    elif session is None:
+        times, notes = None, ['no session file']
+    else:
+        times, notes = _read_times(session, cursor, options)
+    watching = is_watching(state_dir) if has_state else None
     return SubjectStatus(
         subject=subject,
-        state=_judge(watching, times, options),
+        state=judge(watching, times, options),
         watching=watching,
         session=session,
         summarizer=_read_value(state_dir / 'summarizer'),
         last_turn_end=times.last_turn_end if times else None,
         cursor_at=times.message if times else None,
+        oldest_unread=times.oldest_unread if times else None,
         last_record=await _find_last_record(store, subject),
-        note=note if has_state else 'no state directory',
+        note='; '.join(notes) or None,
     )
 
 
@@ -222,16 +209,29 @@ async def check(
     states: Path,
     options: Options,
     subjects: Sequence[str] = (),
+    *,
+    all_subjects: bool = False,
 ) -> list[SubjectStatus]:
-    """The status of ``subjects``, or of every subject in the store or ``states``."""
-    known = set(await store.subjects()) | {
-        path.name for path in states.iterdir() if path.is_dir()
-    }
-    watched = await find_watched_configs()
-    return [
-        await check_subject(store, subject, states / subject, watched, options)
-        for subject in sorted(subjects or known)
-    ]
+    """The status of ``subjects``, read concurrently.
+
+    Args:
+        subjects: The subjects to show; by default, those with a state
+            directory in ``states``.
+        all_subjects: Without ``subjects``, also show the store's subjects
+            that have no state directory.
+    """
+    if subjects:
+        chosen = set(subjects)
+    else:
+        chosen = {path.name for path in states.iterdir() if path.is_dir()}
+        if all_subjects:
+            chosen |= set(await store.subjects())
+    return await asyncio.gather(
+        *(
+            check_subject(store, subject, states / subject, options)
+            for subject in sorted(chosen)
+        )
+    )
 
 
 def _format_time(time: datetime | None) -> str | None:
@@ -248,6 +248,7 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'summarizer': status.summarizer,
             'last_turn_end': _format_time(status.last_turn_end),
             'cursor_at': _format_time(status.cursor_at),
+            'oldest_unread': _format_time(status.oldest_unread),
             'last_record': _format_time(status.last_record),
             'note': status.note,
         }
@@ -263,6 +264,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
         'watching',
         'last turn end',
         'cursor at',
+        'oldest unread',
         'last record',
     )
     rows = [header] + [
@@ -272,7 +274,12 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
             {True: 'yes', False: 'no', None: '?'}[status.watching],
             *(
                 time.strftime('%m-%d %H:%MZ') if time else '-'
-                for time in (status.last_turn_end, status.cursor_at, status.last_record)
+                for time in (
+                    status.last_turn_end,
+                    status.cursor_at,
+                    status.oldest_unread,
+                    status.last_record,
+                )
             ),
         )
         for status in statuses

@@ -301,46 +301,76 @@ def read_turns(
 
 @dataclass(frozen=True)
 class Times:
-    """When things happened in a session's transcripts."""
+    """When a session's turns ended, around a message, such as a read cursor."""
 
     last_turn_end: datetime | None
     """When the latest main-thread turn ended, in any of the transcripts."""
 
+    found: bool
+    """Whether the message was found."""
+
     message: datetime | None
-    """When the message asked about was written, if it was found."""
+    """When the message was written, if it was found."""
+
+    oldest_unread: datetime | None
+    """The earliest time of the main-thread turn ends that :func:`read_turns`
+    reads after the message; None if there are none, or the message wasn't
+    found."""
 
 
-def _find_message(text: str, uuid: str) -> dict[str, object]:
-    """The transcript entry with ID ``uuid`` in ``text``, or nothing."""
-    entry: dict[str, object] = {}
-    index = text.find(uuid) if uuid else -1
-    while index != -1 and entry.get('uuid') != uuid:
-        start = text.rfind('\n', 0, index) + 1
-        end = text.find('\n', index)
-        end = len(text) if end == -1 else end
-        entry = _parse_line(text[start:end])
-        index = text.find(uuid, end)
-    return entry if entry.get('uuid') == uuid else {}
+@dataclass
+class _TurnEnds:
+    """The turn ends a read has seen so far, and whether it has passed message
+    ``after``."""
 
-
-def read_times(transcripts: Sequence[Path], uuid: str | None = None) -> Times:
-    """When a session's latest turn ended, and when message ``uuid`` was written.
-
-    Transcripts aren't always in time order, so each is read, and the latest
-    turn end of all of them counts.
-    """
-    last_turn_end: datetime | None = None
+    after: str | None
+    found: bool = False
     message: datetime | None = None
+    ends: list[datetime] = field(default_factory=list)
+    unread: list[datetime] = field(default_factory=list)
+    """The ends after the message's first copy."""
+
+    seen: set[str] = field(default_factory=set)
+    """The turn ends' message IDs, to count a replayed one once."""
+
+    def add(self, entry: dict[str, object]) -> None:
+        uuid = entry.get('uuid')
+        ended = _parse_timestamp(entry.get('timestamp'))
+        if (
+            isinstance(uuid, str)
+            and uuid not in self.seen
+            and ended is not None
+            and _ends_turn(entry)
+        ):
+            self.seen.add(uuid)
+            self.ends.append(ended)
+            if self.found:
+                self.unread.append(ended)
+        if not self.found and isinstance(uuid, str) and uuid == self.after:
+            self.found = True
+            self.message = ended
+
+
+def read_times(transcripts: Sequence[Path], after: str | None = None) -> Times:
+    """When a session's turns ended, and which of them come after message
+    ``after``.
+
+    The turn ends after a message are those :func:`read_turns` would read
+    after it: in the transcripts' order, from the message's first copy on, a
+    replayed one counted once. Transcripts aren't always in time order, so the
+    latest turn end is the latest of all of them. Each transcript is read once,
+    parsing only the lines that could be a turn end or the message.
+    """
+    turn_ends = _TurnEnds(after)
     for transcript in transcripts:
         text = transcript.read_text(encoding='utf-8', errors='replace')
-        lines = (line for line in reversed(text.split('\n')) if 'end_turn' in line)
-        turn_end = next(
-            (entry for entry in map(_parse_line, lines) if _ends_turn(entry)),
-            {},
-        )
-        ended = _parse_timestamp(turn_end.get('timestamp'))
-        if ended is not None and (last_turn_end is None or ended > last_turn_end):
-            last_turn_end = ended
-        if message is None and uuid:
-            message = _parse_timestamp(_find_message(text, uuid).get('timestamp'))
-    return Times(last_turn_end=last_turn_end, message=message)
+        for line in text.split('\n'):
+            is_after = after is not None and not turn_ends.found and after in line
+            if 'end_turn' in line or is_after:
+                turn_ends.add(_parse_line(line))
+    return Times(
+        last_turn_end=max(turn_ends.ends, default=None),
+        found=turn_ends.found,
+        message=turn_ends.message,
+        oldest_unread=min(turn_ends.unread, default=None),
+    )

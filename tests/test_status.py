@@ -1,11 +1,16 @@
+import asyncio
+import os
 import pytest
 import pytest_mock
+import socket
+import subprocess
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from supercompactor import GitStore
 from supercompactor import _status
+from supercompactor import claude_code
 from tests._claude_code import prompt
 from tests._claude_code import reply
 from tests._claude_code import write_session
@@ -13,6 +18,11 @@ from tests._claude_code import write_transcript
 from tests._records import make_record
 
 _NOW = datetime(2026, 12, 1, 13, tzinfo=UTC)
+
+_STALE = timedelta(minutes=15)
+
+_A2_ENDED = datetime(2026, 12, 1, 12, 40, tzinfo=UTC)
+"""When the fixture session's last turn, ``a2``, ended."""
 
 
 def _turn(uuid: str, timestamp: str) -> list[dict[str, object]]:
@@ -22,31 +32,137 @@ def _turn(uuid: str, timestamp: str) -> list[dict[str, object]]:
     ]
 
 
-def _write_state(states: Path, subject: str, **files: str) -> Path:
+def _write_state(
+    states: Path, subject: str, *, watching: bool = True, **files: str
+) -> Path:
+    """A state directory, with a botwatch run on this machine holding its lock
+    if ``watching``."""
     state_dir = states / subject
     state_dir.mkdir(parents=True)
-    (state_dir / 'watch.yaml').write_text('sources: []\n')
+    if watching:
+        holder = f'{socket.gethostname()} {os.getpid()}\n'
+        (state_dir / 'state.yaml.lock').write_text(holder)
     for name, value in files.items():
         (state_dir / name).write_text(f'{value}\n')
     return state_dir
 
 
+def _write_subject(
+    options: _status.Options, session_id: str, *transcripts: list[dict[str, object]]
+) -> None:
+    """A session whose transcripts, oldest first, hold ``transcripts``."""
+    assert options.sessions_dir is not None and options.projects_dir is not None
+    ids = [f'{session_id}-{i}' for i in range(len(transcripts))]
+    write_session(
+        options.sessions_dir,
+        'account',
+        sessionId=session_id,
+        cliSessionId=ids[-1],
+        priorCliSessionIds=ids[:-1],
+    )
+    for transcript_id, entries in zip(ids, transcripts):
+        write_transcript(options.projects_dir, transcript_id, entries)
+
+
 @pytest.fixture(name='options')
 def fixture_options(tmp_path: Path) -> _status.Options:
-    sessions_dir = tmp_path / 'sessions'
-    projects_dir = tmp_path / 'projects'
-    write_session(sessions_dir, 'account', sessionId='local_1', cliSessionId='t1')
-    write_transcript(
-        projects_dir,
-        't1',
+    options = _status.Options(
+        stale=_STALE,
+        now=_NOW,
+        sessions_dir=tmp_path / 'sessions',
+        projects_dir=tmp_path / 'projects',
+    )
+    _write_subject(
+        options,
+        'local_1',
         [*_turn('a1', '2026-12-01T12:00:00Z'), *_turn('a2', '2026-12-01T12:40:00Z')],
     )
-    return _status.Options(
-        stale=timedelta(minutes=15),
-        now=_NOW,
-        sessions_dir=sessions_dir,
-        projects_dir=projects_dir,
+    return options
+
+
+@pytest.fixture(name='dead_pid')
+def fixture_dead_pid() -> int:
+    with subprocess.Popen(['true']) as child:
+        child.wait()
+    return child.pid
+
+
+@pytest.mark.parametrize(
+    ('holder', 'watching'),
+    [
+        pytest.param('{host} {pid}\n', True, id='running'),
+        pytest.param(None, False, id='no-sidecar'),
+        pytest.param('', False, id='released'),
+        pytest.param('{host} {dead}\n', False, id='dead'),
+        pytest.param('elsewhere {pid}\n', False, id='another-host'),
+        pytest.param('{host} x\n', False, id='not-a-pid'),
+    ],
+)
+def test_is_watching(
+    tmp_path: Path,
+    dead_pid: int,
+    holder: str | None,
+    watching: bool,
+) -> None:
+    if holder is not None:
+        text = holder.format(host=socket.gethostname(), pid=os.getpid(), dead=dead_pid)
+        (tmp_path / 'state.yaml.lock').write_text(text)
+    assert _status.is_watching(tmp_path) is watching
+
+
+def test_is_watching__another_user_s_run(
+    tmp_path: Path,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    (tmp_path / 'state.yaml.lock').write_text(f'{socket.gethostname()} 4242\n')
+    kill = mocker.patch.object(os, 'kill', side_effect=PermissionError)
+    assert _status.is_watching(tmp_path)
+    kill.assert_called_once_with(4242, 0)
+
+
+def _times(
+    oldest_unread: timedelta | None,
+    *,
+    found: bool = True,
+    last_turn_end: timedelta | None = timedelta(hours=1),
+) -> claude_code.Times:
+    """Times whose turn ends were ``oldest_unread`` and ``last_turn_end`` ago."""
+    return claude_code.Times(
+        last_turn_end=_NOW - last_turn_end if last_turn_end is not None else None,
+        found=found,
+        message=None,
+        oldest_unread=_NOW - oldest_unread if oldest_unread is not None else None,
     )
+
+
+@pytest.mark.parametrize(
+    ('watching', 'times', 'state'),
+    [
+        pytest.param(False, _times(timedelta(hours=1)), 'stopped', id='stopped-behind'),
+        pytest.param(False, None, 'stopped', id='stopped-unknown'),
+        pytest.param(True, _times(timedelta(hours=1)), 'behind', id='behind'),
+        pytest.param(True, _times(_STALE + timedelta(seconds=1)), 'behind', id='stale'),
+        pytest.param(True, _times(_STALE), 'ok', id='just-not-stale'),
+        pytest.param(True, None, 'unknown', id='unknown'),
+        pytest.param(None, None, 'unknown', id='no-state'),
+        pytest.param(True, _times(None), 'ok', id='all-read'),
+        pytest.param(True, _times(None, last_turn_end=None), 'ok', id='no-turn-end'),
+        pytest.param(True, _times(None, found=False), 'behind', id='lost-cursor'),
+        pytest.param(
+            True,
+            _times(None, found=False, last_turn_end=timedelta(minutes=5)),
+            'ok',
+            id='lost-cursor-recent',
+        ),
+    ],
+)
+def test_judge(
+    watching: bool | None,
+    times: claude_code.Times | None,
+    state: str,
+) -> None:
+    options = _status.Options(stale=_STALE, now=_NOW)
+    assert _status.judge(watching, times, options) == state
 
 
 @pytest.mark.parametrize(
@@ -55,6 +171,7 @@ def fixture_options(tmp_path: Path) -> _status.Options:
         pytest.param('a2', True, 'ok', id='caught-up'),
         pytest.param('a1', True, 'behind', id='behind'),
         pytest.param('a2', False, 'stopped', id='stopped'),
+        pytest.param('a1', False, 'stopped', id='stopped-behind'),
     ],
 )
 async def test_check_subject(
@@ -69,80 +186,174 @@ async def test_check_subject(
     state_dir = _write_state(
         tmp_path / 'states',
         'alpha',
+        watching=watching,
         session='local_1',
         summarizer='local_9',
         cursor=cursor,
     )
-    watched = frozenset({(state_dir / 'watch.yaml').resolve()} if watching else ())
-    status = await _status.check_subject(store, 'alpha', state_dir, watched, options)
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
     assert status.state == state
     assert status.watching is watching
     assert (status.session, status.summarizer) == ('local_1', 'local_9')
-    assert status.last_turn_end == datetime(2026, 12, 1, 12, 40, tzinfo=UTC)
+    assert status.last_turn_end == _A2_ENDED
+    assert status.oldest_unread == (_A2_ENDED if cursor == 'a1' else None)
     assert status.last_record == datetime(2026, 12, 1, 12, tzinfo=UTC)
     assert status.note is None
 
 
-async def test_check_subject__a_recent_unread_turn_isn_t_behind_yet(
+async def test_check_subject__a_busy_subject_with_a_stuck_cursor_is_behind(
     tmp_path: Path,
     options: _status.Options,
 ) -> None:
+    turns = [
+        entry
+        for minute in range(0, 180, 5)
+        for entry in _turn(
+            f't{minute}', f'2026-12-01T{10 + minute // 60}:{minute % 60:02}:00Z'
+        )
+    ]
+    _write_subject(options, 'local_2', turns)
     store = await GitStore.init(tmp_path / 'store')
     state_dir = _write_state(
-        tmp_path / 'states', 'alpha', session='local_1', cursor='a1'
+        tmp_path / 'states', 'alpha', session='local_2', cursor='t0'
     )
-    watched = frozenset({(state_dir / 'watch.yaml').resolve()})
-    later = _status.Options(
-        **{**vars(options), 'now': datetime(2026, 12, 1, 12, 50, tzinfo=UTC)}
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert status.last_turn_end == datetime(2026, 12, 1, 12, 55, tzinfo=UTC)
+    assert status.state == 'behind'
+
+
+async def test_check_subject__an_older_current_transcript_read_to_its_end_is_ok(
+    tmp_path: Path,
+    options: _status.Options,
+) -> None:
+    _write_subject(
+        options,
+        'local_2',
+        _turn('n1', '2026-12-01T12:40:00Z'),
+        _turn('o1', '2026-11-24T12:00:00Z'),
     )
-    status = await _status.check_subject(store, 'alpha', state_dir, watched, later)
-    assert status.state == 'ok'
+    store = await GitStore.init(tmp_path / 'store')
+    state_dir = _write_state(
+        tmp_path / 'states', 'alpha', session='local_2', cursor='o1'
+    )
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert (status.state, status.oldest_unread) == ('ok', None)
 
 
 @pytest.mark.parametrize(
-    ('files', 'note'),
+    ('files', 'state', 'note'),
     [
-        pytest.param({}, 'no session file', id='no-session'),
+        pytest.param({}, 'unknown', 'no session file', id='no-session'),
         pytest.param(
-            {'session': 'local_7'}, 'no readable session record', id='unknown-session'
+            {'session': 'local_7'},
+            'unknown',
+            'no readable session record',
+            id='unknown-session',
         ),
         pytest.param(
             {'session': 'local_1', 'cursor': 'gone'},
+            'behind',
             'cursor not found',
             id='lost-cursor',
         ),
+        pytest.param({'session': 'local_1'}, 'behind', 'no cursor', id='no-cursor'),
+        pytest.param(
+            {'session': 'local_2', 'cursor': 'p1'},
+            'ok',
+            'no turn end yet',
+            id='no-turn-end',
+        ),
     ],
 )
-async def test_check_subject__unknown(
+async def test_check_subject__notes(
     tmp_path: Path,
     options: _status.Options,
     files: dict[str, str],
+    state: str,
     note: str,
 ) -> None:
+    _write_subject(options, 'local_2', [prompt('p1', 'Go')])
     store = await GitStore.init(tmp_path / 'store')
-    state_dir = _write_state(tmp_path / 'states', 'alpha', **files)
-    watched = frozenset({(state_dir / 'watch.yaml').resolve()})
-    status = await _status.check_subject(store, 'alpha', state_dir, watched, options)
+    state_dir = _write_state(tmp_path / 'states', 'alpha', watching=True, **files)
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
     assert status.note is not None and note in status.note
-    assert status.state == ('behind' if files.get('cursor') == 'gone' else 'unknown')
+    assert status.state == state
 
 
-async def test_check__subjects_from_the_store_and_the_states(
+@pytest.mark.parametrize(
+    ('subjects', 'all_subjects', 'expected'),
+    [
+        pytest.param((), False, [('alpha', 'stopped')], id='with-a-state-directory'),
+        pytest.param((), True, [('alpha', 'stopped'), ('beta', 'unknown')], id='all'),
+        pytest.param(('beta',), False, [('beta', 'unknown')], id='named'),
+    ],
+)
+async def test_check(
     tmp_path: Path,
     options: _status.Options,
-    mocker: pytest_mock.MockerFixture,
+    subjects: tuple[str, ...],
+    all_subjects: bool,
+    expected: list[tuple[str, str]],
 ) -> None:
     store = await GitStore.init(tmp_path / 'store')
     await store.append([make_record(subject='beta')])
     states = tmp_path / 'states'
-    _write_state(states, 'alpha', session='local_1', cursor='a2')
-    mocker.patch.object(_status, 'find_watched_configs', return_value=frozenset())
+    _write_state(states, 'alpha', watching=False, session='local_1', cursor='a2')
+    statuses = await _status.check(
+        store, states, options, subjects, all_subjects=all_subjects
+    )
+    assert [(status.subject, status.state) for status in statuses] == expected
+
+
+async def test_check__reads_subjects_concurrently(
+    tmp_path: Path,
+    options: _status.Options,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    states = tmp_path / 'states'
+    for subject in ('alpha', 'beta'):
+        (states / subject).mkdir(parents=True)
+    started: list[str] = []
+    both_started = asyncio.Event()
+
+    async def check_subject(
+        _store: object, subject: str, *_: object
+    ) -> _status.SubjectStatus:
+        started.append(subject)
+        if len(started) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), 1)
+        return _status.SubjectStatus(
+            subject=subject,
+            state='ok',
+            watching=True,
+            session=None,
+            summarizer=None,
+            last_turn_end=None,
+            cursor_at=None,
+            oldest_unread=None,
+            last_record=None,
+        )
+
+    mocker.patch.object(_status, 'check_subject', check_subject)
+    store = GitStore(tmp_path / 'store')
     statuses = await _status.check(store, states, options)
-    assert [(status.subject, status.state) for status in statuses] == [
-        ('alpha', 'stopped'),
-        ('beta', 'unknown'),
-    ]
-    assert statuses[1].note == 'no state directory'
+    assert [status.subject for status in statuses] == ['alpha', 'beta']
+
+
+@pytest.fixture(name='statuses')
+async def fixture_statuses(
+    tmp_path: Path,
+    options: _status.Options,
+) -> list[_status.SubjectStatus]:
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record(subject='beta')])
+    states = tmp_path / 'states'
+    _write_state(states, 'alpha', watching=False, session='local_1', cursor='a1')
+    return await _status.check(store, states, options, all_subjects=True)
+
+
+def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
     assert _status.to_json(statuses)[1] == {
         'subject': 'beta',
         'state': 'unknown',
@@ -151,53 +362,17 @@ async def test_check__subjects_from_the_store_and_the_states(
         'summarizer': None,
         'last_turn_end': None,
         'cursor_at': None,
+        'oldest_unread': None,
         'last_record': '2026-12-01T12:00:00Z',
         'note': 'no state directory',
     }
-    rows = [line.split('  ') for line in _status.render_text(statuses).splitlines()]
-    assert [[cell.strip() for cell in row if cell.strip()] for row in rows[:3]] == [
-        ['subject', 'state', 'watching', 'last turn end', 'cursor at', 'last record'],
-        ['alpha', 'stopped', 'no', '12-01 12:40Z', '12-01 12:40Z', '-'],
-        ['beta', 'unknown', '?', '-', '-', '12-01 12:00Z'],
-    ]
 
 
-@pytest.mark.parametrize(
-    ('command', 'config'),
-    [
-        pytest.param(
-            '/venv/bin/python /venv/bin/botwatch run --config /s/a/watch.yaml --state x',
-            '/s/a/watch.yaml',
-            id='script',
-        ),
-        pytest.param(
-            'python -I -m botwatch --config=/s/b/watch.yaml',
-            '/s/b/watch.yaml',
-            id='module',
-        ),
-        pytest.param(
-            '/bin/bash -c -l eval botwatch run --config /s/c/watch.yaml',
-            None,
-            id='shell',
-        ),
-        pytest.param('vim /s/a/watch.yaml', None, id='editor'),
-    ],
-)
-def test__parse_command(command: str, config: str | None) -> None:
-    assert _status._parse_command(command) == config  # pylint: disable=protected-access
-
-
-async def test_find_watched_configs(mocker: pytest_mock.MockerFixture) -> None:
-    ps = (
-        '  11 /venv/bin/python /venv/bin/botwatch run --config /s/a/watch.yaml\n'
-        '  12 /venv/bin/python /venv/bin/botwatch run --config watch.yaml\n'
-        '  13 /venv/bin/python /venv/bin/botwatch run --config gone.yaml\n'
-        '  14 /bin/bash -c sleep 1\n'
+def test_render_text(statuses: list[_status.SubjectStatus]) -> None:
+    assert _status.render_text(statuses) == (
+        'subject  state    watching  last turn end  cursor at     oldest unread  last record\n'
+        'alpha    stopped  no        12-01 12:40Z   12-01 12:00Z  12-01 12:40Z   -\n'
+        'beta     unknown  ?         -              -             -              12-01 12:00Z\n'
+        '\n'
+        'beta: no state directory\n'
     )
-    lsof = 'p12\nfcwd\nn/s/b\n'
-    run = mocker.patch.object(_status, '_run', side_effect=[ps, lsof])
-    assert await _status.find_watched_configs() == {
-        Path('/s/a/watch.yaml').resolve(),
-        Path('/s/b/watch.yaml').resolve(),
-    }
-    assert run.call_args_list[1].args[-1] == '12,13'
