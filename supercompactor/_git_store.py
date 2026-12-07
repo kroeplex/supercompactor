@@ -36,13 +36,19 @@ _MAIN_TRAILER = 'Main'
 _NEEDS_GREP = ': needs_'
 """How a commit message names a live ``needs_*`` record (see ``_describe``)."""
 
+_SEPARATOR = '; '
+"""Between the records a commit message names."""
+
 _LOG_PATHSPEC = f':(glob)*/{LOG_NAME}'
 
 _LOCK_NAME = 'supercompactor.lock'
 """The append lock, in the repo's git directory."""
 
-_STALE_INDEX_LOCK_SECONDS = 60
-"""An ``index.lock`` this old, seen under the append lock, is a dead writer's."""
+_STALE_LOCK_SECONDS = 60
+"""A git lock file this old, seen under the append lock, is a dead writer's."""
+
+_GIT_LOCKS = ('index.lock', 'refs/heads/main.lock', 'refs/heads/needs.lock')
+"""The git lock files an append takes, relative to the git directory."""
 
 _REPO_VARIABLES = frozenset(
     {
@@ -73,7 +79,7 @@ def _describe(records: Sequence[_record.Record]) -> str:
     A backfilled record reads ``<subject>: backfill <type> <topic>``, so a
     backfilled ``needs_*`` record doesn't reach ``NEEDS_REF``.
     """
-    return '; '.join(
+    return _SEPARATOR.join(
         f'{record.subject}: {'backfill ' if record.backfill else ''}'
         f'{record.type} {record.topic}'
         for record in records
@@ -172,11 +178,11 @@ class GitStore:
         git_dir = self._find_git_dir()
         with open(git_dir / _LOCK_NAME, 'w', encoding='utf-8') as lock:
             await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
-            index_lock = git_dir / 'index.lock'
-            with contextlib.suppress(FileNotFoundError):
-                age = time.time() - index_lock.stat().st_mtime
-                if age > _STALE_INDEX_LOCK_SECONDS:
-                    index_lock.unlink()
+            for name in _GIT_LOCKS:
+                with contextlib.suppress(FileNotFoundError):
+                    git_lock = git_dir / name
+                    if time.time() - git_lock.stat().st_mtime > _STALE_LOCK_SECONDS:
+                        git_lock.unlink()
             yield
 
     async def _restore(self, paths: Sequence[str]) -> None:
@@ -229,31 +235,36 @@ class GitStore:
             is_ancestor = True
         return is_ancestor
 
+    async def _read_main(self, tip: str) -> str:
+        """The commit on ``main`` a chain commit names, or the tip itself.
+
+        The ``Main:`` line is read from the body directly, so trailer config
+        such as ``trailer.separators`` can't hide it. A tip without one is in
+        the previous form: a commit on ``main`` itself.
+        """
+        body = await self._git('log', '-1', '--format=%b', tip)
+        lines = [
+            line.removeprefix(f'{_MAIN_TRAILER}: ').strip()
+            for line in body.splitlines()
+            if line.startswith(f'{_MAIN_TRAILER}: ')
+        ]
+        return lines[-1] if lines else tip
+
     async def _find_asks(self, tip: str) -> list[tuple[str, str]]:
         """The live ``needs_*`` commits on ``main`` missing from the chain.
 
         They're the ones after the commit the chain's tip names, oldest first.
-        A tip without a ``Main:`` trailer is a commit on ``main`` itself. With no
-        tip, or one whose commit isn't in ``main``'s history, only the latest
-        ask counts, so a fresh chain doesn't replay old ones.
+        With no tip, or one naming a commit outside ``main``'s history, only
+        the latest ask counts, so a chain doesn't replay old ones.
 
         Returns:
             Each ask's commit and its message's subject.
         """
-        recorded = ''
-        if tip:
-            trailer = await self._git(
-                'log',
-                '-1',
-                f'--format=%(trailers:key={_MAIN_TRAILER},valueonly)',
-                tip,
-            )
-            recorded = trailer.strip() or tip
-        since = (
-            ('--reverse', f'{recorded}..HEAD')
-            if recorded and await self._is_ancestor(recorded)
-            else ('-1', 'HEAD')
-        )
+        recorded = await self._read_main(tip) if tip else ''
+        if recorded and await self._is_ancestor(recorded):
+            since: tuple[str, ...] = ('--reverse', f'{recorded}..HEAD')
+        else:
+            since = ('-1', 'HEAD')
         log = await self._git(
             'log',
             *since,
@@ -272,35 +283,34 @@ class GitStore:
         A failure is logged rather than raised, since the records it follows
         have landed; the next append adds what's missing.
         """
-        tip = (
-            await self._git('for-each-ref', '--format=%(objectname)', NEEDS_REF)
-        ).strip()
-        asks = await self._find_asks(tip)
-        if asks:
-            try:
-                tree = (await self._git('mktree')).strip()
-                parent = tip
-                for commit, subject in asks:
-                    ask = '; '.join(
-                        part for part in subject.split('; ') if _NEEDS_GREP in part
-                    )
-                    parent = (
-                        await self._git(
-                            'commit-tree',
-                            '--no-gpg-sign',
-                            tree,
-                            *(('-p', parent) if parent else ()),
-                            '-m',
-                            ask,
-                            '-m',
-                            f'{_MAIN_TRAILER}: {commit}',
-                        )
-                    ).strip()
-                await self._git('update-ref', NEEDS_REF, parent)
-            except GitError as error:
-                _LOGGER.warning(
-                    '%s not moved; the next append retries: %s', NEEDS_REF, error
+        try:
+            tip = (
+                await self._git('for-each-ref', '--format=%(objectname)', NEEDS_REF)
+            ).strip()
+            asks = await self._find_asks(tip)
+            parent = tip
+            for commit, subject in asks:
+                ask = _SEPARATOR.join(
+                    part for part in subject.split(_SEPARATOR) if _NEEDS_GREP in part
                 )
+                parent = (
+                    await self._git(
+                        *_COMMIT_OPTIONS,
+                        'commit-tree',
+                        (await self._git('mktree')).strip(),
+                        *(('-p', parent) if parent else ()),
+                        '-m',
+                        ask,
+                        '-m',
+                        f'{_MAIN_TRAILER}: {commit}',
+                    )
+                ).strip()
+            if parent != tip:
+                await self._git('update-ref', NEEDS_REF, parent)
+        except GitError as error:
+            _LOGGER.warning(
+                '%s not moved; the next append retries: %s', NEEDS_REF, error
+            )
 
     async def append(self, records: Sequence[_record.Record]) -> str:
         if not records:
