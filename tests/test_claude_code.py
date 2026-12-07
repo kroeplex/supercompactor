@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from supercompactor import claude_code
 from tests._claude_code import prompt
+from tests._claude_code import queued
 from tests._claude_code import reply
 from tests._claude_code import tool_result
 from tests._claude_code import write_history
@@ -182,6 +183,77 @@ def test_read_turns__labels_prompts_by_origin(tmp_path: Path) -> None:
         '[2026-12-01T12:00:00.000Z] host_synthetic: A session finished',
         '[2026-12-01T12:00:00.000Z] scheduled: tick',
     ]
+
+
+def test_read_turns__shows_prompts_that_arrive_mid_turn(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            prompt('u1', 'Fix the build'),
+            reply('a1', {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}),
+            queued('q1', 'Also fix the docs', origin={'kind': 'human'}),
+            queued(
+                'q2',
+                'Status?',
+                isMeta=True,
+                origin={'kind': 'peer', 'from': 'local_9', 'name': 'other'},
+            ),
+            queued(
+                'q3',
+                'Build finished',
+                commandMode='task-notification',
+                origin={'kind': 'task-notification'},
+            ),
+            queued('q4', 'Lint finished', commandMode='task-notification'),
+            queued(
+                'q5',
+                [
+                    {'type': 'text', 'text': '<system-reminder>x</system-reminder>'},
+                    {'type': 'text', 'text': 'And the tests'},
+                ],
+                origin={'kind': 'human'},
+            ),
+            tool_result('u2', 't1', 'ok'),
+        ],
+    )
+    turns = claude_code.read_turns([transcript])
+    assert turns.lines[3:] == [
+        '[2026-12-01T12:00:00.500Z] user: Also fix the docs',
+        '[2026-12-01T12:00:00.500Z] peer other: Status?',
+        '[2026-12-01T12:00:00.500Z] task-notification: Build finished',
+        '[2026-12-01T12:00:00.500Z] task-notification: Lint finished',
+        '[2026-12-01T12:00:00.500Z] user: And the tests',
+        '[2026-12-01T12:00:02.000Z]   ← ok',
+    ]
+    assert turns.cursor == 'u2'
+
+
+def test_read_turns__leaves_out_attachments_that_aren_t_prompts(
+    tmp_path: Path,
+) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            prompt('u1', 'Fix the build'),
+            queued('q1', 'Skill instructions', isMeta=True),
+            queued('q2', '<system-reminder>x</system-reminder>'),
+            {
+                'type': 'attachment',
+                'uuid': 'e1',
+                'isSidechain': False,
+                'attachment': {'type': 'date', 'date': '2026-12-02'},
+            },
+            {**queued('s1', 'Subagent chatter'), 'isSidechain': True},
+        ],
+    )
+    turns = claude_code.read_turns([transcript])
+    assert turns.lines == [
+        '--- transcript a ---',
+        '[2026-12-01T12:00:00.000Z] user: Fix the build',
+    ]
+    assert turns.cursor == 's1'
 
 
 def test_read_turns__a_subagent_result_reads_like_a_reply(tmp_path: Path) -> None:

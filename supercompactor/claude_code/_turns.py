@@ -3,8 +3,10 @@
 A transcript is JSON lines, one per message or event. This keeps the main
 thread's prompts, replies and tool calls, shortens tool inputs and results, and
 drops thinking, subagents' own messages and text the harness injects; a
-subagent's result still shows as its tool call's result. The format isn't a
-documented contract, so what this reads is kept to a few fields.
+subagent's result still shows as its tool call's result. A prompt that arrives
+while a turn is running is written as an attachment, a queued command, and
+shows as a prompt; other attachments are dropped. The format isn't a documented
+contract, so what this reads is kept to a few fields.
 """
 
 import json
@@ -76,10 +78,17 @@ def _name_speaker(entry: dict[str, object]) -> str | None:
 
     A prompt names its origin's kind, such as ``human``, ``peer`` or
     ``task-notification``, or failing that its turn's, such as ``scheduled``.
+    A queued command, which has no turn of its own, names instead its mode,
+    unless that's ``prompt``, which names no kind.
     """
     origin = entry.get('origin')
     origin = origin if isinstance(origin, dict) else {}
-    kind = origin.get('kind') or entry.get('turnOrigin')
+    mode = entry.get('commandMode')
+    kind = (
+        origin.get('kind')
+        or entry.get('turnOrigin')
+        or (mode if mode != 'prompt' else None)
+    )
     if entry.get('isCompactSummary'):
         speaker: str | None = 'compacted'
     elif kind == 'peer':
@@ -128,12 +137,17 @@ def _describe_reply(reader: _Reader, content: object) -> Iterator[str]:
 def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
+    attachment = entry.get('attachment')
+    attachment = attachment if isinstance(attachment, dict) else {}
     lines: list[str] = []
     if not entry.get('isSidechain'):
         if entry.get('type') == 'user':
             lines = list(_describe_prompt(reader, entry, content))
         elif entry.get('type') == 'assistant':
             lines = list(_describe_reply(reader, content))
+        elif attachment.get('type') == 'queued_command':
+            prompt = attachment.get('prompt')
+            lines = list(_describe_prompt(reader, attachment, prompt))
     timestamp = entry.get('timestamp')
     if lines and isinstance(timestamp, str):
         lines[0] = f'[{timestamp}] {lines[0]}'
