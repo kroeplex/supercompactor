@@ -105,11 +105,25 @@ def _format_time(time: datetime) -> str:
     return time.strftime('%Y-%m-%d %H:%MZ')
 
 
+def _render_ask(record: _record.Record) -> list[str]:
+    """A wait's action, and whether it blocks nothing, as lines under its title."""
+    parts = [
+        part
+        for part in (
+            f'**Action:** {record.action}' if record.action else '',
+            '(not blocking)' if record.blocking is False else '',
+        )
+        if part
+    ]
+    return ['', ' '.join(parts)] if parts else []
+
+
 def _render_topic(topic: Topic) -> list[str]:
     record = topic.latest
     status = f' ({record.status})' if record.status else ''
     lines = [
         f'### {topic.slug}: {record.title}{status}',
+        *_render_ask(record),
         '',
         f'{record.text}',
         '',
@@ -133,8 +147,9 @@ def _render_listed(topic: Topic) -> str:
 def render_markdown(snapshot: Snapshot) -> str:
     """A snapshot as Markdown.
 
-    Current topics needing someone and open ones are in full; dormant ones are
-    listed, and so are backfilled ones, apart, since they may be stale.
+    Current topics needing someone and open ones are in full, a wait with its
+    action under its title; dormant ones are listed, and so are backfilled ones,
+    apart, since they may be stale.
     """
     lines = [f'# {snapshot.subject}', '', f'Updated {_format_time(snapshot.updated)}']
     current = [topic for topic in snapshot.topics if not topic.backfill]

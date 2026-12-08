@@ -31,11 +31,54 @@ def test_Record__converts_time_to_utc() -> None:
         ),
         pytest.param({'proposed_type': 'decision'}, id='proposed-existing-type'),
         pytest.param({'continues': 'Not A Slug'}, id='continues-not-a-slug'),
+        pytest.param({'type': 'needs_user', 'action': ' '}, id='action-empty'),
+        pytest.param(
+            {'type': 'needs_user', 'action': 'Merge the fix\nthen tag it'},
+            id='action-multi-line',
+        ),
+        pytest.param(
+            {'type': 'needs_user', 'action': 'Merge the fix\rthen tag it'},
+            id='action-carriage-return',
+        ),
     ],
 )
 def test_Record__rejects(fields: dict[str, object]) -> None:
     with pytest.raises(pydantic.ValidationError):
         make_record(**fields)
+
+
+@pytest.mark.parametrize('record_type', ['needs_user', 'needs_orchestrator'])
+def test_Record__action_and_blocking(record_type: str) -> None:
+    record = make_record(
+        type=record_type,
+        action=' Merge or hold example-org/service#59 ',
+        blocking=False,
+    )
+    data = json.loads(record.to_json())
+    assert data['action'] == 'Merge or hold example-org/service#59'
+    assert data['blocking'] is False
+
+    blocking = make_record(type=record_type, blocking=True)
+    assert json.loads(blocking.to_json())['blocking'] is True
+
+    unset = json.loads(make_record(type=record_type).to_json())
+    assert 'action' not in unset
+    assert 'blocking' not in unset
+
+
+@pytest.mark.parametrize('record_type', ['summary', 'decision', 'topic_dormant'])
+@pytest.mark.parametrize(
+    'fields',
+    [
+        pytest.param({'action': 'Merge or hold example-org/service#59'}, id='action'),
+        pytest.param({'blocking': False}, id='blocking'),
+    ],
+)
+def test_Record__rejects_ask_fields_off_a_needs_record(
+    record_type: str, fields: dict[str, object]
+) -> None:
+    with pytest.raises(pydantic.ValidationError, match='goes only on a needs_'):
+        make_record(type=record_type, **fields)
 
 
 def test_Record__requires_audience() -> None:
