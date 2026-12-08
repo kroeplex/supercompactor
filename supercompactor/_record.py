@@ -35,6 +35,16 @@ TopicSlug = Annotated[
 _Text = Annotated[str, pydantic.StringConstraints(strip_whitespace=True, min_length=1)]
 
 
+def _check_one_line(value: str) -> str:
+    if len(value.splitlines()) > 1:
+        raise ValueError('needs to be one line')
+    return value
+
+
+_Line = Annotated[_Text, pydantic.AfterValidator(_check_one_line)]
+"""Text on one line."""
+
+
 class Source(pydantic.BaseModel):
     """Where in a transcript a record comes from, for a reader to verify it."""
 
@@ -116,12 +126,24 @@ class Record(pydantic.BaseModel):
     proposed_type: _Text | None = None
     """On a ``summary``, the type the summarizer would have used had it existed."""
 
+    action: _Line | None = None
+    """On a ``needs_*`` record, the one thing the waited-on party is to do, as an
+    imperative naming its object, such as ``Merge or hold example-org/service#59``."""
+
+    blocking: bool | None = None
+    """On a ``needs_*`` record, whether the wait holds up the subject: ``False``
+    when the ask blocks nothing, and None when unknown."""
+
     @pydantic.model_validator(mode='after')
     def _check(self) -> Self:
         if self.proposed_type is not None and self.type != 'summary':
             raise ValueError('proposed_type goes only on a summary')
         if self.proposed_type in RECORD_TYPES:
             raise ValueError(f'{self.proposed_type!r} is a type already; use it')
+        if self.action is not None and not self.type.startswith('needs_'):
+            raise ValueError('action goes only on a needs_* record')
+        if self.blocking is not None and not self.type.startswith('needs_'):
+            raise ValueError('blocking goes only on a needs_* record')
         if self.as_of is not None and self.as_of > self.time:
             raise ValueError('as_of is after time, when the record was written')
         return self

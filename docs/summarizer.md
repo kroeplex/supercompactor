@@ -181,6 +181,18 @@ does. When a wait ends and another of the same type starts on the topic, write
 a record ending the first, such as a `summary` of the answer, before the new
 `needs_*` in the same append; otherwise the new one reads as the same wait.
 
+**Action.** On a `needs_*` record with something to do, write `action`: one
+imperative line naming the single thing the waited-on party is to do, with its
+object, so a reader can act at a glance. `text` still says what happened.
+
+```json
+{"type": "needs_user", "topic": "retry_fix", "title": "Fix the retry loop", "text": "Opened example-org/service#59 with the fix; CI passes. Asked whether to merge it now or hold it for the release.", "audience": "team", "action": "Merge or hold example-org/service#59"}
+```
+
+Leave `action` out when there's nothing to do. Add `"blocking": false` when the
+subject says the ask holds nothing up, such as a review it carries on without;
+otherwise leave `blocking` out.
+
 **Topics.** A topic is one effort, named by a short snake_case slug such as
 `release_notes`. Reuse your slugs, which `supercompactor snapshot --store STORE
 --subject SUBJECT` lists. Start a new one for a new effort, with `continues` naming the

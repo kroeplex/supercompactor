@@ -22,6 +22,8 @@ A record (`supercompactor.Record`) is one JSON object:
 | `as_of` | Optional, a time like `time` and not after it. |
 | `backfill` | Optional, `true` for a record written while catching up. |
 | `proposed_type` | Optional, on a `summary` only, and not an existing type. |
+| `action` | Optional, on a `needs_*` record only: one non-empty line. |
+| `blocking` | Optional, on a `needs_*` record only: `false` when the ask blocks nothing; absent when unknown. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
 that aren't set.
@@ -92,8 +94,10 @@ the snapshot to topics whose latest record has one of them, so neither a
 record's content nor the state it set reaches a broader view.
 
 Markdown renders topics needing the user first, then the orchestrator, then
-open ones, in full, and dormant ones as a list. Topics whose latest record is
-backfilled are listed last, apart, with their type, since they may be stale.
+open ones, in full, and dormant ones as a list. A waiting topic's `action` is a
+`**Action:** …` line under its title, ending `(not blocking)` when `blocking`
+is `false`; with no action, that note stands alone. Topics whose latest record
+is backfilled are listed last, apart, with their type, since they may be stale.
 
 ## The Claude Code adapter
 

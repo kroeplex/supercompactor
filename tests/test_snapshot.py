@@ -118,6 +118,66 @@ def test_render_markdown() -> None:
     )
 
 
+def test_render_markdown__shows_what_a_wait_asks_for() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [
+            _raw(
+                topic='merge',
+                type='needs_user',
+                title='Ship the fix',
+                action='Merge or hold example-org/service#59',
+                blocking=True,
+            ),
+            _raw(
+                topic='window',
+                type='needs_orchestrator',
+                title='Downsize the database',
+                action='Approve the downsize and pick an off-hours window',
+                blocking=False,
+            ),
+            _raw(
+                topic='docs', type='needs_user', title='Read the docs', blocking=False
+            ),
+        ],
+    )
+    assert snapshot is not None
+    assert _snapshot.render_markdown(snapshot) == (
+        '# alpha\n'
+        '\n'
+        'Updated 2026-12-01 12:00Z\n'
+        '\n'
+        '## Needs the user\n'
+        '\n'
+        '### docs: Read the docs\n'
+        '\n'
+        '(not blocking)\n'
+        '\n'
+        'Drafted the notes.\n'
+        '\n'
+        '_needs_user, 2026-12-01 12:00Z, audience `team`_\n'
+        '\n'
+        '### merge: Ship the fix\n'
+        '\n'
+        '**Action:** Merge or hold example-org/service#59\n'
+        '\n'
+        'Drafted the notes.\n'
+        '\n'
+        '_needs_user, 2026-12-01 12:00Z, audience `team`_\n'
+        '\n'
+        '## Needs the orchestrator\n'
+        '\n'
+        '### window: Downsize the database\n'
+        '\n'
+        '**Action:** Approve the downsize and pick an off-hours window'
+        ' (not blocking)\n'
+        '\n'
+        'Drafted the notes.\n'
+        '\n'
+        '_needs_orchestrator, 2026-12-01 12:00Z, audience `team`_\n'
+    )
+
+
 def test_to_json() -> None:
     snapshot = _snapshot.build('alpha', [_raw()])
     assert snapshot is not None
