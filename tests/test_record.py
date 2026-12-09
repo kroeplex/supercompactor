@@ -40,6 +40,11 @@ def test_Record__converts_time_to_utc() -> None:
             {'type': 'needs_user', 'action': 'Merge the fix\rthen tag it'},
             id='action-carriage-return',
         ),
+        pytest.param({'type': 'needs_user', 'refused': ' '}, id='refused-empty'),
+        pytest.param(
+            {'type': 'needs_user', 'refused': 'git commit -m "Fix\nthe loop"'},
+            id='refused-multi-line',
+        ),
     ],
 )
 def test_Record__rejects(fields: dict[str, object]) -> None:
@@ -66,12 +71,29 @@ def test_Record__action_and_blocking(record_type: str) -> None:
     assert 'blocking' not in unset
 
 
+@pytest.mark.parametrize('record_type', ['needs_user', 'needs_orchestrator'])
+def test_Record__refused(record_type: str) -> None:
+    record = make_record(
+        type=record_type, refused=' gh pr merge 12 --repo example-org/app --squash '
+    )
+    data = json.loads(record.to_json())
+    assert data['refused'] == 'gh pr merge 12 --repo example-org/app --squash'
+    assert Record.model_validate_json(record.to_json()) == record
+
+    unset = json.loads(make_record(type=record_type).to_json())
+    assert 'refused' not in unset
+
+
 @pytest.mark.parametrize('record_type', ['summary', 'decision', 'topic_dormant'])
 @pytest.mark.parametrize(
     'fields',
     [
         pytest.param({'action': 'Merge or hold example-org/service#59'}, id='action'),
         pytest.param({'blocking': False}, id='blocking'),
+        pytest.param(
+            {'refused': 'gh pr merge 12 --repo example-org/app --squash'},
+            id='refused',
+        ),
     ],
 )
 def test_Record__rejects_ask_fields_off_a_needs_record(

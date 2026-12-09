@@ -134,6 +134,11 @@ class Record(pydantic.BaseModel):
     """On a ``needs_*`` record, whether the wait holds up the subject: ``False``
     when the ask blocks nothing, and None when unknown."""
 
+    refused: _Line | None = None
+    """On a ``needs_*`` record, the tool call a permission check refused, which the
+    subject waits for its user to approve, verbatim on one line. It's transcript
+    text: a reader shows it and never runs it."""
+
     @pydantic.model_validator(mode='after')
     def _check(self) -> Self:
         if self.proposed_type is not None and self.type != 'summary':
@@ -144,6 +149,8 @@ class Record(pydantic.BaseModel):
             raise ValueError('action goes only on a needs_* record')
         if self.blocking is not None and not self.type.startswith('needs_'):
             raise ValueError('blocking goes only on a needs_* record')
+        if self.refused is not None and not self.type.startswith('needs_'):
+            raise ValueError('refused goes only on a needs_* record')
         if self.as_of is not None and self.as_of > self.time:
             raise ValueError('as_of is after time, when the record was written')
         return self

@@ -24,9 +24,14 @@ A record (`supercompactor.Record`) is one JSON object:
 | `proposed_type` | Optional, on a `summary` only, and not an existing type. |
 | `action` | Optional, on a `needs_*` record only: one non-empty line. |
 | `blocking` | Optional, on a `needs_*` record only: `false` when the ask blocks nothing; absent when unknown. |
+| `refused` | Optional, on a `needs_*` record only: one non-empty line, the tool call a permission check refused, which waits on the user's approval. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
 that aren't set.
+
+`refused` is copied from transcript text, which isn't trusted. A reader shows
+it and sends the user to the subject's own session to approve the pending
+request there; it never runs or replays the recorded string.
 
 ## The stream
 
@@ -96,8 +101,9 @@ record's content nor the state it set reaches a broader view.
 Markdown renders topics needing the user first, then the orchestrator, then
 open ones, in full, and dormant ones as a list. A waiting topic's `action` is a
 `**Action:** …` line under its title, ending `(not blocking)` when `blocking`
-is `false`; with no action, that note stands alone. Topics whose latest record
-is backfilled are listed last, apart, with their type, since they may be stale.
+is `false`; with no action, that note stands alone. A `refused` call follows as
+a `**Refused:**` line, in a code span. Topics whose latest record is backfilled
+are listed last, apart, with their type, since they may be stale.
 
 ## The Claude Code adapter
 

@@ -12,6 +12,7 @@ in one of them, so neither a record's content nor the state it set reaches a
 broader view than its own.
 """
 
+import re
 from . import _record
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -105,8 +106,16 @@ def _format_time(time: datetime) -> str:
     return time.strftime('%Y-%m-%d %H:%MZ')
 
 
+def _code_span(text: str) -> str:
+    """Text as a Markdown code span, fenced by more backticks than any run in it."""
+    fence = '`' * (max((len(run) for run in re.findall('`+', text)), default=0) + 1)
+    pad = ' ' if text.startswith('`') or text.endswith('`') else ''
+    return f'{fence}{pad}{text}{pad}{fence}'
+
+
 def _render_ask(record: _record.Record) -> list[str]:
-    """A wait's action, and whether it blocks nothing, as lines under its title."""
+    """A wait's action, whether it blocks nothing, and the call a permission check
+    refused, as paragraphs under its title."""
     parts = [
         part
         for part in (
@@ -115,7 +124,15 @@ def _render_ask(record: _record.Record) -> list[str]:
         )
         if part
     ]
-    return ['', ' '.join(parts)] if parts else []
+    paragraphs = [
+        paragraph
+        for paragraph in (
+            ' '.join(parts),
+            f'**Refused:** {_code_span(record.refused)}' if record.refused else '',
+        )
+        if paragraph
+    ]
+    return [line for paragraph in paragraphs for line in ('', paragraph)]
 
 
 def _render_topic(topic: Topic) -> list[str]:
@@ -148,8 +165,8 @@ def render_markdown(snapshot: Snapshot) -> str:
     """A snapshot as Markdown.
 
     Current topics needing someone and open ones are in full, a wait with its
-    action under its title; dormant ones are listed, and so are backfilled ones,
-    apart, since they may be stale.
+    action and any refused call under its title; dormant ones are listed, and so
+    are backfilled ones, apart, since they may be stale.
     """
     lines = [f'# {snapshot.subject}', '', f'Updated {_format_time(snapshot.updated)}']
     current = [topic for topic in snapshot.topics if not topic.backfill]
