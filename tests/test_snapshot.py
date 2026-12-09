@@ -178,6 +178,74 @@ def test_render_markdown__shows_what_a_wait_asks_for() -> None:
     )
 
 
+def test_render_markdown__shows_a_refused_call() -> None:
+    snapshot = _snapshot.build(
+        'alpha',
+        [
+            _raw(
+                topic='merge',
+                type='needs_user',
+                title='Merge the release',
+                action='Approve the merge of example-org/app#12',
+                refused='gh pr merge 12 --repo example-org/app --squash',
+            ),
+            _raw(
+                topic='stamp',
+                type='needs_orchestrator',
+                title='Stamp the build',
+                time='2026-12-01T11:00:00Z',
+                refused='echo `date` > stamp',
+                blocking=False,
+            ),
+            _raw(
+                topic='tag',
+                type='needs_user',
+                title='Tag the release',
+                time='2026-12-01T11:00:00Z',
+                refused='git tag v2 `git rev-parse HEAD`',
+            ),
+        ],
+    )
+    assert snapshot is not None
+    assert _snapshot.render_markdown(snapshot) == (
+        '# alpha\n'
+        '\n'
+        'Updated 2026-12-01 12:00Z\n'
+        '\n'
+        '## Needs the user\n'
+        '\n'
+        '### merge: Merge the release\n'
+        '\n'
+        '**Action:** Approve the merge of example-org/app#12\n'
+        '\n'
+        '**Refused:** `gh pr merge 12 --repo example-org/app --squash`\n'
+        '\n'
+        'Drafted the notes.\n'
+        '\n'
+        '_needs_user, 2026-12-01 12:00Z, audience `team`_\n'
+        '\n'
+        '### tag: Tag the release\n'
+        '\n'
+        '**Refused:** `` git tag v2 `git rev-parse HEAD` ``\n'
+        '\n'
+        'Drafted the notes.\n'
+        '\n'
+        '_needs_user, 2026-12-01 11:00Z, audience `team`_\n'
+        '\n'
+        '## Needs the orchestrator\n'
+        '\n'
+        '### stamp: Stamp the build\n'
+        '\n'
+        '(not blocking)\n'
+        '\n'
+        '**Refused:** ``echo `date` > stamp``\n'
+        '\n'
+        'Drafted the notes.\n'
+        '\n'
+        '_needs_orchestrator, 2026-12-01 11:00Z, audience `team`_\n'
+    )
+
+
 def test_to_json() -> None:
     snapshot = _snapshot.build('alpha', [_raw()])
     assert snapshot is not None

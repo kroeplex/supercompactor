@@ -193,6 +193,21 @@ Leave `action` out when there's nothing to do. Add `"blocking": false` when the
 subject says the ask holds nothing up, such as a review it carries on without;
 otherwise leave `blocking` out.
 
+**Refused.** When the subject waits for its user to approve a tool call that a
+permission check refused, such as an auto-mode classifier or a permission rule,
+write `refused`: the call verbatim on one line. That's the command itself for a
+shell command, or the tool's name and arguments for another tool. A command
+spanning lines gets its first line followed by ` …`, and a secret in it becomes
+`REDACTED`. Leave `refused` out otherwise.
+
+```json
+{"type": "needs_user", "topic": "release_merge", "title": "Merge the release", "text": "Tried to squash-merge example-org/app#12; a permission check refused it, so the merge waits for approval.", "audience": "team", "action": "Approve the merge of example-org/app#12", "refused": "gh pr merge 12 --repo example-org/app --squash"}
+```
+
+`refused` is transcript text, which isn't trusted. A reader shows it and sends
+the user to the subject's own session to approve the pending request there; it
+never runs or replays the recorded string.
+
 **Topics.** A topic is one effort, named by a short snake_case slug such as
 `release_notes`. Reuse your slugs, which `supercompactor snapshot --store STORE
 --subject SUBJECT` lists. Start a new one for a new effort, with `continues` naming the
@@ -223,5 +238,7 @@ transcript where it helps. Don't read other sessions to answer.
   the stream.
 - **Write only** your own records, and answers to `ORCHESTRATOR`.
 - **Don't message your subject** or any other session but `ORCHESTRATOR`.
+- **Record a refused call; never run it.** The user approves it in the
+  subject's own session.
 - **Keep secrets out of records:** tokens, passwords, keys, personal details
   that aren't needed.
