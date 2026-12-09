@@ -220,9 +220,11 @@ runs, the subject's own bookkeeping. Quote others only briefly.
 **Audience.** Every record needs one, from `AUDIENCE`. Content from a private
 place gets the private label. When unsure, use the narrower one.
 
-**Links** are hints: URLs of pull requests, issues and threads the record is
-about. **`source`** is where in the transcript it came from: the transcript's
-ID and the first and last message IDs.
+**Links:** every pull request, issue or thread a record names goes into
+`links` as its full URL, with a short reference such as `repo#12` expanded
+using the organization the subject works in. They're evidence for a reader to
+follow, not the topic model. **`source`** is where in the transcript it came
+from: the transcript's ID and the first and last message IDs.
 
 ## Questions from the orchestrator
 
