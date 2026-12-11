@@ -196,7 +196,13 @@ async def _wait_command(args: argparse.Namespace) -> None:
     sys.stdout.flush()
     sys.stdout.buffer.write(run.output)
     sys.stdout.buffer.flush()
-    if run.status != 0:
+    if run.transcript is not None:
+        _fail(
+            f'{args.state / 'watch.yaml'} doesn\'t watch the session\'s current'
+            f' transcript: re-arm on {run.transcript}',
+            run.status,
+        )
+    elif run.status != 0:
         raise SystemExit(run.status)
 
 
@@ -456,7 +462,9 @@ def _make_parser() -> argparse.ArgumentParser:
         'wait',
         help='wait on a session with botwatch, sleeping through routine turns',
         description='Run `botwatch run --config STATE/watch.yaml --state'
-        ' STATE/state.yaml` and exit as it does, with its output. With --skip,'
+        ' STATE/state.yaml` and exit as it does, with its output, or exit 75'
+        ' once the config watches one of Claude Code\'s transcripts but not the'
+        ' session\'s current one. With --skip,'
         ' a run that prints events is skipped when the session\'s messages'
         ' after the one in STATE/cursor are routine: they hold a main-thread'
         ' turn end, no prompt from a human or a peer, and no reply text that'

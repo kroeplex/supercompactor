@@ -1,10 +1,12 @@
 import asyncio
+import dataclasses
 import pytest
 import pytest_mock
 import re
 import sys
 from pathlib import Path
 from supercompactor import _wait
+from supercompactor import claude_code
 from tests._botwatch import FakeRun
 from tests._botwatch import patch_botwatch
 from tests._botwatch import wake
@@ -12,6 +14,8 @@ from tests._claude_code import prompt
 from tests._claude_code import queued
 from tests._claude_code import reply
 from tests._claude_code import write_history
+from tests._claude_code import write_session
+from tests._claude_code import write_transcript
 
 SKIP = re.compile(r'^heartbeat: .*$')
 
@@ -80,6 +84,121 @@ def _make_command(state: Path, ack: int) -> list[str]:
         '--ack',
         str(ack),
     ]
+
+
+def _write_config(state: Path, *paths: Path) -> None:
+    """A config with a file source on each of ``paths``, as the brief writes it."""
+    sources = ''.join(f'  - {{type: file, path: {path}}}\n' for path in paths)
+    (state / 'watch.yaml').write_text(f'quiet_timeout: 6h\nsources:\n{sources}')
+
+
+def _get_transcript(options: _wait.Options, transcript_id: str) -> Path:
+    assert options.projects_dir is not None
+    return next(options.projects_dir.glob(f'*/{transcript_id}.jsonl'))
+
+
+@pytest.mark.parametrize('watched', ['a', 'other'])
+async def test_wait__ends_on_a_stale_config(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path, watched: str
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    assert options.projects_dir is not None
+    write_transcript(options.projects_dir, 'other', [])
+    _write_config(options.state, _get_transcript(options, watched))
+    botwatch = patch_botwatch(mocker)
+    assert await _wait.wait(options) == _wait.Run(
+        _wait.STALE_STATUS, b'', _get_transcript(options, 'b')
+    )
+    assert not botwatch.commands
+
+
+async def test_wait__resolves_the_watched_transcript(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    assert options.projects_dir is not None
+    linked = tmp_path / 'linked'
+    linked.symlink_to(options.projects_dir)
+    options = dataclasses.replace(options, projects_dir=linked)
+    _write_config(options.state, _get_transcript(options, 'a').resolve())
+    patch_botwatch(mocker)
+    assert (await _wait.wait(options)).status == _wait.STALE_STATUS
+
+
+@pytest.mark.parametrize(
+    'config',
+    [
+        pytest.param(['b'], id='current'),
+        pytest.param(['a', 'b'], id='current-and-old'),
+        pytest.param(['inbox'], id='no-transcript'),
+        pytest.param(None, id='no-config'),
+        pytest.param('sources: [', id='unreadable'),
+    ],
+)
+async def test_wait__runs_on_a_config_that_isnt_stale(
+    mocker: pytest_mock.MockerFixture,
+    tmp_path: Path,
+    config: list[str] | str | None,
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    if isinstance(config, str):
+        (options.state / 'watch.yaml').write_text(config)
+    elif config is not None:
+        paths = (
+            (
+                tmp_path / f'{name}.jsonl'
+                if name == 'inbox'
+                else _get_transcript(options, name)
+            )
+            for name in config
+        )
+        _write_config(options.state, *paths)
+    botwatch = patch_botwatch(mocker, FakeRun())
+    assert await _wait.wait(options) == _wait.Run(status=0, output=b'')
+    assert len(botwatch.commands) == 1
+
+
+async def test_wait__ends_a_run_once_the_subject_moves_transcript(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    options = dataclasses.replace(_make_options(tmp_path, [*READ]), poll_seconds=0)
+    assert options.sessions_dir is not None and options.projects_dir is not None
+    _write_config(options.state, _get_transcript(options, 'b'))
+    botwatch = patch_botwatch(mocker, FakeRun(hangs=True))
+    task = asyncio.create_task(_wait.wait(options))
+    while not botwatch.processes:
+        await asyncio.sleep(0)
+    write_transcript(options.projects_dir, 'c', [])
+    write_session(
+        options.sessions_dir,
+        'account',
+        sessionId='local_1',
+        cliSessionId='c',
+        priorCliSessionIds=['a', 'b'],
+    )
+    assert await task == _wait.Run(
+        _wait.STALE_STATUS, b'', _get_transcript(options, 'c')
+    )
+    (process,) = botwatch.processes
+    assert (process.killed, process.reaped) == (True, True)
+
+
+async def test_wait__raises_what_the_check_raises(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    options = dataclasses.replace(_make_options(tmp_path, [*READ]), poll_seconds=0)
+    _write_config(options.state, _get_transcript(options, 'b'))
+    botwatch = patch_botwatch(mocker, FakeRun(hangs=True))
+    mocker.patch.object(
+        claude_code,
+        'find_projects_dir',
+        side_effect=[tmp_path / 'projects', RuntimeError('broken')],
+    )
+    options = dataclasses.replace(options, projects_dir=None)
+    with pytest.raises(RuntimeError, match='broken'):
+        await _wait.wait(options)
+    (process,) = botwatch.processes
+    assert (process.killed, process.reaped) == (True, True)
 
 
 async def test_wait__skips_a_routine_stretch(

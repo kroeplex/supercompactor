@@ -8,6 +8,7 @@ license-files = ['LICENSE']
 requires-python = '>=3.14,<4'
 dependencies = [
     'pydantic (>=2.12)',
+    'pyyaml (>=6)',
 ]
 
 [project.scripts]
@@ -23,6 +24,7 @@ pytest-asyncio = '*'
 pytest-mock = '*'
 pytest-randomly = '*'
 pytest-timeout = '*'
+types-pyyaml = '*'
 
 [build-system]
 requires = ['poetry-core>=2']

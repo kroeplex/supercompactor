@@ -201,6 +201,17 @@ the caller's stdin and stderr: the botwatch beside the running Python, as in
 the same virtual environment, or else the one on `PATH`, unless `--botwatch`
 names one. Cancelling it kills and reaps the run.
 
+A wait on a transcript the subject has left would never wake, as when the
+subject starts a new transcript or the state directory moves to a new subject
+session. So before each run, and every minute during one, it checks the
+config's `file` sources, comparing resolved paths: when one is a Claude Code
+transcript and none is the session's current transcript, it ends the run and
+exits 75 (`EX_TEMPFAIL`), naming that transcript, for the summarizer to wake
+and re-arm. Events the ended run reported stay unacknowledged, so the next run
+reports them again. A config with no transcript source, one it can't read, or a
+session or current transcript it can't find, isn't stale; any other error in
+the check ends the wait with it.
+
 A run's output is printed as it is and its exit status passed on, a signal's as
 128 plus its number, unless `--skip` is given and the run ended normally,
 printing events for a routine stretch:
@@ -231,11 +242,11 @@ don't write it at once.
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
-| `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns. |
+| `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states
 from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the
 file system couldn't do what was asked; `claude-code wait` otherwise exits as
-botwatch did.
+botwatch did, or 75 for a stale config.

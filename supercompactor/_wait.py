@@ -7,15 +7,23 @@ prints a status line, and a wake for them teaches the summarizer nothing. Given
 a pattern for such replies, :func:`wait` moves the summarizer's cursor past a
 stretch of routine turns, acknowledges botwatch's output and waits again, so
 only a wake with something else in it reaches the summarizer.
+
+A wait on a transcript the subject no longer writes to would never wake, as
+when the subject starts a new transcript, or the state directory moves to a new
+subject session. So :func:`wait` ends with :data:`STALE_STATUS` once the config
+watches one of Claude Code's transcripts but not the subject's current one, and
+the summarizer's wake re-arms it.
 """
 
 import asyncio
 import contextlib
 import json
 import os
+import pydantic
 import re
 import shutil
 import sys
+import yaml
 from . import claude_code
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +33,10 @@ BOTWATCH = 'botwatch'
 
 _SIGNAL_STATUS = 128
 """A process ended by signal N exits 128 + N, as a shell reports it."""
+
+STALE_STATUS = 75
+"""The exit status when the config watches a transcript the subject has left:
+``EX_TEMPFAIL``, which botwatch doesn't use."""
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,9 @@ class Run:
 
     output: bytes
     """What it printed on stdout."""
+
+    transcript: Path | None = None
+    """For a stale config, the subject's current transcript, to re-arm on."""
 
 
 @dataclass(frozen=True)
@@ -56,6 +71,10 @@ class Options:
 
     sessions_dir: Path | None = None
     projects_dir: Path | None = None
+
+    poll_seconds: float = 60
+    """How often a run checks that the config still watches the subject's
+    current transcript."""
 
 
 def find_botwatch() -> str:
@@ -86,6 +105,92 @@ async def _run_botwatch(options: Options, ack: int | None) -> Run:
             await process.wait()
     status = await process.wait()
     return Run(status=status if status >= 0 else _SIGNAL_STATUS - status, output=output)
+
+
+def _find_transcript(options: Options) -> Path | None:
+    """The subject's current transcript; None if it can't be found."""
+    try:
+        session = claude_code.find_session(options.session_id, options.sessions_dir)
+        transcript = claude_code.list_transcripts(session, options.projects_dir)[-1]
+    except LookupError, OSError:
+        transcript = None
+    return transcript
+
+
+class _Source(pydantic.BaseModel):
+    """A botwatch source, as far as a wait reads it."""
+
+    type: str
+    path: str | None = None
+
+
+class _Config(pydantic.BaseModel):
+    """A botwatch config, as far as a wait reads it."""
+
+    sources: list[_Source] = pydantic.Field(default_factory=list)
+
+
+def _read_config(path: Path) -> _Config | None:
+    """A botwatch config; None if it can't be read."""
+    try:
+        config = _Config.model_validate(yaml.safe_load(path.read_text('utf-8')))
+    except OSError, ValueError, yaml.YAMLError:
+        config = None
+    return config
+
+
+def _list_watched_transcripts(options: Options) -> set[Path]:
+    """The config's file sources on Claude Code's transcripts, resolved."""
+    config = _read_config(options.state / 'watch.yaml')
+    sources = config.sources if config is not None else []
+    projects_dir = (options.projects_dir or claude_code.find_projects_dir()).resolve()
+    paths = {
+        Path(source.path).resolve()
+        for source in sources
+        if source.type == 'file' and source.path is not None
+    }
+    return {path for path in paths if path.parent.parent == projects_dir}
+
+
+def _find_stale(options: Options) -> Path | None:
+    """The subject's current transcript, if the config watches one of Claude
+    Code's transcripts but not it."""
+    watched = _list_watched_transcripts(options)
+    current = _find_transcript(options) if watched else None
+    return None if current is None or current.resolve() in watched else current
+
+
+async def _wait_until_stale(options: Options) -> Path:
+    """Check the config every :attr:`Options.poll_seconds` until it's stale, and
+    return the transcript to re-arm on."""
+    transcript = None
+    while transcript is None:
+        await asyncio.sleep(options.poll_seconds)
+        transcript = _find_stale(options)
+    return transcript
+
+
+async def _run_until_stale(options: Options, ack: int | None) -> Run:
+    """Run botwatch once, unless the config is stale, and end the run if it
+    goes stale meanwhile. Events the run reported then are left unacknowledged,
+    so the next run reports them again."""
+    transcript = _find_stale(options)
+    run = Run(status=STALE_STATUS, output=b'', transcript=transcript)
+    if transcript is None:
+        botwatch = asyncio.create_task(_run_botwatch(options, ack))
+        stale = asyncio.create_task(_wait_until_stale(options))
+        try:
+            await asyncio.wait({botwatch, stale}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (botwatch, stale):
+                task.cancel()
+            await asyncio.gather(botwatch, stale, return_exceptions=True)
+        run = (
+            Run(status=STALE_STATUS, output=b'', transcript=stale.result())
+            if botwatch.cancelled()
+            else botwatch.result()
+        )
+    return run
 
 
 def _find_last_seq(output: bytes) -> int | None:
@@ -149,11 +254,12 @@ async def wait(options: Options) -> Run:
     :func:`claude_code.find_routine_end`): the cursor moves to their last turn
     end, and botwatch runs again, acknowledging the output. A run that turns
     something else up, fails, is ended by a signal, or ends with no output, as
-    at its quiet timeout, is returned as it is.
+    at its quiet timeout, is returned as it is. So is a stale config, as a run
+    with :data:`STALE_STATUS`.
     """
-    run = await _run_botwatch(options, options.ack)
+    run = await _run_until_stale(options, options.ack)
     while (skipped := _judge(run, options)) is not None:
         seq, cursor = skipped
         _save_cursor(options.state / 'cursor', cursor)
-        run = await _run_botwatch(options, seq)
+        run = await _run_until_stale(options, seq)
     return run
