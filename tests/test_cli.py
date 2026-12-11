@@ -9,6 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from supercompactor import __version__
 from supercompactor import _cli
+from tests._botwatch import FakeRun
+from tests._botwatch import patch_botwatch
+from tests._botwatch import wake
 from tests._claude_code import prompt
 from tests._claude_code import reply
 from tests._claude_code import write_history
@@ -202,6 +205,68 @@ def test_main__claude_code__bad_session(
     with pytest.raises(SystemExit) as excinfo:
         run('claude-code', 'turns', session_id, *dirs)
     assert excinfo.value.code == status
+
+
+@pytest.mark.parametrize(
+    ('runs', 'expected'),
+    [
+        pytest.param([FakeRun()], (b'', 0), id='quiet-timeout'),
+        pytest.param([FakeRun(status=143)], (b'', 143), id='replaced'),
+        pytest.param([FakeRun(status=-9)], (b'', 137), id='killed'),
+        pytest.param(
+            [FakeRun(status=2, output=wake(7).output)],
+            (wake(7).output, 2),
+            id='error',
+        ),
+        pytest.param([wake(7), wake(9)], (wake(9).output, 0), id='skip-then-wake'),
+    ],
+)
+def test_main__claude_code__wait(
+    capsysbinary: pytest.CaptureFixture[bytes],
+    mocker: pytest_mock.MockerFixture,
+    tmp_path: Path,
+    runs: list[FakeRun],
+    expected: tuple[bytes, int],
+) -> None:
+    sessions_dir, projects_dir, _, _ = write_history(
+        tmp_path,
+        [
+            prompt('u1', 'Watch the deploy'),
+            reply('a1', {'type': 'text', 'text': 'Watching it.'}),
+            reply('a2', {'type': 'text', 'text': 'heartbeat: still waiting'}),
+        ],
+    )
+    state = tmp_path / 'state'
+    state.mkdir()
+    (state / 'cursor').write_text('a1\n')
+    patch_botwatch(mocker, *runs)
+    try:
+        _cli.main(
+            [
+                'claude-code',
+                'wait',
+                'local_1',
+                '--state',
+                str(state),
+                '--skip',
+                '^heartbeat: .*$',
+                '--sessions-dir',
+                str(sessions_dir),
+                '--projects-dir',
+                str(projects_dir),
+            ]
+        )
+    except SystemExit as error:
+        code = error.code
+    else:
+        code = 0
+    assert (capsysbinary.readouterr().out, code) == expected
+
+
+def test_main__claude_code__wait__bad_skip(run: Run, tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        run('claude-code', 'wait', 'local_1', '--state', str(tmp_path), '--skip', '(')
+    assert excinfo.value.code == 2
 
 
 def test_main__status(run: Run, store_dir: Path, tmp_path: Path) -> None:

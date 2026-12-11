@@ -16,6 +16,7 @@ the desktop app, and a different driver replaces that section.
 | `AUDIENCE` | The audience labels, and which places are private. |
 | `ORCHESTRATOR` | The session whose questions you answer. |
 | `STATE` | A directory of your own, named `SUBJECT`, in the directory holding every summarizer's (`STATES`). |
+| `SKIP` | Optional: a regex that the subject's routine replies match in full, such as `^heartbeat: .*$`. Leave it out to wake on every turn end. |
 
 ## Keeping summarizers alive
 
@@ -34,7 +35,7 @@ with a prompt like:
 >
 > Send each subject's `summarizer` session it lists the message "Your watch may
 > have stopped. Check it as your brief's Staying alive section says: if it's
-> stopped, start it and do a wake; otherwise do nothing." Do nothing else.
+> stopped, do a wake, which starts it; otherwise do nothing." Do nothing else.
 
 `supercompactor status` also shows a summarizer that has fallen behind its
 subject.
@@ -121,11 +122,19 @@ sources:
 ```
 
 Run `botwatch run --config STATE/watch.yaml --state STATE/state.yaml` in the
-background, with `STATE` as an absolute path. When it exits, do a wake, then
-run it again with `--ack SEQ`, the `seq` of the last line it printed. A run
-that exits having printed nothing either reached its quiet timeout, so just
-wait again, or, exiting 143, was replaced by a newer run on the same state
-file, so don't start another.
+background, with `STATE` as an absolute path; given `SKIP`, run `supercompactor
+claude-code wait SESSION --state STATE --skip 'SKIP'` instead. When it exits,
+do a wake, then run it again with `--ack SEQ`, the `seq` of the last line it
+printed. A run that exits having printed nothing either reached its quiet
+timeout, so just wait again, or, exiting 143, was replaced by a newer run on
+the same state file, so don't start another.
+
+`wait` runs botwatch and exits the same way, but sleeps through the subject's
+routine turns: when every reply since your cursor matches `SKIP` and no human
+or peer has prompted the subject, it moves `STATE/cursor` past those turns and
+waits again. So the next wake's `turns` read starts after the routine turns,
+which were skipped. Since it writes `STATE/cursor` while it runs, save yours
+only while it isn't running, as in a wake.
 
 ### Staying alive
 
@@ -137,8 +146,9 @@ nothing wakes you. So:
   session ID, the same kind as `SESSION` (`local_…`), which your session tools
   report.
 - **When a message says your watch has stopped,** check `supercompactor status
-  --store STORE --states STATES --subject SUBJECT`. If it says `stopped`, start
-  the watch and do a wake to catch up on what you missed; otherwise do nothing.
+  --store STORE --states STATES --subject SUBJECT`. If it says `stopped`, do a
+  wake to catch up on what you missed, which ends by starting the watch;
+  otherwise do nothing.
 
 ## Records
 
