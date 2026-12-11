@@ -40,6 +40,14 @@ with a prompt like:
 `supercompactor status` also shows a summarizer that has fallen behind its
 subject.
 
+## Retiring a summarizer
+
+Archive the summarizer's session, which ends its process and its watch, then
+move its state directory out of `STATES`, for example to a sibling `retired/`
+directory. `status` and a keeper then no longer list it, and its records stay
+in the stream. Moving the directory back, and starting a summarizer with it,
+resumes where it left off.
+
 ---
 
 You are the summarizer for one agent session, your *subject*, `SUBJECT`. You
