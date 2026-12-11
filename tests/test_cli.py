@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from supercompactor import __version__
 from supercompactor import _cli
+from supercompactor import _status
 from tests._botwatch import FakeRun
 from tests._botwatch import patch_botwatch
 from tests._botwatch import wake
@@ -294,10 +295,36 @@ def test_main__status(run: Run, store_dir: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ('argv', 'roll_at'),
+    [
+        pytest.param((), 200_000, id='default'),
+        pytest.param(('--roll-at', '150k'), 150_000, id='thousands'),
+        pytest.param(('--roll-at', '1M'), 1_000_000, id='millions'),
+        pytest.param(('--roll-at', '150000'), 150_000, id='plain'),
+    ],
+)
+def test_main__status__roll_at(
+    run: Run,
+    store_dir: Path,
+    mocker: pytest_mock.MockerFixture,
+    argv: tuple[str, ...],
+    roll_at: int,
+) -> None:
+    run('init', str(store_dir))
+    check = mocker.patch.object(_status, 'check', return_value=[])
+    run('status', '--store', str(store_dir), '--states', str(store_dir), *argv)
+    options: _status.Options = check.call_args.args[2]
+    assert options.roll_at == roll_at
+
+
+@pytest.mark.parametrize(
     'argv',
     [
         pytest.param(('--stale', '15'), id='no-unit'),
         pytest.param(('--stale', 'soon'), id='not-a-duration'),
+        pytest.param(('--roll-at', '0'), id='no-tokens'),
+        pytest.param(('--roll-at', '1.5m'), id='fractional-tokens'),
+        pytest.param(('--roll-at', '200t'), id='not-a-token-count'),
         pytest.param(('--states', '/nonexistent'), id='missing-states'),
         pytest.param(('--subject', 'alpha', '--all'), id='subject-and-all'),
     ],

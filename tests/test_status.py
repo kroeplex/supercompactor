@@ -11,6 +11,7 @@ from pathlib import Path
 from supercompactor import GitStore
 from supercompactor import _status
 from supercompactor import claude_code
+from tests._claude_code import metered_reply
 from tests._claude_code import prompt
 from tests._claude_code import reply
 from tests._claude_code import write_session
@@ -20,6 +21,11 @@ from tests._records import make_record
 _NOW = datetime(2026, 12, 1, 13, tzinfo=UTC)
 
 _STALE = timedelta(minutes=15)
+
+_ROLL_AT = 200_000
+
+_CONTEXT = 212_345
+"""The fixture summarizer's context, past ``_ROLL_AT``."""
 
 _A2_ENDED = datetime(2026, 12, 1, 12, 40, tzinfo=UTC)
 """When the fixture session's last turn, ``a2``, ended."""
@@ -68,6 +74,7 @@ def _write_subject(
 def fixture_options(tmp_path: Path) -> _status.Options:
     options = _status.Options(
         stale=_STALE,
+        roll_at=_ROLL_AT,
         now=_NOW,
         sessions_dir=tmp_path / 'sessions',
         projects_dir=tmp_path / 'projects',
@@ -77,6 +84,7 @@ def fixture_options(tmp_path: Path) -> _status.Options:
         'local_1',
         [*_turn('a1', '2026-12-01T12:00:00Z'), *_turn('a2', '2026-12-01T12:40:00Z')],
     )
+    _write_subject(options, 'local_9', [metered_reply('s1', 2, 343, 212_000)])
     return options
 
 
@@ -161,7 +169,7 @@ def test_judge(
     times: claude_code.Times | None,
     state: str,
 ) -> None:
-    options = _status.Options(stale=_STALE, now=_NOW)
+    options = _status.Options(stale=_STALE, roll_at=_ROLL_AT, now=_NOW)
     assert _status.judge(watching, times, options) == state
 
 
@@ -198,6 +206,33 @@ async def test_check_subject(
     assert status.last_turn_end == _A2_ENDED
     assert status.oldest_unread == (_A2_ENDED if cursor == 'a1' else None)
     assert status.last_record == datetime(2026, 12, 1, 12, tzinfo=UTC)
+    assert (status.context, status.roll) == (_CONTEXT, True)
+    assert status.note is None
+
+
+@pytest.mark.parametrize(
+    ('context', 'roll'),
+    [
+        pytest.param(_ROLL_AT - 1, False, id='under'),
+        pytest.param(_ROLL_AT, True, id='at'),
+        pytest.param(None, False, id='no-summarizer'),
+    ],
+)
+async def test_check_subject__roll(
+    tmp_path: Path,
+    options: _status.Options,
+    context: int | None,
+    roll: bool,
+) -> None:
+    """``context`` is the summarizer's, or None for no summarizer."""
+    files = {'session': 'local_1', 'cursor': 'a2'}
+    if context is not None:
+        _write_subject(options, 'local_8', [metered_reply('s1', context)])
+        files['summarizer'] = 'local_8'
+    store = await GitStore.init(tmp_path / 'store')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', watching=True, **files)
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert (status.state, status.context, status.roll) == ('ok', context, roll)
     assert status.note is None
 
 
@@ -262,6 +297,18 @@ async def test_check_subject__an_older_current_transcript_read_to_its_end_is_ok(
             'ok',
             'no turn end yet',
             id='no-turn-end',
+        ),
+        pytest.param(
+            {'session': 'local_1', 'cursor': 'a2', 'summarizer': 'local_7'},
+            'ok',
+            'context unknown: no readable session record',
+            id='unknown-summarizer',
+        ),
+        pytest.param(
+            {'session': 'local_1', 'cursor': 'a2', 'summarizer': 'local_2'},
+            'ok',
+            'context unknown: no request yet',
+            id='no-request-yet',
         ),
     ],
 )
@@ -349,30 +396,58 @@ async def fixture_statuses(
     store = await GitStore.init(tmp_path / 'store')
     await store.append([make_record(subject='beta')])
     states = tmp_path / 'states'
-    _write_state(states, 'alpha', watching=False, session='local_1', cursor='a1')
+    _write_state(
+        states,
+        'alpha',
+        watching=False,
+        session='local_1',
+        summarizer='local_9',
+        cursor='a1',
+    )
     return await _status.check(store, states, options, all_subjects=True)
 
 
 def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
-    assert _status.to_json(statuses)[1] == {
-        'subject': 'beta',
-        'state': 'unknown',
-        'watching': None,
-        'session': None,
-        'summarizer': None,
-        'last_turn_end': None,
-        'cursor_at': None,
-        'oldest_unread': None,
-        'last_record': '2026-12-01T12:00:00Z',
-        'note': 'no state directory',
-    }
+    assert _status.to_json(statuses) == [
+        {
+            'subject': 'alpha',
+            'state': 'stopped',
+            'watching': False,
+            'session': 'local_1',
+            'summarizer': 'local_9',
+            'last_turn_end': '2026-12-01T12:40:00Z',
+            'cursor_at': '2026-12-01T12:00:00Z',
+            'oldest_unread': '2026-12-01T12:40:00Z',
+            'last_record': None,
+            'context': _CONTEXT,
+            'roll': True,
+            'note': None,
+        },
+        {
+            'subject': 'beta',
+            'state': 'unknown',
+            'watching': None,
+            'session': None,
+            'summarizer': None,
+            'last_turn_end': None,
+            'cursor_at': None,
+            'oldest_unread': None,
+            'last_record': '2026-12-01T12:00:00Z',
+            'context': None,
+            'roll': False,
+            'note': 'no state directory',
+        },
+    ]
 
 
 def test_render_text(statuses: list[_status.SubjectStatus]) -> None:
     assert _status.render_text(statuses) == (
-        'subject  state    watching  last turn end  cursor at     oldest unread  last record\n'
-        'alpha    stopped  no        12-01 12:40Z   12-01 12:00Z  12-01 12:40Z   -\n'
-        'beta     unknown  ?         -              -             -              12-01 12:00Z\n'
+        'subject  state    watching  last turn end  cursor at     oldest unread'
+        '  last record   context\n'
+        'alpha    stopped  no        12-01 12:40Z   12-01 12:00Z  12-01 12:40Z '
+        '  -             212k roll\n'
+        'beta     unknown  ?         -              -             -            '
+        '  12-01 12:00Z  -\n'
         '\n'
         'beta: no state directory\n'
     )

@@ -14,6 +14,9 @@ A subject's state is the first of these that applies: ``stopped`` when no run
 on this machine holds the lock; ``behind`` when a turn that ended more than a
 threshold ago is unread; ``unknown`` when the files or the transcripts to tell
 are missing; and ``ok``.
+
+Apart from its state, a summarizer is due to roll to a fresh session once its
+own context reaches a cap, since every request re-reads that context.
 """
 
 import asyncio
@@ -43,6 +46,9 @@ class Options:
     stale: timedelta
     """How long a turn end can go unread before its subject is ``behind``."""
 
+    roll_at: int
+    """The context, in tokens, at which a summarizer is due to roll."""
+
     now: datetime
     sessions_dir: Path | None = None
     projects_dir: Path | None = None
@@ -67,6 +73,14 @@ class SubjectStatus:
 
     last_record: datetime | None
     """When the summarizer last wrote a record."""
+
+    context: int | None = None
+    """How large the summarizer's context was at its latest request, in
+    tokens; None without a summarizer file, or when it can't be read."""
+
+    roll: bool = False
+    """Whether the summarizer's context has reached ``roll_at``, so it's due to
+    roll to a fresh session."""
 
     note: str | None = None
     """Why something is unknown, or what the state was judged without."""
@@ -148,6 +162,18 @@ def _read_times(
     return times, notes
 
 
+def _read_context(summarizer: str, options: Options) -> tuple[int | None, list[str]]:
+    """The summarizer's context, or None; and notes on it."""
+    try:
+        session = claude_code.find_session(summarizer, options.sessions_dir)
+        transcripts = claude_code.list_transcripts(session, options.projects_dir)
+        context = claude_code.read_context(transcripts)
+        notes = [] if context is not None else ['context unknown: no request yet']
+    except (LookupError, ValueError, OSError) as error:
+        context, notes = None, [f'context unknown: {error}']
+    return context, notes
+
+
 def _find_pending(times: claude_code.Times) -> datetime | None:
     """The unread turn end a subject is behind by, if it's old enough: the
     oldest after the cursor, or the latest if the cursor wasn't found."""
@@ -182,6 +208,7 @@ async def check_subject(
     """One subject's status."""
     has_state = state_dir.is_dir()
     session = _read_value(state_dir / 'session')
+    summarizer = _read_value(state_dir / 'summarizer')
     cursor = _read_value(state_dir / 'cursor')
     if not has_state:
         times, notes = None, ['no state directory']
@@ -189,18 +216,23 @@ async def check_subject(
         times, notes = None, ['no session file']
     else:
         times, notes = _read_times(session, cursor, options)
+    context, context_notes = (
+        _read_context(summarizer, options) if summarizer is not None else (None, [])
+    )
     watching = is_watching(state_dir) if has_state else None
     return SubjectStatus(
         subject=subject,
         state=judge(watching, times, options),
         watching=watching,
         session=session,
-        summarizer=_read_value(state_dir / 'summarizer'),
+        summarizer=summarizer,
         last_turn_end=times.last_turn_end if times else None,
         cursor_at=times.message if times else None,
         oldest_unread=times.oldest_unread if times else None,
         last_record=await _find_last_record(store, subject),
-        note='; '.join(notes) or None,
+        context=context,
+        roll=context is not None and context >= options.roll_at,
+        note='; '.join([*notes, *context_notes]) or None,
     )
 
 
@@ -250,10 +282,19 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'cursor_at': _format_time(status.cursor_at),
             'oldest_unread': _format_time(status.oldest_unread),
             'last_record': _format_time(status.last_record),
+            'context': status.context,
+            'roll': status.roll,
             'note': status.note,
         }
         for status in statuses
     ]
+
+
+def _format_context(status: SubjectStatus) -> str:
+    """The context in thousands of tokens, such as ``212k``, marked ``roll``
+    when it's due to."""
+    size = f'{status.context // 1000}k' if status.context is not None else '-'
+    return f'{size} roll' if status.roll else size
 
 
 def render_text(statuses: Sequence[SubjectStatus]) -> str:
@@ -266,6 +307,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
         'cursor at',
         'oldest unread',
         'last record',
+        'context',
     )
     rows = [header] + [
         (
@@ -281,6 +323,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
                     status.last_record,
                 )
             ),
+            _format_context(status),
         )
         for status in statuses
     ]

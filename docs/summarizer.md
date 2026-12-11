@@ -38,7 +38,33 @@ with a prompt like:
 > stopped, do a wake, which starts it; otherwise do nothing." Do nothing else.
 
 `supercompactor status` also shows a summarizer that has fallen behind its
-subject.
+subject, and in `context`, how large the summarizer's own context has grown.
+Every request a summarizer makes re-reads that context, so a long-lived one
+costs more each day. Once it reaches `--roll-at` (200k tokens by default),
+`status` marks it `roll`, and whoever runs the summarizers rolls it to a fresh
+session, as below. The keeper itself nudges only `stopped` summarizers.
+
+## Rolling a summarizer
+
+When `status` shows `roll`:
+
+1. Archive the old summarizer session, which ends its process and its watch.
+   A state directory has one summarizer session at a time.
+2. Start a new one with the same inputs, `STATE` included.
+
+The new session writes its own ID to `STATE/summarizer`, and its first wake
+reads on from the cursor, as [Each wake](#each-wake) says. Its topics carry
+over: it reuses the slugs the snapshot lists, as [Records](#records) says.
+
+## Moving summarizers to fresh sessions
+
+To move every summarizer to a fresh session, such as onto another account,
+roll each one. When the subjects' sessions are new too, then between archiving
+a summarizer and starting its new one, write the subject's new session ID to
+`STATE/session` and remove `STATE/cursor`, and give the new summarizer that ID
+as `SESSION`. The new subject's transcripts don't hold the old cursor, so the
+first wake reads the recent past, and the wait re-arms on the new transcript,
+as [Each wake](#each-wake) says.
 
 ## Retiring a summarizer
 
