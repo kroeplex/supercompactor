@@ -67,9 +67,9 @@ roll each one. When the subjects' sessions are new too, then between archiving
 a summarizer and starting its new one, write the subject's new session ID to
 `STATE/session` and remove `STATE/cursor`, and give the new summarizer that ID
 as `SESSION`. The new subject's transcripts don't hold the old cursor, so the
-first wake reads the recent past. `wait` re-arms on the new transcript
-itself; a summarizer that runs botwatch directly does on its first wake, as
-[Each wake](#each-wake) says.
+first wake reads the recent past, and the wait re-arms on the new transcript,
+as [Each wake](#each-wake) says. A summarizer still waiting on the old one with
+`wait` is woken to.
 
 ## Retiring a summarizer
 
@@ -92,7 +92,7 @@ observe; you don't take part.
 
 1. **Find the transcript:** `supercompactor claude-code transcript SESSION`.
    If it differs from the one you watch, re-arm your wait (below) on the new
-   one. `wait` re-arms itself.
+   one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
    CURSOR --max-chars 100000`, with the cursor in `STATE/cursor`. A
    `--- transcript ID ---` line names the transcript the lines after it come
@@ -167,10 +167,11 @@ claude-code wait SESSION --state STATE --skip 'SKIP'` instead. When it exits,
 do a wake, then run it again with `--ack SEQ`, the `seq` of the last line it
 printed. A run that exits having printed nothing either reached its quiet
 timeout, so just wait again, or, exiting 143, was replaced by a newer run on
-the same state file, so don't start another.
+the same state file, so don't start another. `wait` exits 75 when the config
+watches a transcript your subject has left: do a wake, which re-arms on the new
+one.
 
-`wait` runs botwatch and exits the same way, but first points the config's file
-sources at the subject's current transcript, and sleeps through the subject's
+`wait` runs botwatch and exits the same way, but sleeps through the subject's
 routine turns: when every reply since your cursor matches `SKIP` and no human
 or peer has prompted the subject, it moves `STATE/cursor` past those turns and
 waits again. So the next wake's `turns` read starts after the routine turns,

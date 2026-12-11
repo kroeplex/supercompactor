@@ -264,6 +264,31 @@ def test_main__claude_code__wait(
     assert (capsysbinary.readouterr().out, code) == expected
 
 
+def test_main__claude_code__wait__stale(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    sessions_dir, projects_dir, old, _ = write_history(tmp_path, [])
+    state = tmp_path / 'state'
+    state.mkdir()
+    (state / 'watch.yaml').write_text(f'sources: [{{type: file, path: {old}}}]\n')
+    with pytest.raises(SystemExit) as excinfo:
+        _cli.main(
+            [
+                'claude-code',
+                'wait',
+                'local_1',
+                '--state',
+                str(state),
+                '--sessions-dir',
+                str(sessions_dir),
+                '--projects-dir',
+                str(projects_dir),
+            ]
+        )
+    assert excinfo.value.code == 75
+    assert 'claude-code transcript local_1' in capsys.readouterr().err
+
+
 def test_main__claude_code__wait__bad_skip(run: Run, tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as excinfo:
         run('claude-code', 'wait', 'local_1', '--state', str(tmp_path), '--skip', '(')

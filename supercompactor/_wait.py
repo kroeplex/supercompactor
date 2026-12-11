@@ -8,10 +8,11 @@ a pattern for such replies, :func:`wait` moves the summarizer's cursor past a
 stretch of routine turns, acknowledges botwatch's output and waits again, so
 only a wake with something else in it reaches the summarizer.
 
-Before each run, :func:`wait` also points the config's file sources at the
-subject's current transcript, since a subject that starts a new transcript, or
-a state directory moved to a new subject session, leaves them on one nothing
-writes to any more.
+A wait on a transcript the subject no longer writes to would never wake, as
+when the subject starts a new transcript, or the state directory moves to a new
+subject session. So :func:`wait` ends with :data:`STALE_STATUS` once the config
+watches one of Claude Code's transcripts but not the subject's current one, and
+the summarizer's wake re-arms it.
 """
 
 import asyncio
@@ -31,6 +32,10 @@ BOTWATCH = 'botwatch'
 
 _SIGNAL_STATUS = 128
 """A process ended by signal N exits 128 + N, as a shell reports it."""
+
+STALE_STATUS = 75
+"""The exit status when the config watches a transcript the subject has left:
+``EX_TEMPFAIL``, which botwatch doesn't use."""
 
 
 @dataclass(frozen=True)
@@ -63,6 +68,10 @@ class Options:
     sessions_dir: Path | None = None
     projects_dir: Path | None = None
 
+    poll_seconds: float = 60
+    """How often a run checks that the config still watches the subject's
+    current transcript."""
+
 
 def find_botwatch() -> str:
     """botwatch beside the running Python, as in the same virtual environment,
@@ -94,13 +103,6 @@ async def _run_botwatch(options: Options, ack: int | None) -> Run:
     return Run(status=status if status >= 0 else _SIGNAL_STATUS - status, output=output)
 
 
-def _write_atomically(path: Path, text: str) -> None:
-    """Replace a file at once, so a reader never sees half of it."""
-    temporary = path.with_name(f'.{path.name}.{os.getpid()}')
-    temporary.write_text(text, encoding='utf-8')
-    os.replace(temporary, path)
-
-
 def _find_transcript(options: Options) -> Path | None:
     """The subject's current transcript; None if it can't be found."""
     try:
@@ -111,39 +113,56 @@ def _find_transcript(options: Options) -> Path | None:
     return transcript
 
 
-def _list_file_paths(config_text: str) -> list[str]:
-    """The paths of a botwatch config's file sources; none if it can't be read."""
+def _list_watched_transcripts(options: Options) -> set[Path]:
+    """The config's file sources on Claude Code's transcripts; none if it
+    can't be read."""
     try:
-        config = yaml.safe_load(config_text)
-    except yaml.YAMLError:
+        config = yaml.safe_load((options.state / 'watch.yaml').read_text('utf-8'))
+    except OSError, yaml.YAMLError:
         config = None
     sources = config.get('sources') if isinstance(config, dict) else None
-    paths = []
+    projects_dir = options.projects_dir or claude_code.find_projects_dir()
+    watched = set()
     for source in sources if isinstance(sources, list) else ():
-        if isinstance(source, dict) and source.get('type') == 'file':
-            path = source.get('path')
-            if isinstance(path, str):
-                paths.append(path)
-    return paths
+        is_file = isinstance(source, dict) and source.get('type') == 'file'
+        path = source.get('path') if is_file else None
+        if isinstance(path, str):
+            watched.add(Path(path).expanduser())
+    return {path for path in watched if path.parent.parent == projects_dir}
 
 
-def _rearm(options: Options) -> None:
-    """Point ``STATE/watch.yaml``'s file sources at the subject's current
-    transcript, replacing each other path in its text so the rest of the file,
-    comments included, stays as it is. botwatch reads a source it hasn't seen
-    from the start of the file."""
-    config_path = options.state / 'watch.yaml'
-    transcript = _find_transcript(options)
-    try:
-        text = config_path.read_text(encoding='utf-8')
-    except OSError:
-        text = None
-    if transcript is not None and text is not None:
-        rearmed = text
-        for path in set(_list_file_paths(text)) - {str(transcript)}:
-            rearmed = rearmed.replace(path, str(transcript))
-        if rearmed != text:
-            _write_atomically(config_path, rearmed)
+def _is_stale(options: Options) -> bool:
+    """Whether the config watches one of Claude Code's transcripts, but not the
+    subject's current one."""
+    watched = _list_watched_transcripts(options)
+    current = _find_transcript(options) if watched else None
+    return current is not None and current not in watched
+
+
+async def _wait_until_stale(options: Options) -> None:
+    stale = False
+    while not stale:
+        await asyncio.sleep(options.poll_seconds)
+        stale = _is_stale(options)
+
+
+async def _run_until_stale(options: Options, ack: int | None) -> Run:
+    """Run botwatch once, unless the config is stale, and end the run if it
+    goes stale meanwhile. Events the run reported then are left unacknowledged,
+    so the next run reports them again."""
+    run = Run(status=STALE_STATUS, output=b'')
+    if not _is_stale(options):
+        botwatch = asyncio.ensure_future(_run_botwatch(options, ack))
+        stale = asyncio.ensure_future(_wait_until_stale(options))
+        try:
+            await asyncio.wait({botwatch, stale}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (botwatch, stale):
+                task.cancel()
+            await asyncio.gather(botwatch, stale, return_exceptions=True)
+        if not botwatch.cancelled():
+            run = botwatch.result()
+    return run
 
 
 def _find_last_seq(output: bytes) -> int | None:
@@ -163,6 +182,13 @@ def _read_cursor(path: Path) -> str | None:
     except FileNotFoundError:
         cursor = None
     return cursor
+
+
+def _save_cursor(path: Path, cursor: str) -> None:
+    """Replace the cursor file at once, so a reader never sees half of it."""
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}')
+    temporary.write_text(f'{cursor}\n', encoding='utf-8')
+    os.replace(temporary, path)
 
 
 def _find_routine_end(
@@ -200,14 +226,12 @@ async def wait(options: Options) -> Run:
     :func:`claude_code.find_routine_end`): the cursor moves to their last turn
     end, and botwatch runs again, acknowledging the output. A run that turns
     something else up, fails, is ended by a signal, or ends with no output, as
-    at its quiet timeout, is returned as it is. Each run first re-arms the
-    config on the subject's current transcript.
+    at its quiet timeout, is returned as it is. So is a stale config, as a run
+    with :data:`STALE_STATUS`.
     """
-    _rearm(options)
-    run = await _run_botwatch(options, options.ack)
+    run = await _run_until_stale(options, options.ack)
     while (skipped := _judge(run, options)) is not None:
         seq, cursor = skipped
-        _write_atomically(options.state / 'cursor', f'{cursor}\n')
-        _rearm(options)
-        run = await _run_botwatch(options, seq)
+        _save_cursor(options.state / 'cursor', cursor)
+        run = await _run_until_stale(options, seq)
     return run
