@@ -6,11 +6,13 @@ drops thinking, subagents' own messages and text the harness injects; a
 subagent's result still shows as its tool call's result. A prompt that arrives
 while a turn is running is written as an attachment, a queued command, and
 shows as a prompt; other attachments are dropped. It also tells whether what
-follows a message is routine, for a summarizer's wait to sleep through. The
-format isn't a documented contract, so what this reads is kept to a few fields.
+follows a message is routine, for a summarizer's wait to sleep through, and
+how large a session's context has grown. The format isn't a documented
+contract, so what this reads is kept to a few fields.
 """
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from collections.abc import Sequence
@@ -19,6 +21,7 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 
 TEXT_CHARS = 4000
 """Prompts, replies and subagents' results are cut to this many characters."""
@@ -476,3 +479,73 @@ def read_times(transcripts: Sequence[Path], after: str | None = None) -> Times:
         message=turn_ends.message,
         oldest_unread=min(turn_ends.unread, default=None),
     )
+
+
+_BLOCK_SIZE = 1 << 16
+"""How much of a transcript a backward read takes at a time."""
+
+_CONTEXT_FIELDS = (
+    'input_tokens',
+    'cache_creation_input_tokens',
+    'cache_read_input_tokens',
+)
+"""The counts in a model request's usage that add up to its context: input
+tokens uncached, written to the cache, and read from it."""
+
+_SYNTHETIC_MODEL = '<synthetic>'
+"""The model named on a reply Claude Code writes itself, without a model
+request, such as an API error."""
+
+
+def _read_lines_backward(file: BinaryIO) -> Iterator[bytes]:
+    """A file's lines, last first, read a block at a time from its end."""
+    position = file.seek(0, os.SEEK_END)
+    rest = b''
+    while position > 0:
+        start = max(0, position - _BLOCK_SIZE)
+        file.seek(start)
+        lines = (file.read(position - start) + rest).split(b'\n')
+        position = start
+        rest = lines.pop(0) if position > 0 else b''
+        yield from reversed(lines)
+
+
+def _measure_context(entry: dict[str, object]) -> int | None:
+    """The context a main-thread model request was sent with, in tokens; None
+    if the entry isn't one."""
+    message = entry.get('message')
+    message = message if isinstance(message, dict) else {}
+    usage = message.get('usage')
+    usage = usage if isinstance(usage, dict) else {}
+    counts = [usage.get(name) for name in _CONTEXT_FIELDS]
+    numbers = [count for count in counts if isinstance(count, int)]
+    is_request = (
+        entry.get('type') == 'assistant'
+        and not entry.get('isSidechain')
+        and message.get('model') != _SYNTHETIC_MODEL
+        and len(numbers) == len(_CONTEXT_FIELDS)
+    )
+    return sum(numbers) if is_request else None
+
+
+def read_context(transcripts: Sequence[Path]) -> int | None:
+    """How large a session's context was at its latest main-thread model
+    request, in tokens: the request's input tokens, uncached, written to the
+    cache and read from it. None if there's no such request.
+
+    Only the current transcript, the last of ``transcripts``, is read, since
+    it's the one the session's next request continues. It's read from its end,
+    parsing only the lines that could hold a request's usage, until one does.
+    A reply Claude Code writes itself, such as an API error, isn't a request.
+    """
+    context: int | None = None
+    if transcripts:
+        with open(transcripts[-1], 'rb') as file:
+            lines = (
+                line.decode('utf-8', errors='replace')
+                for line in _read_lines_backward(file)
+                if b'"usage"' in line
+            )
+            sizes = (_measure_context(_parse_line(line)) for line in lines)
+            context = next((size for size in sizes if size is not None), None)
+    return context

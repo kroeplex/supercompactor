@@ -1,9 +1,12 @@
 import os
 import pytest
+import pytest_mock
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from supercompactor import claude_code
+from supercompactor.claude_code import _turns
+from tests._claude_code import metered_reply
 from tests._claude_code import prompt
 from tests._claude_code import queued
 from tests._claude_code import reply
@@ -494,3 +497,57 @@ def test_read_times__without_the_message(tmp_path: Path, after: str | None) -> N
         message=None,
         oldest_unread=None,
     )
+
+
+@pytest.mark.parametrize('block_size', [7, 1 << 16])
+def test_read_context(
+    tmp_path: Path,
+    mocker: pytest_mock.MockerFixture,
+    block_size: int,
+) -> None:
+    mocker.patch.object(_turns, '_BLOCK_SIZE', block_size)
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            metered_reply('r1', 5, 100, 1000),
+            prompt('u2', 'Next'),
+            metered_reply('r2', 2, 300, 211_000),
+            metered_reply('s1', 9, 9, 9, isSidechain=True),
+            metered_reply('e1', 0, model='<synthetic>'),
+            prompt('u3', 'Last'),
+        ],
+    )
+    with transcript.open('a') as file:
+        file.write('{"type": "assistant", "message": {"usage": {"input_tok')
+    assert claude_code.read_context([transcript]) == 211_302
+
+
+@pytest.mark.parametrize(
+    'entries',
+    [
+        pytest.param([], id='empty'),
+        pytest.param(
+            [prompt('u1', 'Go'), reply('a1', {'type': 'text', 'text': 'Done.'})],
+            id='no-usage',
+        ),
+        pytest.param(
+            [metered_reply('s1', 1, 2, 3, isSidechain=True)],
+            id='sidechain-only',
+        ),
+    ],
+)
+def test_read_context__no_request(
+    tmp_path: Path,
+    entries: list[dict[str, object]],
+) -> None:
+    transcript = write_transcript(tmp_path, 'a', entries)
+    assert claude_code.read_context([transcript]) is None
+
+
+def test_read_context__the_current_transcript_only(tmp_path: Path) -> None:
+    earlier = write_transcript(tmp_path, 'a', [metered_reply('r1', 1, 2, 3)])
+    current = write_transcript(tmp_path, 'b', [prompt('u1', 'Go')])
+    assert claude_code.read_context([earlier, current]) is None
+    assert claude_code.read_context([current, earlier]) == 6
+    assert claude_code.read_context([]) is None

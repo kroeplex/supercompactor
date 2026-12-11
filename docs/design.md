@@ -148,6 +148,13 @@ are listed last, apart, with their type, since they may be stale.
   - Prompts, replies and subagents' results are cut to 4,000 characters, and
     other tool inputs and results to 300.
   - The cursor is the last message ID read.
+- **Context** is how large a session's context was at its latest main-thread
+  model request: the `input_tokens`, `cache_creation_input_tokens` and
+  `cache_read_input_tokens` in the `usage` of the last main-thread reply that
+  has one, in the current transcript only, since that's the one the session's
+  next request continues. A reply Claude Code writes itself, whose `model` is
+  `<synthetic>`, such as an API error, isn't a request. The transcript is read
+  from its end, parsing only the lines that could hold a usage.
 
 ## Status
 
@@ -171,6 +178,13 @@ the store's other subjects too, reading them concurrently. For each:
   message's first copy on, a replayed one counted once. Each transcript is read
   once, parsing only the lines that could be a turn end or the cursor message.
 - **last record:** when the summarizer last wrote a record.
+- **context:** the context of the summarizer's own session, the one in
+  `summarizer`, as the adapter reads it; none, with a note, when it can't be
+  read. Every request re-reads that context, so a summarizer is due to **roll**
+  to a fresh session once it reaches `--roll-at` (200k tokens by default,
+  given as `200k`, `1m` or a plain number). The text table shows it in
+  thousands, such as `212k`, marked `212k roll` when it's due. Neither changes
+  the state.
 - **state,** the first that applies: `stopped` without a watch; `behind` when
   the oldest unread turn end is older than `--stale` (15 minutes by default),
   or, with no cursor or one that isn't found, the last turn end is; `unknown`
@@ -218,7 +232,7 @@ don't write it at once.
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns. |
-| `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--json]` | Show whether each subject's summarizer is keeping up. |
+| `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states
 from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means

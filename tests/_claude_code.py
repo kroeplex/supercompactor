@@ -63,6 +63,32 @@ def reply(uuid: str, *blocks: dict[str, object], **fields: object) -> dict[str, 
     }
 
 
+def metered_reply(
+    uuid: str,
+    input_tokens: int,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    *,
+    model: str = 'claude-test',
+    **fields: object,
+) -> dict[str, object]:
+    """A reply with its model request's usage."""
+    usage = {
+        'input_tokens': input_tokens,
+        'cache_creation_input_tokens': cache_creation_input_tokens,
+        'cache_read_input_tokens': cache_read_input_tokens,
+        'output_tokens': 40,
+    }
+    message = {
+        'role': 'assistant',
+        'model': model,
+        'content': [{'type': 'text', 'text': 'Done.'}],
+        'stop_reason': 'end_turn',
+        'usage': usage,
+    }
+    return reply(uuid, message=message, **fields)
+
+
 def tool_result(uuid: str, tool_use_id: str, content: object) -> dict[str, object]:
     return {
         'type': 'user',

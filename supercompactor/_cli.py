@@ -30,6 +30,13 @@ _STATES_VARIABLE = 'SUPERCOMPACTOR_STATES'
 
 _DURATION_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 
+_TOKENS_PATTERN = re.compile(r'([0-9]+)([km]?)', re.IGNORECASE)
+
+_TOKEN_UNITS = {'': 1, 'k': 1000, 'm': 1_000_000}
+
+_ROLL_AT = 200_000
+"""The default context, in tokens, at which a summarizer is due to roll."""
+
 _USAGE_ERROR = 2
 """The exit status for a bad command line or input."""
 
@@ -131,7 +138,11 @@ def _get_states(args: argparse.Namespace) -> Path:
 
 
 async def _status_command(args: argparse.Namespace) -> None:
-    options = _status.Options(stale=args.stale, now=datetime.now(UTC))
+    options = _status.Options(
+        stale=args.stale,
+        roll_at=args.roll_at,
+        now=datetime.now(UTC),
+    )
     statuses = await _status.check(
         _get_store(args),
         _get_states(args),
@@ -212,6 +223,14 @@ def _parse_duration(text: str) -> timedelta:
     if not number.isdigit() or unit not in _DURATION_UNITS:
         raise argparse.ArgumentTypeError(f'not a duration such as 15m: {text!r}')
     return timedelta(seconds=int(number) * _DURATION_UNITS[unit])
+
+
+def _parse_tokens(text: str) -> int:
+    match = _TOKENS_PATTERN.fullmatch(text)
+    tokens = int(match[1]) * _TOKEN_UNITS[match[2].lower()] if match else 0
+    if tokens <= 0:
+        raise argparse.ArgumentTypeError(f'not a token count such as 200k: {text!r}')
+    return tokens
 
 
 def _parse_positive(text: str) -> int:
@@ -343,10 +362,12 @@ def _make_parser() -> argparse.ArgumentParser:
         description='Show, for each subject with a state directory, whether its'
         ' summarizer\'s watch is running, when its transcript\'s last turn'
         ' ended, when the message its summarizer last read was written, when'
-        ' the oldest turn end after that message was written, and when the'
-        ' summarizer last wrote a record. A subject is stopped without a'
-        ' running watch, behind when a turn that ended more than --stale ago'
-        ' is unread, and unknown when that can\'t be told.',
+        ' the oldest turn end after that message was written, when the'
+        ' summarizer last wrote a record, and how large the summarizer\'s'
+        ' context is. A subject is stopped without a running watch, behind'
+        ' when a turn that ended more than --stale ago is unread, and unknown'
+        ' when that can\'t be told. A summarizer whose context has reached'
+        ' --roll-at is due to roll to a fresh session.',
     )
     _add_store_argument(status)
     status.add_argument(
@@ -372,6 +393,14 @@ def _make_parser() -> argparse.ArgumentParser:
         default=timedelta(minutes=15),
         metavar='DURATION',
         help='how long a turn end can go unread, such as 15m (the default)',
+    )
+    status.add_argument(
+        '--roll-at',
+        type=_parse_tokens,
+        default=_ROLL_AT,
+        metavar='TOKENS',
+        help='the context at which a summarizer is due to roll to a fresh'
+        ' session, such as 200k (the default), 1m or 150000',
     )
     status.add_argument('--json', action='store_true', help='print JSON')
     status.set_defaults(run=_status_command)
