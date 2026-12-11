@@ -198,8 +198,8 @@ async def _wait_command(args: argparse.Namespace) -> None:
     sys.stdout.buffer.flush()
     if run.status == _wait.STALE_STATUS:
         _fail(
-            'the config doesn\'t watch the session\'s current transcript;'
-            f' re-arm on `supercompactor claude-code transcript {args.session_id}`',
+            f'{args.state / 'watch.yaml'} doesn\'t watch the session\'s current'
+            f' transcript: re-arm on {run.transcript}',
             run.status,
         )
     elif run.status != 0:

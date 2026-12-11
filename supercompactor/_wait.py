@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import os
+import pydantic
 import re
 import shutil
 import sys
@@ -47,6 +48,9 @@ class Run:
 
     output: bytes
     """What it printed on stdout."""
+
+    transcript: Path | None = None
+    """For a stale config, the subject's current transcript, to re-arm on."""
 
 
 @dataclass(frozen=True)
@@ -113,55 +117,79 @@ def _find_transcript(options: Options) -> Path | None:
     return transcript
 
 
-def _list_watched_transcripts(options: Options) -> set[Path]:
-    """The config's file sources on Claude Code's transcripts; none if it
-    can't be read."""
+class _Source(pydantic.BaseModel):
+    """A botwatch source, as far as a wait reads it."""
+
+    type: str
+    path: str | None = None
+
+
+class _Config(pydantic.BaseModel):
+    """A botwatch config, as far as a wait reads it."""
+
+    sources: list[_Source] = pydantic.Field(default_factory=list)
+
+
+def _read_config(path: Path) -> _Config | None:
+    """A botwatch config; None if it can't be read."""
     try:
-        config = yaml.safe_load((options.state / 'watch.yaml').read_text('utf-8'))
-    except OSError, yaml.YAMLError:
+        config = _Config.model_validate(yaml.safe_load(path.read_text('utf-8')))
+    except OSError, ValueError, yaml.YAMLError:
         config = None
-    sources = config.get('sources') if isinstance(config, dict) else None
-    projects_dir = options.projects_dir or claude_code.find_projects_dir()
-    watched = set()
-    for source in sources if isinstance(sources, list) else ():
-        is_file = isinstance(source, dict) and source.get('type') == 'file'
-        path = source.get('path') if is_file else None
-        if isinstance(path, str):
-            watched.add(Path(path).expanduser())
-    return {path for path in watched if path.parent.parent == projects_dir}
+    return config
 
 
-def _is_stale(options: Options) -> bool:
-    """Whether the config watches one of Claude Code's transcripts, but not the
-    subject's current one."""
+def _list_watched_transcripts(options: Options) -> set[Path]:
+    """The config's file sources on Claude Code's transcripts, resolved."""
+    config = _read_config(options.state / 'watch.yaml')
+    sources = config.sources if config is not None else []
+    projects_dir = (options.projects_dir or claude_code.find_projects_dir()).resolve()
+    paths = {
+        Path(source.path).resolve()
+        for source in sources
+        if source.type == 'file' and source.path is not None
+    }
+    return {path for path in paths if path.parent.parent == projects_dir}
+
+
+def _find_stale(options: Options) -> Path | None:
+    """The subject's current transcript, if the config watches one of Claude
+    Code's transcripts but not it."""
     watched = _list_watched_transcripts(options)
     current = _find_transcript(options) if watched else None
-    return current is not None and current not in watched
+    return None if current is None or current.resolve() in watched else current
 
 
-async def _wait_until_stale(options: Options) -> None:
-    stale = False
-    while not stale:
+async def _wait_until_stale(options: Options) -> Path:
+    """Check the config every :attr:`Options.poll_seconds` until it's stale, and
+    return the transcript to re-arm on."""
+    transcript = None
+    while transcript is None:
         await asyncio.sleep(options.poll_seconds)
-        stale = _is_stale(options)
+        transcript = _find_stale(options)
+    return transcript
 
 
 async def _run_until_stale(options: Options, ack: int | None) -> Run:
     """Run botwatch once, unless the config is stale, and end the run if it
     goes stale meanwhile. Events the run reported then are left unacknowledged,
     so the next run reports them again."""
-    run = Run(status=STALE_STATUS, output=b'')
-    if not _is_stale(options):
-        botwatch = asyncio.ensure_future(_run_botwatch(options, ack))
-        stale = asyncio.ensure_future(_wait_until_stale(options))
+    transcript = _find_stale(options)
+    run = Run(status=STALE_STATUS, output=b'', transcript=transcript)
+    if transcript is None:
+        botwatch = asyncio.create_task(_run_botwatch(options, ack))
+        stale = asyncio.create_task(_wait_until_stale(options))
         try:
             await asyncio.wait({botwatch, stale}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (botwatch, stale):
                 task.cancel()
             await asyncio.gather(botwatch, stale, return_exceptions=True)
-        if not botwatch.cancelled():
-            run = botwatch.result()
+        run = (
+            Run(status=STALE_STATUS, output=b'', transcript=stale.result())
+            if botwatch.cancelled()
+            else botwatch.result()
+        )
     return run
 
 

@@ -68,8 +68,8 @@ a summarizer and starting its new one, write the subject's new session ID to
 `STATE/session` and remove `STATE/cursor`, and give the new summarizer that ID
 as `SESSION`. The new subject's transcripts don't hold the old cursor, so the
 first wake reads the recent past, and the wait re-arms on the new transcript,
-as [Each wake](#each-wake) says. A summarizer still waiting on the old one with
-`wait` is woken to.
+as [Each wake](#each-wake) says. A wait still on the old one exits to wake its
+summarizer.
 
 ## Retiring a summarizer
 
@@ -91,8 +91,8 @@ observe; you don't take part.
 ## Each wake
 
 1. **Find the transcript:** `supercompactor claude-code transcript SESSION`.
-   If it differs from the one you watch, re-arm your wait (below) on the new
-   one.
+   If it differs from the path in `STATE/watch.yaml`, re-arm your wait
+   (below) on the new one.
 2. **Read what's new:** `supercompactor claude-code turns SESSION --after
    CURSOR --max-chars 100000`, with the cursor in `STATE/cursor`. A
    `--- transcript ID ---` line names the transcript the lines after it come
@@ -161,20 +161,19 @@ sources:
     delay: 2m
 ```
 
-Run `botwatch run --config STATE/watch.yaml --state STATE/state.yaml` in the
-background, with `STATE` as an absolute path; given `SKIP`, run `supercompactor
-claude-code wait SESSION --state STATE --skip 'SKIP'` instead. When it exits,
-do a wake, then run it again with `--ack SEQ`, the `seq` of the last line it
-printed. A run that exits having printed nothing either reached its quiet
-timeout, so just wait again, or, exiting 143, was replaced by a newer run on
-the same state file, so don't start another. `wait` exits 75 when the config
-watches a transcript your subject has left: do a wake, which re-arms on the new
-one.
+Run `supercompactor claude-code wait SESSION --state STATE` in the background,
+with `STATE` as an absolute path, adding `--skip 'SKIP'` given `SKIP`. It runs
+`botwatch run --config STATE/watch.yaml --state STATE/state.yaml` and exits as
+botwatch does. When it exits, do a wake, then run it again with `--ack SEQ`, the
+`seq` of the last line it printed. A run that exits having printed nothing
+either reached its quiet timeout, so just wait again, or, exiting 143, was
+replaced by a newer run on the same state file, so don't start another. Exiting
+75, it names the transcript your subject has moved to: do a wake, which re-arms
+on it, then wait again with the `--ack` you last used.
 
-`wait` runs botwatch and exits the same way, but sleeps through the subject's
-routine turns: when every reply since your cursor matches `SKIP` and no human
-or peer has prompted the subject, it moves `STATE/cursor` past those turns and
-waits again. So the next wake's `turns` read starts after the routine turns,
+With `--skip`, `wait` sleeps through the subject's routine turns: when every
+reply since your cursor matches `SKIP` and no human or peer has prompted the
+subject, it moves `STATE/cursor` past those turns and waits again. So the next wake's `turns` read starts after the routine turns,
 which were skipped. Since it writes `STATE/cursor` while it runs, save yours
 only while it isn't running, as in a wake.
 
