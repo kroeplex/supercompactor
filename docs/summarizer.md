@@ -173,9 +173,10 @@ on it, then wait again with the `--ack` you last used.
 
 With `--skip`, `wait` sleeps through the subject's routine turns: when every
 reply since your cursor matches `SKIP` and no human or peer has prompted the
-subject, it moves `STATE/cursor` past those turns and waits again. So the next wake's `turns` read starts after the routine turns,
-which were skipped. Since it writes `STATE/cursor` while it runs, save yours
-only while it isn't running, as in a wake.
+subject, it moves `STATE/cursor` past those turns and waits again. So the next
+wake's `turns` read starts after the routine turns, which were skipped. Since
+it writes `STATE/cursor` while it runs, save yours only while it isn't running,
+as in a wake.
 
 ### Staying alive
 

@@ -196,7 +196,7 @@ async def _wait_command(args: argparse.Namespace) -> None:
     sys.stdout.flush()
     sys.stdout.buffer.write(run.output)
     sys.stdout.buffer.flush()
-    if run.status == _wait.STALE_STATUS:
+    if run.transcript is not None:
         _fail(
             f'{args.state / 'watch.yaml'} doesn\'t watch the session\'s current'
             f' transcript: re-arm on {run.transcript}',

@@ -209,8 +209,8 @@ transcript and none is the session's current transcript, it ends the run and
 exits 75 (`EX_TEMPFAIL`), naming that transcript, for the summarizer to wake
 and re-arm. Events the ended run reported stay unacknowledged, so the next run
 reports them again. A config with no transcript source, one it can't read, or a
-session whose current transcript isn't on disk yet, isn't stale; any other
-error in the check ends the wait with it.
+session or current transcript it can't find, isn't stale; any other error in
+the check ends the wait with it.
 
 A run's output is printed as it is and its exit status passed on, a signal's as
 128 plus its number, unless `--skip` is given and the run ended normally,
