@@ -48,9 +48,13 @@ session, as below. The keeper itself nudges only `stopped` summarizers.
 
 When `status` shows `roll`:
 
-1. Archive the old summarizer session, which ends its process and its watch.
-   A state directory has one summarizer session at a time.
-2. Start a new one with the same inputs, `STATE` included.
+1. Stop the old summarizer: tell it that it's being retired, and wait for its
+   reply that it has stopped, as its [Staying alive](#staying-alive) section
+   says. The desktop app won't archive a session with a background command
+   running, and killing its wait only wakes it to start another.
+2. Archive the old session. A state directory has one summarizer session at a
+   time.
+3. Start a new one with the same inputs, `STATE` included.
 
 The new session writes its own ID to `STATE/summarizer`, and its first wake
 reads on from the cursor, as [Each wake](#each-wake) says. Its topics carry
@@ -68,8 +72,9 @@ as [Each wake](#each-wake) says.
 
 ## Retiring a summarizer
 
-Archive the summarizer's session, which ends its process and its watch, then
-move its state directory out of `STATES`, for example to a sibling `retired/`
+Stop the summarizer and archive its session, as steps 1 and 2 of
+[Rolling a summarizer](#rolling-a-summarizer) say, then move its state
+directory out of `STATES`, for example to a sibling `retired/`
 directory. `status` and a keeper then no longer list it, and its records stay
 in the stream. Moving the directory back, and starting a summarizer with it,
 resumes where it left off.
@@ -183,6 +188,9 @@ nothing wakes you. So:
   --store STORE --states STATES --subject SUBJECT`. If it says `stopped`, do a
   wake to catch up on what you missed, which ends by starting the watch;
   otherwise do nothing.
+- **When `ORCHESTRATOR` says you're being retired,** do a wake to catch up and
+  save the cursor, then stop your wait and don't start another, reply that
+  you've stopped, and end your turn.
 
 ## Records
 
