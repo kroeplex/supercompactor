@@ -155,7 +155,8 @@ are listed last, apart, with their type, since they may be stale.
 It reads a directory holding a state directory per summarizer, named for its
 subject, with its subject's session ID (`session`), its own session ID
 (`summarizer`), its cursor (`cursor`) and its botwatch state file
-(`state.yaml`). It shows the subjects with a state directory, and with `--all`
+(`state.yaml`). It shows the subjects with a state directory, so moving a
+retired summarizer's directory out of `--states` drops it, and with `--all`
 the store's other subjects too, reading them concurrently. For each:
 
 - **watching:** whether a botwatch run on this machine holds the lock on the
