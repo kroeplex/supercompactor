@@ -7,6 +7,11 @@ prints a status line, and a wake for them teaches the summarizer nothing. Given
 a pattern for such replies, :func:`wait` moves the summarizer's cursor past a
 stretch of routine turns, acknowledges botwatch's output and waits again, so
 only a wake with something else in it reaches the summarizer.
+
+Before each run, :func:`wait` also points the config's file sources at the
+subject's current transcript, since a subject that starts a new transcript, or
+a state directory moved to a new subject session, leaves them on one nothing
+writes to any more.
 """
 
 import asyncio
@@ -16,6 +21,7 @@ import os
 import re
 import shutil
 import sys
+import yaml
 from . import claude_code
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +94,58 @@ async def _run_botwatch(options: Options, ack: int | None) -> Run:
     return Run(status=status if status >= 0 else _SIGNAL_STATUS - status, output=output)
 
 
+def _write_atomically(path: Path, text: str) -> None:
+    """Replace a file at once, so a reader never sees half of it."""
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}')
+    temporary.write_text(text, encoding='utf-8')
+    os.replace(temporary, path)
+
+
+def _find_transcript(options: Options) -> Path | None:
+    """The subject's current transcript; None if it can't be found."""
+    try:
+        session = claude_code.find_session(options.session_id, options.sessions_dir)
+        transcript = claude_code.list_transcripts(session, options.projects_dir)[-1]
+    except LookupError, OSError:
+        transcript = None
+    return transcript
+
+
+def _list_file_paths(config_text: str) -> list[str]:
+    """The paths of a botwatch config's file sources; none if it can't be read."""
+    try:
+        config = yaml.safe_load(config_text)
+    except yaml.YAMLError:
+        config = None
+    sources = config.get('sources') if isinstance(config, dict) else None
+    paths = []
+    for source in sources if isinstance(sources, list) else ():
+        if isinstance(source, dict) and source.get('type') == 'file':
+            path = source.get('path')
+            if isinstance(path, str):
+                paths.append(path)
+    return paths
+
+
+def _rearm(options: Options) -> None:
+    """Point ``STATE/watch.yaml``'s file sources at the subject's current
+    transcript, replacing each other path in its text so the rest of the file,
+    comments included, stays as it is. botwatch reads a source it hasn't seen
+    from the start of the file."""
+    config_path = options.state / 'watch.yaml'
+    transcript = _find_transcript(options)
+    try:
+        text = config_path.read_text(encoding='utf-8')
+    except OSError:
+        text = None
+    if transcript is not None and text is not None:
+        rearmed = text
+        for path in set(_list_file_paths(text)) - {str(transcript)}:
+            rearmed = rearmed.replace(path, str(transcript))
+        if rearmed != text:
+            _write_atomically(config_path, rearmed)
+
+
 def _find_last_seq(output: bytes) -> int | None:
     """The ``seq`` of the last line of botwatch's output, if it has one."""
     lines = output.strip().splitlines()
@@ -105,13 +163,6 @@ def _read_cursor(path: Path) -> str | None:
     except FileNotFoundError:
         cursor = None
     return cursor
-
-
-def _save_cursor(path: Path, cursor: str) -> None:
-    """Replace the cursor file at once, so a reader never sees half of it."""
-    temporary = path.with_name(f'.{path.name}.{os.getpid()}')
-    temporary.write_text(f'{cursor}\n', encoding='utf-8')
-    os.replace(temporary, path)
 
 
 def _find_routine_end(
@@ -149,11 +200,14 @@ async def wait(options: Options) -> Run:
     :func:`claude_code.find_routine_end`): the cursor moves to their last turn
     end, and botwatch runs again, acknowledging the output. A run that turns
     something else up, fails, is ended by a signal, or ends with no output, as
-    at its quiet timeout, is returned as it is.
+    at its quiet timeout, is returned as it is. Each run first re-arms the
+    config on the subject's current transcript.
     """
+    _rearm(options)
     run = await _run_botwatch(options, options.ack)
     while (skipped := _judge(run, options)) is not None:
         seq, cursor = skipped
-        _save_cursor(options.state / 'cursor', cursor)
+        _write_atomically(options.state / 'cursor', f'{cursor}\n')
+        _rearm(options)
         run = await _run_botwatch(options, seq)
     return run

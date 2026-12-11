@@ -201,6 +201,13 @@ the caller's stdin and stderr: the botwatch beside the running Python, as in
 the same virtual environment, or else the one on `PATH`, unless `--botwatch`
 names one. Cancelling it kills and reaps the run.
 
+Before each run it points the config's `file` sources at the session's current
+transcript, the last of its transcripts that exists, so a wait outlives a
+subject that starts a new transcript, or a state directory moved to a new
+subject session. It replaces each other path in the file's text, leaving the
+rest as it is, and leaves the file alone when it can't parse it or find the
+transcript. botwatch reads a source it hasn't seen from the start of its file.
+
 A run's output is printed as it is and its exit status passed on, a signal's as
 128 plus its number, unless `--skip` is given and the run ended normally,
 printing events for a routine stretch:

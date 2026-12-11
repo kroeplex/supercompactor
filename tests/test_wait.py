@@ -82,6 +82,73 @@ def _make_command(state: Path, ack: int) -> list[str]:
     ]
 
 
+def _write_config(state: Path, transcript: Path) -> str:
+    """A config with a file source on ``transcript``, as the brief writes it."""
+    text = (
+        '# The summarizer\'s wake.\n'
+        'quiet_timeout: 6h\n'
+        'sources:\n'
+        '  - type: file\n'
+        f'    path: {transcript}\n'
+        '    include:\n'
+        '      - {type: assistant, message.stop_reason: end_turn}\n'
+    )
+    (state / 'watch.yaml').write_text(text)
+    return text
+
+
+def _find_transcript(tmp_path: Path, transcript_id: str) -> Path:
+    return next((tmp_path / 'projects').glob(f'*/{transcript_id}.jsonl'))
+
+
+@pytest.mark.parametrize('watched', ['a', 'b', 'elsewhere'])
+async def test_wait__rearms_on_the_current_transcript(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path, watched: str
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    current = _find_transcript(tmp_path, 'b')
+    transcript = (
+        tmp_path / 'old' / 'x.jsonl'
+        if watched == 'elsewhere'
+        else _find_transcript(tmp_path, watched)
+    )
+    written = _write_config(options.state, transcript)
+    patch_botwatch(mocker, FakeRun())
+    await _wait.wait(options)
+    assert (options.state / 'watch.yaml').read_text() == written.replace(
+        str(transcript), str(current)
+    )
+
+
+async def test_wait__rearms_before_each_run(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    options = _make_options(tmp_path, [*READ, *HEARTBEAT])
+    current = _write_config(options.state, _find_transcript(tmp_path, 'b'))
+    botwatch = patch_botwatch(mocker, wake(6, 7), FakeRun())
+    start = botwatch.start
+    seen = []
+
+    async def start_and_go_stale(*command: str, **kwargs: object) -> object:
+        seen.append((options.state / 'watch.yaml').read_text())
+        _write_config(options.state, _find_transcript(tmp_path, 'a'))
+        return await start(*command, **kwargs)
+
+    mocker.patch.object(asyncio, 'create_subprocess_exec', start_and_go_stale)
+    await _wait.wait(options)
+    assert seen == [current, current]
+
+
+async def test_wait__leaves_a_config_it_cant_read(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    (options.state / 'watch.yaml').write_text('sources: [\n')
+    patch_botwatch(mocker, FakeRun())
+    await _wait.wait(options)
+    assert (options.state / 'watch.yaml').read_text() == 'sources: [\n'
+
+
 async def test_wait__skips_a_routine_stretch(
     mocker: pytest_mock.MockerFixture, tmp_path: Path
 ) -> None:

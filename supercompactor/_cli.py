@@ -456,7 +456,9 @@ def _make_parser() -> argparse.ArgumentParser:
         'wait',
         help='wait on a session with botwatch, sleeping through routine turns',
         description='Run `botwatch run --config STATE/watch.yaml --state'
-        ' STATE/state.yaml` and exit as it does, with its output. With --skip,'
+        ' STATE/state.yaml` and exit as it does, with its output. Before each'
+        ' run, point the config\'s file sources at the session\'s current'
+        ' transcript. With --skip,'
         ' a run that prints events is skipped when the session\'s messages'
         ' after the one in STATE/cursor are routine: they hold a main-thread'
         ' turn end, no prompt from a human or a peer, and no reply text that'
