@@ -5,8 +5,9 @@ thread's prompts, replies and tool calls, shortens tool inputs and results, and
 drops thinking, subagents' own messages and text the harness injects; a
 subagent's result still shows as its tool call's result. A prompt that arrives
 while a turn is running is written as an attachment, a queued command, and
-shows as a prompt; other attachments are dropped. The format isn't a documented
-contract, so what this reads is kept to a few fields.
+shows as a prompt; other attachments are dropped. It also tells whether what
+follows a message is routine, for a summarizer's wait to sleep through. The
+format isn't a documented contract, so what this reads is kept to a few fields.
 """
 
 import json
@@ -48,9 +49,6 @@ class _Reader:
 
     tool_names: dict[str, str] = field(default_factory=dict)
     """Tool call IDs to tool names, to recognize a subagent's result."""
-
-    seen: set[str] = field(default_factory=set)
-    """Message IDs read so far, to read a replayed span once."""
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -176,6 +174,31 @@ def _read_all(transcripts: Sequence[Path]) -> Iterator[tuple[str, dict[str, obje
             yield transcript.stem, entry
 
 
+def _read_after(
+    transcripts: Sequence[Path],
+    after: str | None,
+) -> Iterator[tuple[str, dict[str, object], bool]]:
+    """Each transcript's ID with each of its entries, in order, and whether the
+    entry is to be read: a message's first copy, after message ``after``'s
+    first copy, or from the start without ``after``. A transcript can replay a
+    span with the same IDs, so each message is read once.
+
+    Raises:
+        LookupError: ``after`` isn't in any of the transcripts.
+    """
+    seen: set[str] = set()
+    started = after is None
+    for transcript, entry in _read_all(transcripts):
+        uuid = entry.get('uuid')
+        first_copy = isinstance(uuid, str) and uuid not in seen
+        yield transcript, entry, first_copy and started
+        started = started or (first_copy and uuid == after)
+        if isinstance(uuid, str):
+            seen.add(uuid)
+    if not started:
+        raise LookupError(f'{after} is in none of the session\'s transcripts')
+
+
 def _parse_timestamp(value: object) -> datetime | None:
     """A message's time; one with no offset is taken as UTC."""
     try:
@@ -295,22 +318,87 @@ def read_turns(
     """
     reader = _Reader()
     window = _Window(max_chars)
-    started = after is None
     scope = transcripts if after is not None or since is not None else transcripts[-1:]
-    for transcript, entry in _read_all(scope):
-        uuid = entry.get('uuid')
+    for transcript, entry, unread in _read_after(scope, after):
         lines = _describe(reader, entry)
-        first_copy = isinstance(uuid, str) and uuid not in reader.seen
-        if first_copy and started and _is_in_range(entry, since, until):
-            if not window.add(transcript, str(uuid), lines, _ends_turn(entry)):
+        if unread and _is_in_range(entry, since, until):
+            uuid = str(entry.get('uuid'))
+            if not window.add(transcript, uuid, lines, _ends_turn(entry)):
                 break
-        elif first_copy and not started and uuid == after:
-            started = True
-        if isinstance(uuid, str):
-            reader.seen.add(uuid)
-    if after is not None and not started:
-        raise LookupError(f'{after} is in none of the session\'s transcripts')
     return Turns(lines=window.lines, cursor=window.cursor or after, more=window.full)
+
+
+def _has_words(content: object) -> bool:
+    """Whether a prompt holds text that :func:`read_turns` shows, besides tool
+    results and what the harness adds."""
+    blocks = content if isinstance(content, list) else [content]
+    return any(
+        _flatten([block] if isinstance(block, dict) else block).strip()
+        for block in blocks
+        if not (isinstance(block, dict) and block.get('type') == 'tool_result')
+    )
+
+
+def _is_attended(prompt: dict[str, object], content: object) -> bool:
+    """Whether a prompt is from a human (``user``) or another session
+    (``peer …``), by :func:`_name_speaker`'s labels."""
+    speaker = _name_speaker(prompt) or ''
+    return speaker.split(' ')[0] in ('user', 'peer') and _has_words(content)
+
+
+def _list_reply_texts(content: object) -> list[str]:
+    """A reply's text blocks, stripped, leaving out empty ones."""
+    blocks = content if isinstance(content, list) else []
+    texts = (
+        str(block.get('text', '')).strip()
+        for block in blocks
+        if isinstance(block, dict) and block.get('type') == 'text'
+    )
+    return [text for text in texts if text]
+
+
+def _is_routine(entry: dict[str, object], skip: re.Pattern[str]) -> bool:
+    """Whether a main-thread message is routine: not a prompt from a human or
+    a peer, and with no reply text that ``skip`` doesn't match in full."""
+    message = entry.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    attachment = entry.get('attachment')
+    attachment = attachment if isinstance(attachment, dict) else {}
+    if entry.get('type') == 'user':
+        routine = not _is_attended(entry, content)
+    elif entry.get('type') == 'assistant':
+        routine = all(skip.fullmatch(text) for text in _list_reply_texts(content))
+    elif attachment.get('type') == 'queued_command':
+        routine = not _is_attended(attachment, attachment.get('prompt'))
+    else:
+        routine = True
+    return routine
+
+
+def find_routine_end(
+    transcripts: Sequence[Path],
+    after: str,
+    skip: re.Pattern[str],
+) -> str | None:
+    """The last turn end after message ``after``, if everything since that
+    message is routine; else None.
+
+    The messages are those :func:`read_turns` reads after ``after``, up to the
+    end of the transcripts. They're routine when they hold a main-thread turn
+    end, no prompt from a human or a peer, queued ones included, and no
+    main-thread reply text that, stripped, ``skip`` doesn't match in full. Tool
+    calls, tool results and empty text don't count.
+
+    Raises:
+        LookupError: ``after`` isn't in any of the transcripts.
+    """
+    routine = True
+    turn_end: str | None = None
+    for _, entry, unread in _read_after(transcripts, after):
+        if unread and not entry.get('isSidechain'):
+            routine = routine and _is_routine(entry, skip)
+            turn_end = str(entry.get('uuid')) if _ends_turn(entry) else turn_end
+    return turn_end if routine else None
 
 
 @dataclass(frozen=True)

@@ -177,6 +177,33 @@ the store's other subjects too, reading them concurrently. For each:
   subject with no turn end yet. A note says why a state is `unknown`, and when
   there's no cursor, it isn't found, or there's no turn end yet.
 
+## Waiting
+
+`supercompactor claude-code wait` (`supercompactor._wait`) is a summarizer's
+wait on its subject that sleeps through routine turns. It runs `botwatch run
+--config STATE/watch.yaml --state STATE/state.yaml`, passing `--ack` on, with
+the caller's stdin and stderr: the botwatch beside the running Python, as in
+the same virtual environment, or else the one on `PATH`, unless `--botwatch`
+names one. Cancelling it kills and reaps the run.
+
+A run's output is printed as it is and its exit status passed on, a signal's as
+128 plus its number, unless `--skip` is given and the run ended normally,
+printing events for a routine stretch:
+- **The stretch** is the session's messages after the one in `STATE/cursor`,
+  as `turns` reads them, up to the end of the transcripts.
+- **It's routine** when it holds a main-thread turn end, no prompt labelled
+  `user` or `peer …`, queued ones included, and no main-thread reply text
+  that, stripped, `--skip` doesn't match in full. Tool calls, tool results and
+  empty text don't count. A missing cursor, one that isn't found, or a session
+  that can't be read makes it not routine.
+- **Skipping it** writes its last turn end to `STATE/cursor`, through a
+  temporary file and a rename, and runs botwatch again with `--ack` the `seq`
+  of the last line printed. A turn still running after that turn end is judged
+  again with what follows it.
+
+The summarizer saves the cursor only while `wait` isn't running, so the two
+don't write it at once.
+
 ## The command
 
 `supercompactor` (`supercompactor._cli`):
@@ -189,9 +216,11 @@ the store's other subjects too, reading them concurrently. For each:
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
+| `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--json]` | Show whether each subject's summarizer is keeping up. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states
 from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the
-file system couldn't do what was asked.
+file system couldn't do what was asked; `claude-code wait` otherwise exits as
+botwatch did.

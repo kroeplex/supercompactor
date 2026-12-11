@@ -6,6 +6,7 @@ import json
 import os
 import pydantic
 import pydantic_core
+import re
 import sys
 from . import __version__
 from . import _git_store
@@ -13,6 +14,7 @@ from . import _record
 from . import _snapshot
 from . import _status
 from . import _store
+from . import _wait
 from . import claude_code
 from collections.abc import Sequence
 from datetime import UTC
@@ -168,6 +170,25 @@ async def _turns(args: argparse.Namespace) -> None:
         print(f'next: --after {turns.cursor}')
 
 
+async def _wait_command(args: argparse.Namespace) -> None:
+    run = await _wait.wait(
+        _wait.Options(
+            session_id=args.session_id,
+            state=args.state,
+            skip=args.skip,
+            botwatch=args.botwatch,
+            ack=args.ack,
+            sessions_dir=args.sessions_dir,
+            projects_dir=args.projects_dir,
+        ),
+    )
+    sys.stdout.flush()
+    sys.stdout.buffer.write(run.output)
+    sys.stdout.buffer.flush()
+    if run.status != 0:
+        raise SystemExit(run.status)
+
+
 def _add_store_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--store',
@@ -203,6 +224,14 @@ def _parse_positive(text: str) -> int:
     return number
 
 
+def _parse_pattern(text: str) -> re.Pattern[str]:
+    try:
+        pattern = re.compile(text)
+    except re.error as error:
+        raise argparse.ArgumentTypeError(f'not a regex: {error}') from error
+    return pattern
+
+
 def _parse_session_id(text: str) -> str:
     try:
         session_id = claude_code.check_id(text)
@@ -227,6 +256,34 @@ def _add_session_arguments(parser: argparse.ArgumentParser) -> None:
         '--projects-dir',
         type=Path,
         help=f'Claude Code\'s transcripts (default: {claude_code.find_projects_dir()})',
+    )
+
+
+def _add_wait_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        '--state',
+        type=Path,
+        required=True,
+        help='the summarizer\'s state directory',
+    )
+    parser.add_argument(
+        '--skip',
+        type=_parse_pattern,
+        metavar='REGEX',
+        help='what a routine reply matches in full, such as \'^heartbeat: .*$\''
+        ' (default: wake for every run that prints events)',
+    )
+    parser.add_argument(
+        '--ack',
+        type=int,
+        metavar='SEQ',
+        help='passed to the first botwatch run: the seq of the last line handled',
+    )
+    parser.add_argument(
+        '--botwatch',
+        default=_wait.find_botwatch(),
+        metavar='PATH',
+        help='the botwatch to run (default: %(default)s)',
     )
 
 
@@ -365,6 +422,23 @@ def _make_parser() -> argparse.ArgumentParser:
         ' saying there is more',
     )
     turns.set_defaults(run=_turns)
+
+    wait = adapter_commands.add_parser(
+        'wait',
+        help='wait on a session with botwatch, sleeping through routine turns',
+        description='Run `botwatch run --config STATE/watch.yaml --state'
+        ' STATE/state.yaml` and exit as it does, with its output. With --skip,'
+        ' a run that prints events is skipped when the session\'s messages'
+        ' after the one in STATE/cursor are routine: they hold a main-thread'
+        ' turn end, no prompt from a human or a peer, and no reply text that'
+        ' --skip doesn\'t match in full. The command then writes their last'
+        ' turn end to STATE/cursor, and runs botwatch again, acknowledging the'
+        ' output, without exiting. The summarizer saves the cursor only while'
+        ' this command isn\'t running, so the two never write it at once.',
+    )
+    _add_session_arguments(wait)
+    _add_wait_arguments(wait)
+    wait.set_defaults(run=_wait_command)
 
     return parser
 
