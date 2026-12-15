@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import fcntl
 import os
 import pytest
@@ -236,6 +237,32 @@ async def test_check_subject(
     assert status.last_record == datetime(2026, 12, 1, 12, tzinfo=UTC)
     assert (status.context, status.roll) == (_CONTEXT, True)
     assert status.note is None
+    assert (status.open_step, status.waits_on) == (None, ())
+
+
+async def test_check_subject__open_step(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    plan = {
+        'type': 'tool_use',
+        'id': 't1',
+        'name': 'TodoWrite',
+        'input': {'todos': [{'content': 'Fix it', 'status': 'in_progress'}]},
+    }
+    calls = {'role': 'assistant', 'content': [plan], 'stop_reason': 'tool_use'}
+    _write_subject(
+        options,
+        'local_2',
+        [
+            prompt('u1', 'Go'),
+            reply('a1', message=calls),
+            *_turn('a2', '2026-12-01T12:40:00Z'),
+        ],
+    )
+    store = await GitStore.init(tmp_path / 'store')
+    state_dir = _write_state(tmp_path / 'states', 'beta', session='local_2')
+    status = await _status.check_subject(store, 'beta', state_dir, options)
+    assert (status.open_step, status.waits_on) == ('Fix it', ())
 
 
 @dataclass(frozen=True)
@@ -510,6 +537,8 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'note': None,
             'driven': False,
             'error': None,
+            'open_step': None,
+            'waits_on': [],
         },
         {
             'subject': 'beta',
@@ -526,6 +555,8 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'note': 'no state directory',
             'driven': False,
             'error': None,
+            'open_step': None,
+            'waits_on': [],
         },
         {
             'subject': 'gamma',
@@ -542,6 +573,8 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'note': None,
             'driven': True,
             'error': _ERROR,
+            'open_step': None,
+            'waits_on': [],
         },
     ]
 
@@ -559,4 +592,13 @@ def test_render_text(statuses: list[_status.SubjectStatus]) -> None:
         '\n'
         'beta: no state directory\n'
         f'gamma: {_ERROR}\n'
+    )
+
+
+def test_render_text__open_step(statuses: list[_status.SubjectStatus]) -> None:
+    status = dataclasses.replace(
+        statuses[0], open_step='Fix it', waits_on=('Bash: make test',)
+    )
+    assert _status.render_text([status]).endswith(
+        'alpha: left in progress: Fix it (waiting on 1)\n'
     )

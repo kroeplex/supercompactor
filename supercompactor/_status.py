@@ -21,7 +21,11 @@ driver's; ``failing`` when the driver's last attempt failed; ``behind`` when a
 turn that ended more than a threshold ago is unread; ``unknown`` when the files
 or the transcripts to tell are missing; and ``ok``.
 
-Apart from its state, a summarizer session is due to roll to a fresh session
+Apart from its state, a subject's latest turn can leave a task-list step in
+progress, with what it waits on to wake it: a step left in progress with
+nothing else to wake it is a subject that may have stalled.
+
+A summarizer session is due to roll to a fresh session
 once its own context reaches a cap, since every request re-reads that context.
 A driven subject has no session to roll.
 """
@@ -103,6 +107,14 @@ class SubjectStatus:
     """For a driven subject, the driver's last failure and its time, while
     it's failing."""
 
+    open_step: str | None = None
+    """The task-list step in progress when the subject's latest turn ended;
+    None if none was, a turn is under way, or it can't be read."""
+
+    waits_on: tuple[str, ...] = ()
+    """The background tasks and scheduled prompts the subject started and
+    hasn't heard back from."""
+
 
 def _is_alive(pid: int) -> bool:
     """Whether process ``pid`` exists, even if it's another user's."""
@@ -170,6 +182,18 @@ def _read_times(
     except (LookupError, ValueError, OSError) as error:
         notes = [str(error)]
     return times, notes
+
+
+def _read_work(session_id: str, options: Options) -> claude_code.Work:
+    """What the subject's latest turn left open; nothing if it can't be
+    read, as the times then say."""
+    try:
+        session = claude_code.find_session(session_id, options.sessions_dir)
+        transcripts = claude_code.list_transcripts(session, options.projects_dir)
+        work = claude_code.read_work(transcripts)
+    except LookupError, ValueError, OSError:
+        work = claude_code.Work(step=None, waits_on=())
+    return work
 
 
 def _read_context(summarizer: str, options: Options) -> tuple[int | None, list[str]]:
@@ -263,6 +287,11 @@ async def check_subject(
         times, notes = None, ['no session file']
     else:
         times, notes = _read_times(session, cursor, options)
+    work = (
+        _read_work(session, options)
+        if session is not None
+        else claude_code.Work(step=None, waits_on=())
+    )
     context, context_notes = (
         _read_context(summarizer, options)
         if summarizer is not None and not watch.driven
@@ -283,6 +312,8 @@ async def check_subject(
         note='; '.join([*notes, *context_notes]) or None,
         driven=watch.driven,
         error=watch.error,
+        open_step=work.step,
+        waits_on=work.waits_on,
     )
 
 
@@ -337,6 +368,8 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'note': status.note,
             'driven': status.driven,
             'error': status.error,
+            'open_step': status.open_step,
+            'waits_on': list(status.waits_on),
         }
         for status in statuses
     ]
@@ -347,6 +380,15 @@ def _format_context(status: SubjectStatus) -> str:
     when it's due to."""
     size = f'{status.context // 1000}k' if status.context is not None else '-'
     return f'{size} roll' if status.roll else size
+
+
+def _describe_open_step(status: SubjectStatus) -> str | None:
+    waits = len(status.waits_on) or 'nothing'
+    return (
+        f'left in progress: {status.open_step} (waiting on {waits})'
+        if status.open_step is not None
+        else None
+    )
 
 
 def render_text(statuses: Sequence[SubjectStatus]) -> str:
@@ -389,7 +431,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
     notes = [
         f'{status.subject}: {note}'
         for status in statuses
-        for note in (status.error, status.note)
+        for note in (status.error, status.note, _describe_open_step(status))
         if note
     ]
     return '\n'.join([*lines, *([''] if notes else []), *notes]) + '\n'
