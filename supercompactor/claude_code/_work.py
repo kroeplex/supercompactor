@@ -8,9 +8,10 @@ so is in what it started and hasn't heard back from:
 - a background task, a ``Bash`` command run or moved to the background, or a
   subagent run asynchronously, until a task notification names it or
   ``TaskStop`` stops it;
-- a scheduled prompt, ``CronCreate``: a recurring one until ``CronDelete``
-  removes it, it expires, or a snapshot the app takes at a compaction leaves
-  it out; a one-shot one until its prompt arrives or it's removed.
+- a scheduled prompt, ``CronCreate``: a one-shot one until its prompt
+  arrives, and a recurring one until its last run, the first after it
+  expires; either until ``CronDelete`` removes it or a snapshot the app takes
+  at a compaction leaves it out.
 
 What else can wake a session isn't read: a ``Monitor``, a subagent resumed by
 ``SendMessage``, and scheduled prompts or tasks that ended with the process.
@@ -105,13 +106,18 @@ class Work:
     and its command, description or schedule."""
 
 
-@dataclass
-class _Cron:
+@dataclass(frozen=True)
+class _CronCall:
     description: str
     prompt: str
+
+
+@dataclass(frozen=True)
+class _Cron:
+    call: _CronCall
+    cron_id: str
     recurring: bool
-    cron_id: str | None = None
-    expires: datetime | None = None
+    expires: datetime | None
 
 
 @dataclass
@@ -133,8 +139,11 @@ class _Reader:
     tasks: dict[str, str] = field(default_factory=dict)
     """Running background tasks: their IDs to descriptions."""
 
+    cron_calls: dict[str, _CronCall] = field(default_factory=dict)
+    """``CronCreate`` calls awaiting their results, by call ID."""
+
     crons: dict[str, _Cron] = field(default_factory=dict)
-    """Scheduled prompts not yet done, by the ID of the call that made them."""
+    """Scheduled prompts not yet done, by their IDs."""
 
     seen: set[str] = field(default_factory=set)
     """The entries read, by UUID, so a replayed one is skipped."""
@@ -208,17 +217,12 @@ def _note_call(reader: _Reader, block: dict[str, object]) -> None:
     elif name == _WRAP_UP:
         reader.wrapped = True
     elif name == _CRON_CREATE:
-        reader.crons[call_id] = _Cron(
+        reader.cron_calls[call_id] = _CronCall(
             description=_describe_call(name, tool_input),
             prompt=str(tool_input.get('prompt', '')).strip(),
-            recurring=tool_input.get('recurring', True) is not False,
         )
-    elif name == _CRON_DELETE and isinstance(tool_input.get('id'), str):
-        reader.crons = {
-            key: cron
-            for key, cron in reader.crons.items()
-            if cron.cron_id != tool_input['id']
-        }
+    elif name == _CRON_DELETE:
+        reader.crons.pop(str(tool_input.get('id')), None)
     elif name == _TASK_STOP:
         reader.tasks.pop(str(tool_input.get('task_id')), None)
     elif name in _BACKGROUND_TOOLS:
@@ -226,24 +230,28 @@ def _note_call(reader: _Reader, block: dict[str, object]) -> None:
 
 
 def _read_time(entry: dict[str, object]) -> datetime | None:
-    """When an entry was written, or None if it doesn't say."""
+    """When an entry was written, in UTC unless it says otherwise, or None if
+    it doesn't say."""
     stamp = entry.get('timestamp')
     try:
         time = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
     except ValueError:
         time = None
-    return time
+    return time.replace(tzinfo=UTC) if time and time.tzinfo is None else time
 
 
-def _note_scheduled(
-    cron: _Cron, scheduled: re.Match[str], time: datetime | None
-) -> None:
-    """Note what a ``CronCreate`` result says of its prompt: its ID, whether it
-    recurs, and when it expires."""
+def _read_cron(
+    call: _CronCall, scheduled: re.Match[str], time: datetime | None
+) -> _Cron:
+    """The scheduled prompt a ``CronCreate`` result written at <time> says
+    <call> made: its ID, whether it recurs, and when it expires."""
     days = scheduled.group(3)
-    cron.cron_id = scheduled.group(2)
-    cron.recurring = scheduled.group(1) == 'recurring job'
-    cron.expires = time + timedelta(days=int(days)) if days and time else None
+    return _Cron(
+        call=call,
+        cron_id=scheduled.group(2),
+        recurring=scheduled.group(1) == 'recurring job',
+        expires=time + timedelta(days=int(days)) if days and time else None,
+    )
 
 
 def _note_result(
@@ -254,16 +262,16 @@ def _note_result(
     call_id = str(block.get('tool_use_id', ''))
     text = _turns.flatten(block.get('content')).strip()
     plan = reader.plans.pop(call_id, None)
+    cron_call = reader.cron_calls.pop(call_id, None)
     launched = _LAUNCHED.match(text)
     scheduled = _SCHEDULED.match(text)
     if plan is not None and block.get('is_error') is not True:
         _update_plan(reader, plan)
-    elif launched:
-        reader.tasks[launched.group(1)] = reader.calls.get(
-            call_id, f'background task {launched.group(1)}'
-        )
-    elif scheduled and call_id in reader.crons:
-        _note_scheduled(reader.crons[call_id], scheduled, time)
+    elif launched and call_id in reader.calls:
+        reader.tasks[launched.group(1)] = reader.calls[call_id]
+    elif scheduled and cron_call is not None:
+        cron = _read_cron(cron_call, scheduled, time)
+        reader.crons[cron.cron_id] = cron
 
 
 def _restate_command(text: str) -> str:
@@ -277,27 +285,32 @@ def _restate_command(text: str) -> str:
     )
 
 
-def _is_done_cron(cron: _Cron, text: str, scheduled: bool) -> bool:
-    """Whether a scheduled prompt is a one-shot one's arriving: alone, as a
-    slash command, or joined with others that fired with it."""
+def _is_done_cron(cron: _Cron, text: str, time: datetime | None) -> bool:
+    """Whether a scheduled prompt arriving at <time> is <cron>'s last run: its
+    one run, or its first after it expires. It arrives alone, as a slash
+    command, or joined with others that fired with it."""
+    prompt = cron.call.prompt
+    is_last = not cron.recurring or bool(cron.expires and time and time >= cron.expires)
     return (
-        not cron.recurring
-        and scheduled
-        and bool(cron.prompt)
-        and (cron.prompt == _restate_command(text) or cron.prompt in text)
+        is_last
+        and bool(prompt)
+        and (prompt == _restate_command(text) or prompt in text)
     )
 
 
-def _note_prompt(reader: _Reader, text: str, scheduled: bool) -> None:
-    """Close the background tasks a notification names, and the one-shot
-    scheduled prompts this prompt is."""
+def _note_prompt(
+    reader: _Reader, text: str, scheduled: bool, time: datetime | None
+) -> None:
+    """Close the background tasks a notification names, and, if the prompt
+    arrived at <time> on a schedule, the scheduled prompts it's the last run
+    of."""
     if text.startswith(_NOTIFICATION):
         for task_id in _NOTIFIED_TASK.findall(text):
             reader.tasks.pop(task_id, None)
     reader.crons = {
         key: cron
         for key, cron in reader.crons.items()
-        if not _is_done_cron(cron, text, scheduled)
+        if not (scheduled and _is_done_cron(cron, text, time))
     }
 
 
@@ -351,19 +364,21 @@ def _read(reader: _Reader, entry: dict[str, object]) -> None:
         for block in results:
             _note_result(reader, block, _read_time(entry))
     elif kind == 'user':
-        _note_prompt(reader, _turns.flatten(content).strip(), scheduled)
+        _note_prompt(
+            reader, _turns.flatten(content).strip(), scheduled, _read_time(entry)
+        )
     elif kind == 'attachment' and (carried := _read_carried(entry)) is not None:
         reader.crons = {
-            key: cron for key, cron in reader.crons.items() if cron.cron_id in carried
+            key: cron for key, cron in reader.crons.items() if key in carried
         }
     elif kind == 'attachment':
-        _note_prompt(reader, _read_queued(entry), scheduled)
+        _note_prompt(reader, _read_queued(entry), scheduled, _read_time(entry))
 
 
 def _is_wanted(reader: _Reader, line: str) -> bool:
     """Whether a line could change the task list or what's pending."""
     return any(keyword in line for keyword in _KEYWORDS) or any(
-        call_id in line for call_id in reader.plans
+        call_id in line for call_id in (*reader.plans, *reader.cron_calls)
     )
 
 
@@ -438,9 +453,9 @@ def _has_turn_ended(transcripts: Sequence[Path]) -> bool:
     return ended
 
 
-def read_work(transcripts: Sequence[Path], now: datetime | None = None) -> Work:
+def read_work(transcripts: Sequence[Path]) -> Work:
     """What a session's latest turn left open, across its transcripts in
-    order, as of <now>, the current time by default. Each transcript is read
+    order. Each transcript is read
     once forward, parsing only the lines that could change the task list or
     what's pending, and the current one, the last, backward from its end to its
     latest main-thread message."""
@@ -451,14 +466,9 @@ def read_work(transcripts: Sequence[Path], now: datetime | None = None) -> Work:
         (text for text, status in reversed(reader.steps) if status == _IN_PROGRESS),
         None,
     )
-    now = now or datetime.now(UTC)
     waits_on = (
         *reader.tasks.values(),
-        *(
-            cron.description
-            for cron in reader.crons.values()
-            if cron.expires is None or cron.expires > now
-        ),
+        *(cron.call.description for cron in reader.crons.values()),
     )
     return Work(
         step=(

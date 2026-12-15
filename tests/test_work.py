@@ -1,8 +1,5 @@
 import pytest
 from dataclasses import dataclass
-from datetime import UTC
-from datetime import datetime
-from datetime import timedelta
 from pathlib import Path
 from supercompactor import claude_code
 from tests._claude_code import prompt
@@ -290,7 +287,8 @@ _RECURRING = (
     'Scheduled recurring job c1a2 (Every hour at :07). Session-only.'
     ' Auto-expires after 30 days. Use CronDelete to cancel sooner.'
 )
-_CREATED = datetime(2026, 12, 1, 12, 0, 2, tzinfo=UTC)
+_EXPIRED = '2026-12-31T12:00:02.000Z'
+"""When ``_RECURRING``, scheduled at the tool result's time, expires."""
 
 
 @pytest.mark.parametrize(
@@ -314,6 +312,20 @@ _CREATED = datetime(2026, 12, 1, 12, 0, 2, tzinfo=UTC)
             [prompt('u2', 'Check CI', isMeta=True, turnOrigin='scheduled')],
             True,
             id='recurring',
+        ),
+        pytest.param(
+            True,
+            [
+                prompt(
+                    'u2',
+                    'Check CI',
+                    isMeta=True,
+                    turnOrigin='scheduled',
+                    timestamp=_EXPIRED,
+                )
+            ],
+            False,
+            id='recurring-ran-last',
         ),
         pytest.param(
             True,
@@ -371,22 +383,26 @@ def test_read_work__a_one_shot_slash_command_fires(tmp_path: Path) -> None:
     assert not _read(tmp_path, entries).waits_on
 
 
-@pytest.mark.parametrize(
-    ('days', 'waits'),
-    [pytest.param(29, True, id='live'), pytest.param(30, False, id='expired')],
-)
-def test_read_work__a_recurring_prompt_expires(
-    tmp_path: Path, days: int, waits: bool
+def test_read_work__a_failed_cron_create_waits_on_nothing(tmp_path: Path) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'CronCreate', cron='*/5 * * * *', prompt='Check CI'),
+        tool_result('r1', 't1', 'Too many scheduled jobs.'),
+        _end('a4'),
+    ]
+    assert not _read(tmp_path, entries).waits_on
+
+
+def test_read_work__output_that_reads_as_a_launch_starts_nothing(
+    tmp_path: Path,
 ) -> None:
     entries = [
         prompt('u1', 'Go'),
-        _call('a1', 't1', 'CronCreate', cron='7 * * * *', prompt='Check CI'),
-        tool_result('r1', 't1', _RECURRING),
+        _call('a1', 't1', 'Grep', pattern='moved to the background'),
+        tool_result('r1', 't1', 'Command running in background with ID: b1.'),
         _end('a4'),
     ]
-    transcript = write_transcript(tmp_path, 'a', entries)
-    work = claude_code.read_work([transcript], now=_CREATED + timedelta(days=days))
-    assert bool(work.waits_on) == waits
+    assert not _read(tmp_path, entries).waits_on
 
 
 def test_read_work__ignores_a_subagent_s_calls(tmp_path: Path) -> None:

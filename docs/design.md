@@ -204,12 +204,12 @@ without waiting and releasing it. For each:
   **Waits on:** the background tasks the subject started, a `Bash` command run
   or moved to the background or an asynchronous subagent, until a task
   notification names it or `TaskStop` stops it; and its scheduled prompts, a
-  recurring one until `CronDelete` removes it or it expires, and a one-shot
-  one until its prompt arrives; a snapshot of the scheduled prompts that the
-  app writes at a compaction drops those it leaves out. A `Monitor`, a
-  subagent resumed by `SendMessage`, and prompts or tasks that ended with their
-  process aren't read. A step left in
-  progress with nothing else to wake the subject may mean it stalled; the text
+  one-shot one until its prompt arrives and a recurring one until its last
+  run, the first after it expires, unless `CronDelete` removes it or a
+  snapshot of the scheduled prompts that the app writes at a compaction leaves
+  it out. A `Monitor`, a subagent resumed by `SendMessage`, and prompts or
+  tasks that ended with their process aren't read. A step left in progress
+  with nothing else to wake the subject may mean it stalled; the text
   output notes the step with what it waits on. Neither changes the state.
 - **state,** the first that applies: `stopped` without a watch; `failing`
   with an error; `behind` when
