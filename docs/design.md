@@ -276,7 +276,9 @@ in a task of its own:
 - **The wait** follows a wake, as `wait` runs it, with the config's `skip`
   and, after the first, `--ack` the last `seq` printed. The task writes
   `watch.yaml` on the session's current transcript when it's missing, in the
-  brief's form, and again on the one a stale wait names. A wait that exits 143
+  brief's form, and again on the one a stale wait names. Each stale check
+  reads the session in `session` afresh, so a subject moved to a new session
+  re-arms without a restart. A wait that exits 143
   stops the task until the process restarts.
 - **Failure:** a failed wake, or a wait that fails otherwise, writes the error
   and its time to `STATE/driver-error`, on one line, and retries after a delay

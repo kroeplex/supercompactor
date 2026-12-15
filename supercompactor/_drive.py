@@ -686,6 +686,7 @@ class Driver:
                 _wait.Options(
                     session_id=session,
                     state=state,
+                    session_file=state / 'session',
                     skip=config.skip_pattern,
                     botwatch=self.options.botwatch,
                     ack=ack,

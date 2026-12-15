@@ -183,6 +183,44 @@ async def test_wait__ends_a_run_once_the_subject_moves_transcript(
     assert (process.killed, process.reaped) == (True, True)
 
 
+async def test_wait__ends_a_run_once_the_session_file_names_another_session(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    session_file = options.state / 'session'
+    session_file.write_text('local_1\n')
+    options = dataclasses.replace(options, session_file=session_file, poll_seconds=0)
+    assert options.sessions_dir is not None and options.projects_dir is not None
+    _write_config(options.state, _get_transcript(options, 'b'))
+    botwatch = patch_botwatch(mocker, FakeRun(hangs=True))
+    task = asyncio.create_task(_wait.wait(options))
+    while not botwatch.processes:
+        await asyncio.sleep(0)
+    write_transcript(options.projects_dir, 'c', [])
+    write_session(
+        options.sessions_dir, 'account', sessionId='local_2', cliSessionId='c'
+    )
+    session_file.write_text('local_2\n')
+    assert await task == _wait.Run(
+        _wait.STALE_STATUS, b'', _get_transcript(options, 'c')
+    )
+
+
+@pytest.mark.parametrize('content', [None, '', '\n'])
+async def test_wait__falls_back_to_the_session_id_without_a_session_file_value(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path, content: str | None
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    session_file = options.state / 'session'
+    if content is not None:
+        session_file.write_text(content)
+    options = dataclasses.replace(options, session_file=session_file)
+    _write_config(options.state, _get_transcript(options, 'b'))
+    botwatch = patch_botwatch(mocker, FakeRun())
+    assert await _wait.wait(options) == _wait.Run(status=0, output=b'')
+    assert len(botwatch.commands) == 1
+
+
 async def test_wait__raises_what_the_check_raises(
     mocker: pytest_mock.MockerFixture, tmp_path: Path
 ) -> None:

@@ -56,7 +56,8 @@ class Run:
 @dataclass(frozen=True)
 class Options:
     session_id: str
-    """The subject's desktop session ID."""
+    """The subject's desktop session ID; the fallback while ``session_file``
+    has no value."""
 
     state: Path
     """The summarizer's state directory, holding ``watch.yaml``, ``state.yaml``
@@ -75,6 +76,11 @@ class Options:
     poll_seconds: float = 60
     """How often a run checks that the config still watches the subject's
     current transcript."""
+
+    session_file: Path | None = None
+    """A file naming the subject's session, read at each check in place of
+    ``session_id`` while it has a value, for a subject that can move to a new
+    session."""
 
 
 def find_botwatch() -> str:
@@ -101,10 +107,29 @@ async def _run_botwatch(options: Options, ack: int | None) -> Run:
     return Run(status=status if status >= 0 else _SIGNAL_STATUS - status, output=output)
 
 
+def read_value(path: Path) -> str | None:
+    """A one-line file's value, such as a cursor; None if it's missing or empty."""
+    try:
+        value = path.read_text(encoding='utf-8').strip() or None
+    except FileNotFoundError:
+        value = None
+    return value
+
+
+def _read_session_id(options: Options) -> str:
+    """The subject's session ID, from ``session_file`` if it names one."""
+    found = (
+        read_value(options.session_file) if options.session_file is not None else None
+    )
+    return found or options.session_id
+
+
 def _find_transcript(options: Options) -> Path | None:
     """The subject's current transcript; None if it can't be found."""
     try:
-        session = claude_code.find_session(options.session_id, options.sessions_dir)
+        session = claude_code.find_session(
+            _read_session_id(options), options.sessions_dir
+        )
         transcript = claude_code.list_transcripts(session, options.projects_dir)[-1]
     except LookupError, OSError:
         transcript = None
@@ -198,15 +223,6 @@ def find_last_seq(output: bytes) -> int | None:
     return seq if isinstance(seq, int) else None
 
 
-def read_value(path: Path) -> str | None:
-    """A one-line file's value, such as a cursor; None if it's missing or empty."""
-    try:
-        value = path.read_text(encoding='utf-8').strip() or None
-    except FileNotFoundError:
-        value = None
-    return value
-
-
 def save_value(path: Path, value: str) -> None:
     """Replace a file, such as the cursor, with ``value`` and a newline, at
     once, so a reader never sees half of it."""
@@ -223,7 +239,9 @@ def _find_routine_end(
     """The last turn end after the cursor, if everything since is routine; None
     if anything isn't, or the session or the cursor can't be found."""
     try:
-        session = claude_code.find_session(options.session_id, options.sessions_dir)
+        session = claude_code.find_session(
+            _read_session_id(options), options.sessions_dir
+        )
         transcripts = claude_code.list_transcripts(session, options.projects_dir)
         end = claude_code.find_routine_end(transcripts, cursor, skip)
     except LookupError, OSError:

@@ -747,6 +747,17 @@ async def test_Driver__drive_subject__waits_with_the_config_s_skip(
     assert options.skip is not None and options.skip.pattern == '^heartbeat: .*$'
 
 
+async def test_Driver__drive_subject__waits_following_the_session_file(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    fixture = await _make_fixture(tmp_path, TURNS, cursor='a3')
+    replaced = _wait.Run(status=_drive.REPLACED_STATUS, output=b'')
+    wait = mocker.patch.object(_wait, 'wait', return_value=replaced)
+    await fixture.driver.drive_subject(fixture.state)
+    (options,) = wait.call_args.args
+    assert options.session_file == fixture.state / 'session'
+
+
 async def test_Driver__drive_subject__waits_out_a_brief_hold(
     mocker: pytest_mock.MockerFixture, tmp_path: Path
 ) -> None:
