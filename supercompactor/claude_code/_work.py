@@ -455,10 +455,9 @@ def _has_turn_ended(transcripts: Sequence[Path]) -> bool:
 
 def read_work(transcripts: Sequence[Path]) -> Work:
     """What a session's latest turn left open, across its transcripts in
-    order. Each transcript is read
-    once forward, parsing only the lines that could change the task list or
-    what's pending, and the current one, the last, backward from its end to its
-    latest main-thread message."""
+    order. Each transcript is read once forward, parsing only the lines that
+    could change the task list or what's pending, and the current one, the
+    last, backward from its end to its latest main-thread message."""
     reader = _Reader()
     for entry in _read_entries(reader, transcripts):
         _read(reader, entry)
