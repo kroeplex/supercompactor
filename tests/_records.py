@@ -15,3 +15,17 @@ RECORD_FIELDS: dict[str, object] = {
 def make_record(**fields: object) -> Record:
     """A valid record, with ``fields`` overriding the defaults."""
     return Record.model_validate({**RECORD_FIELDS, **fields})
+
+
+def make_model_record(last: str, **fields: object) -> dict[str, object]:
+    """A record as the model returns it for ``drive``, its last message at
+    ``last``, with ``fields`` overriding the defaults."""
+    return {
+        'type': 'summary',
+        'topic': 'deploy',
+        'title': 'Deploy the service',
+        'text': 'Deployed it.',
+        'audience': 'team',
+        'last': last,
+        **fields,
+    }

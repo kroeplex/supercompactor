@@ -16,7 +16,6 @@ the summarizer's wake re-arms it.
 """
 
 import asyncio
-import contextlib
 import json
 import os
 import pydantic
@@ -24,6 +23,7 @@ import re
 import shutil
 import sys
 import yaml
+from . import _process
 from . import claude_code
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,7 +86,7 @@ def find_botwatch() -> str:
 async def _run_botwatch(options: Options, ack: int | None) -> Run:
     """Run botwatch once, with the caller's stdin and stderr. Cancelling it
     kills and reaps the run."""
-    process = await asyncio.create_subprocess_exec(
+    command = [
         options.botwatch,
         'run',
         '--config',
@@ -94,15 +94,9 @@ async def _run_botwatch(options: Options, ack: int | None) -> Run:
         '--state',
         str(options.state / 'state.yaml'),
         *(('--ack', str(ack)) if ack is not None else ()),
-        stdout=asyncio.subprocess.PIPE,
-    )
-    try:
+    ]
+    async with _process.start(command, stdout=asyncio.subprocess.PIPE) as process:
         output, _ = await process.communicate()
-    finally:
-        if process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-            await process.wait()
     status = await process.wait()
     return Run(status=status if status >= 0 else _SIGNAL_STATUS - status, output=output)
 
@@ -193,7 +187,7 @@ async def _run_until_stale(options: Options, ack: int | None) -> Run:
     return run
 
 
-def _find_last_seq(output: bytes) -> int | None:
+def find_last_seq(output: bytes) -> int | None:
     """The ``seq`` of the last line of botwatch's output, if it has one."""
     lines = output.strip().splitlines()
     try:
@@ -204,18 +198,20 @@ def _find_last_seq(output: bytes) -> int | None:
     return seq if isinstance(seq, int) else None
 
 
-def _read_cursor(path: Path) -> str | None:
+def read_value(path: Path) -> str | None:
+    """A one-line file's value, such as a cursor; None if it's missing or empty."""
     try:
-        cursor = path.read_text(encoding='utf-8').strip() or None
+        value = path.read_text(encoding='utf-8').strip() or None
     except FileNotFoundError:
-        cursor = None
-    return cursor
+        value = None
+    return value
 
 
-def _save_cursor(path: Path, cursor: str) -> None:
-    """Replace the cursor file at once, so a reader never sees half of it."""
+def save_value(path: Path, value: str) -> None:
+    """Replace a file, such as the cursor, with ``value`` and a newline, at
+    once, so a reader never sees half of it."""
     temporary = path.with_name(f'.{path.name}.{os.getpid()}')
-    temporary.write_text(f'{cursor}\n', encoding='utf-8')
+    temporary.write_text(f'{value}\n', encoding='utf-8')
     os.replace(temporary, path)
 
 
@@ -238,8 +234,8 @@ def _find_routine_end(
 def _judge(run: Run, options: Options) -> tuple[int, str] | None:
     """For a run that woke for routine turns only, the ``seq`` to acknowledge
     and the cursor to save; None for a run whose exit goes to the caller."""
-    seq = _find_last_seq(run.output) if run.status == 0 else None
-    cursor = _read_cursor(options.state / 'cursor')
+    seq = find_last_seq(run.output) if run.status == 0 else None
+    cursor = read_value(options.state / 'cursor')
     end = None
     if options.skip is not None and seq is not None and cursor is not None:
         end = _find_routine_end(options, options.skip, cursor)
@@ -260,6 +256,6 @@ async def wait(options: Options) -> Run:
     run = await _run_until_stale(options, options.ack)
     while (skipped := _judge(run, options)) is not None:
         seq, cursor = skipped
-        _save_cursor(options.state / 'cursor', cursor)
+        save_value(options.state / 'cursor', cursor)
         run = await _run_until_stale(options, seq)
     return run

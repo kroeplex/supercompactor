@@ -21,7 +21,9 @@ and readers sum the stream (Σ) into each session's current state.
 ## Status
 
 Early. The stream, the git driver, the Claude Code adapter and a summarizer
-brief are built; the reconciler isn't yet. The design is proposal
+brief are built, and so is `drive`, which summarizes subjects with one model
+call per window instead of a session each ([0002](docs/issues/0002.md)); the
+reconciler isn't yet. The design is proposal
 [0001](docs/issues/0001.md), and what's built is described in
 [the design doc](docs/design.md).
 

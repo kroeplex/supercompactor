@@ -1,6 +1,7 @@
 """The record (δ): one typed entry about a subject."""
 
 import pydantic
+import pydantic_core
 import typing
 from collections.abc import Iterable
 from datetime import UTC
@@ -58,6 +59,13 @@ class Source(pydantic.BaseModel):
 
     last: _Text | None = None
     """The last message the record covers."""
+
+    after: _Text | None = None
+    """From ``drive``, the cursor the record's window was read after; None for
+    a window read without one."""
+
+    end: _Text | None = None
+    """From ``drive``, the cursor at the record's window's end."""
 
 
 def _to_utc(value: datetime) -> datetime:
@@ -163,6 +171,19 @@ class Record(pydantic.BaseModel):
     def to_json(self) -> str:
         """The record as one JSON line, leaving out optional fields not set."""
         return self.model_dump_json(exclude_defaults=True)
+
+
+def _describe_error(detail: pydantic_core.ErrorDetails) -> str:
+    location = '.'.join(str(part) for part in detail['loc']) or 'record'
+    return f'{location}: {detail['msg']}'
+
+
+def describe_errors(error: pydantic.ValidationError) -> str:
+    """A validation error's details on one line, such as ``topic: String should
+    match pattern …``."""
+    return '; '.join(
+        _describe_error(detail) for detail in error.errors(include_url=False)
+    )
 
 
 def parse_stored(raw: dict[str, object]) -> Record | None:
