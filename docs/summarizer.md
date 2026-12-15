@@ -2,9 +2,10 @@
 
 The prompt for a summarizer (σ) session. Whoever starts one, such as a
 reconciler or an orchestrator, fills in the inputs below and gives it the rest
-as written. How a summarizer waits and stays alive depends on what drives its
-session: [Driver: the Claude desktop app](#driver-the-claude-desktop-app) covers
-the desktop app, and a different driver replaces that section.
+as written, as a path it can read again rather than pasted text. How a
+summarizer waits and stays alive depends on what drives its session:
+[Driver: the Claude desktop app](#driver-the-claude-desktop-app) covers the
+desktop app, and a different driver replaces that section.
 
 ## Inputs
 
@@ -194,6 +195,11 @@ nothing wakes you. So:
 - **When `ORCHESTRATOR` says you're being retired,** do a wake to catch up and
   save the cursor, then stop your wait and don't start another, reply that
   you've stopped, and end your turn.
+
+### Compaction
+
+After the app compacts your context, re-read this brief, from its `---` line
+on, before anything else. Your inputs stay as your first message gave them.
 
 ## Records
 
