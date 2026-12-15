@@ -159,8 +159,13 @@ sources:
     include:
       - {type: assistant, message.stop_reason: end_turn, isSidechain: false}
     fields: [uuid, timestamp]
-    delay: 2m
+    delay: 15s
 ```
+
+The delay batches a burst of turn ends into one wake while keeping a record no
+more than about a minute behind its turn. A longer delay saves few wakes,
+since most turn ends are minutes apart and `--skip` already sleeps through the
+routine ones, but every wake it does save costs a reader that much latency.
 
 Run `supercompactor claude-code wait SESSION --state STATE` in the background,
 with `STATE` as an absolute path, adding `--skip 'SKIP'` given `SKIP`. It runs

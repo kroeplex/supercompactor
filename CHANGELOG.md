@@ -16,6 +16,9 @@ every install that writes a store together: an older one moves the ref back
 onto `main`, which a reader sees as a forced move. A reader waiting on the ref
 needs no change; at the switch it sees one new commit.
 
+In each summarizer's `STATE/watch.yaml`, change `delay: 2m` to `delay: 15s`.
+It takes effect at the summarizer's next wait.
+
 Summarizers need botwatch 0.12 or later: `supercompactor status` sees a watch
 by the lock botwatch holds on its state file from 0.12, so a summarizer waiting
 with an older botwatch reads as `stopped`. Upgrade botwatch before starting a
