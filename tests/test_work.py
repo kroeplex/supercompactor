@@ -20,10 +20,27 @@ def _call(
     return reply(uuid, message=message)
 
 
-def _notify(call_id: str) -> str:
+def _error(uuid: str, call_id: str, text: str) -> dict[str, object]:
+    """A tool result the tool refused."""
+    entry = tool_result(uuid, call_id, text)
+    message = entry['message']
+    assert isinstance(message, dict)
+    message['content'][0]['is_error'] = True
+    return entry
+
+
+def _plan(number: int, **change: object) -> list[dict[str, object]]:
+    """An ``update_plan`` call and its result."""
+    return [
+        _call(f'p{number}', f'tp{number}', _PLAN, **change),
+        tool_result(f'q{number}', f'tp{number}', 'Plan updated.'),
+    ]
+
+
+def _notify(task_id: str) -> str:
     return (
-        '<task-notification>\n<task-id>x</task-id>\n'
-        f'<tool-use-id>{call_id}</tool-use-id>\n<status>completed</status>\n'
+        f'<task-notification>\n<task-id>{task_id}</task-id>\n'
+        '<tool-use-id>t1</tool-use-id>\n<status>completed</status>\n'
         '</task-notification>'
     )
 
@@ -49,6 +66,7 @@ _ITEMS = [
         pytest.param([], 'Read the code', id='items'),
         pytest.param([{'advance': True}], 'Fix it', id='advance'),
         pytest.param([{'done': [1, 2], 'start': 3}], 'Test it', id='done-start'),
+        pytest.param([{'start': 3}], 'Test it', id='latest-of-two'),
         pytest.param(
             [{'advance': True}, {'advance': True}, {'advance': True}],
             None,
@@ -61,37 +79,47 @@ def test_read_work__follows_the_plan(
 ) -> None:
     entries = [
         prompt('u1', 'Fix the bug'),
-        _call('a1', 't1', _PLAN, items=_ITEMS),
-        *(
-            _call(f'a{i}', f't{i}', _PLAN, **change)
-            for i, change in enumerate(changes, 2)
-        ),
+        *_plan(1, items=_ITEMS),
+        *(entry for i, change in enumerate(changes, 2) for entry in _plan(i, **change)),
         _end('a9'),
     ]
-    assert _read(tmp_path, entries) == claude_code.Work(step=step, waits_on=())
+    assert _read(tmp_path, entries) == claude_code.Work(step=step)
 
 
-def test_read_work__follows_todo_write(tmp_path: Path) -> None:
-    todos = [
-        {'content': 'Read', 'status': 'completed', 'activeForm': 'Reading'},
-        {'content': 'Write', 'status': 'in_progress', 'activeForm': 'Writing'},
-    ]
-    entries = [
-        prompt('u1', 'Go'),
-        _call('a1', 't1', 'TodoWrite', todos=todos),
-        _end('a2'),
-    ]
-    assert _read(tmp_path, entries).step == 'Write'
-
-
-def test_read_work__wrap_up_checks_off_the_plan(tmp_path: Path) -> None:
+def test_read_work__skips_a_refused_plan(tmp_path: Path) -> None:
     entries = [
         prompt('u1', 'Fix the bug'),
-        _call('a1', 't1', _PLAN, items=_ITEMS),
-        _call('a2', 't2', 'mcp__ccd_turn__wrap_up', recap='Fixed.'),
+        *_plan(1, items=_ITEMS),
+        _call('a2', 't2', _PLAN, items=[{'content': 'Other', 'status': 'pending'}]),
+        _error('r2', 't2', 'items also needs "scope".'),
         _end('a3'),
     ]
-    assert _read(tmp_path, entries).step is None
+    assert _read(tmp_path, entries).step == 'Read the code'
+
+
+@pytest.mark.parametrize(
+    ('later', 'step'),
+    [
+        pytest.param([], None, id='wrapped'),
+        pytest.param([prompt('u2', 'More?'), _end('a5')], None, id='next-turn'),
+        pytest.param(
+            [prompt('u2', 'More?'), *_plan(5, advance=True), _end('a5')],
+            'Fix it',
+            id='plan-moved',
+        ),
+    ],
+)
+def test_read_work__wrap_up(
+    tmp_path: Path, later: list[dict[str, object]], step: str | None
+) -> None:
+    entries = [
+        prompt('u1', 'Fix the bug'),
+        *_plan(1, items=_ITEMS),
+        _call('a2', 't2', 'mcp__ccd_turn__wrap_up', recap='Read it.'),
+        _end('a3'),
+        *later,
+    ]
+    assert _read(tmp_path, entries).step == step
 
 
 @pytest.mark.parametrize(
@@ -106,11 +134,46 @@ def test_read_work__no_step_while_a_turn_is_under_way(
 ) -> None:
     entries = [
         prompt('u1', 'Fix the bug'),
-        _call('a1', 't1', _PLAN, items=_ITEMS),
+        *_plan(1, items=_ITEMS),
         _end('a2'),
         *tail,
     ]
     assert _read(tmp_path, entries).step is None
+
+
+@pytest.mark.parametrize(
+    'tail',
+    [
+        pytest.param(
+            [
+                reply(
+                    'a2',
+                    {'type': 'text', 'text': 'API Error: 500'},
+                    isApiErrorMessage=True,
+                )
+            ],
+            id='api-error',
+        ),
+        pytest.param(
+            [
+                prompt(
+                    'u2',
+                    [{'type': 'text', 'text': '[Request interrupted by user]'}],
+                )
+            ],
+            id='interrupted',
+        ),
+        pytest.param(
+            [_end('a2'), prompt('u2', '<command-name>/compact</command-name>')],
+            id='local-command',
+        ),
+    ],
+)
+def test_read_work__a_turn_ended_otherwise(
+    tmp_path: Path, tail: list[dict[str, object]]
+) -> None:
+    entries = [prompt('u1', 'Fix the bug'), *_plan(1, items=_ITEMS), *tail]
+    assert _read(tmp_path, entries).step == 'Read the code'
 
 
 @dataclass(frozen=True)
@@ -130,7 +193,7 @@ class _Launch:
             _Launch(
                 'Bash',
                 {'command': 'make test', 'run_in_background': True},
-                'Command running in background with ID: b1.',
+                'Command running in background with ID: b1. Output is …',
                 'Bash: make test',
             ),
             id='bash',
@@ -139,30 +202,41 @@ class _Launch:
             _Launch(
                 'Agent',
                 {'description': 'Review the PR', 'prompt': 'Review it.'},
-                'Async agent launched successfully.',
+                'Async agent launched successfully.\nagentId: b1 (internal ID)',
                 'Agent: Review the PR',
             ),
             id='agent',
         ),
+        pytest.param(
+            _Launch(
+                'Bash',
+                {'command': 'make test'},
+                'Command did not complete within its 120s timeout and was moved'
+                ' to the background (ID: b1). Output is …',
+                'background task b1',
+            ),
+            id='timed-out',
+        ),
     ],
 )
-@pytest.mark.parametrize('notified', [None, 'prompt', 'queued'])
-def test_read_work__a_background_task_waits_until_notified(
-    tmp_path: Path, launch: _Launch, notified: str | None
+@pytest.mark.parametrize('closed', [None, 'prompt', 'queued', 'stopped'])
+def test_read_work__a_background_task_waits_until_done(
+    tmp_path: Path, launch: _Launch, closed: str | None
 ) -> None:
-    notifications = {
+    closing = {
         None: [],
-        'prompt': [prompt('u2', _notify('t1'))],
-        'queued': [queued('q1', _notify('t1'))],
-    }[notified]
+        'prompt': [prompt('u2', _notify('b1'))],
+        'queued': [queued('q1', _notify('b1'))],
+        'stopped': [_call('a3', 't3', 'TaskStop', task_id='b1')],
+    }[closed]
     entries = [
         prompt('u1', 'Go'),
         _call('a1', 't1', launch.name, **launch.tool_input),
         tool_result('r1', 't1', [{'type': 'text', 'text': launch.result}]),
-        *notifications,
+        *closing,
         _end('a2'),
     ]
-    expected = () if notified else (launch.waits_on,)
+    expected = () if closed else (launch.waits_on,)
     assert _read(tmp_path, entries).waits_on == expected
 
 
@@ -176,21 +250,43 @@ def test_read_work__a_foreground_call_waits_on_nothing(tmp_path: Path) -> None:
     assert not _read(tmp_path, entries).waits_on
 
 
+_ONE_SHOT = 'Scheduled one-shot task c1a2 (7 * * * *). It will fire once.'
+_RECURRING = 'Scheduled recurring job c1a2 (7 * * * *). Session-only.'
+
+
 @pytest.mark.parametrize(
     ('recurring', 'tail', 'waits'),
     [
         pytest.param(False, [], True, id='one-shot-due'),
         pytest.param(
-            False, [prompt('u2', 'Check CI', isMeta=True)], False, id='one-shot-fired'
+            False,
+            [prompt('u2', 'Check CI', isMeta=True, turnOrigin='scheduled')],
+            False,
+            id='one-shot-fired',
         ),
         pytest.param(
-            True, [prompt('u2', 'Check CI', isMeta=True)], True, id='recurring'
+            False,
+            [prompt('u2', 'Sweep\nCheck CI', isMeta=True, turnOrigin='scheduled')],
+            False,
+            id='one-shot-fired-with-another',
+        ),
+        pytest.param(
+            True,
+            [prompt('u2', 'Check CI', isMeta=True, turnOrigin='scheduled')],
+            True,
+            id='recurring',
         ),
         pytest.param(
             True,
             [_call('a3', 't3', 'CronDelete', id='c1a2')],
             False,
             id='deleted',
+        ),
+        pytest.param(
+            True,
+            [_call('a3', 't3', 'CronDelete')],
+            True,
+            id='deleted-without-id',
         ),
     ],
 )
@@ -207,9 +303,7 @@ def test_read_work__a_scheduled_prompt(
             prompt='Check CI',
             recurring=recurring,
         ),
-        tool_result(
-            'r1', 't1', 'Scheduled one-shot task c1a2 (7 * * * *). Next run: soon.'
-        ),
+        tool_result('r1', 't1', _RECURRING if recurring else _ONE_SHOT),
         *tail,
         _end('a4'),
     ]
@@ -224,15 +318,28 @@ def test_read_work__ignores_a_subagent_s_calls(tmp_path: Path) -> None:
             **_call(
                 'a1',
                 't1',
-                'TodoWrite',
-                todos=[{'content': 'Side', 'status': 'in_progress'}],
+                _PLAN,
+                items=[{'content': 'Side', 'status': 'in_progress'}],
             ),
             'isSidechain': True,
         },
+        {**tool_result('r1', 't1', 'Plan shown.'), 'isSidechain': True},
         _end('a2'),
     ]
     assert _read(tmp_path, entries).step is None
 
 
+def test_read_work__skips_a_replayed_entry(tmp_path: Path) -> None:
+    advance = _plan(2, advance=True)
+    entries = [
+        prompt('u1', 'Fix the bug'),
+        *_plan(1, items=_ITEMS),
+        *advance,
+        *advance,
+        _end('a3'),
+    ]
+    assert _read(tmp_path, entries).step == 'Fix it'
+
+
 def test_read_work__no_transcripts() -> None:
-    assert claude_code.read_work([]) == claude_code.Work(step=None, waits_on=())
+    assert claude_code.read_work([]) == claude_code.Work()

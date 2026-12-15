@@ -71,18 +71,18 @@ class _Reader:
     """Tool call IDs to tool names, to recognize a subagent's result."""
 
 
-def _shorten(text: str, limit: int) -> str:
+def shorten(text: str, limit: int) -> str:
     text = text.strip()
     return text if len(text) <= limit else f'{text[:limit]}… [{len(text) - limit} more]'
 
 
-def _flatten(content: object) -> str:
+def flatten(content: object) -> str:
     """The text in a message's or tool result's content."""
     if isinstance(content, str):
         text = content
     elif isinstance(content, list):
         text = '\n'.join(
-            _flatten(block.get('text') if block.get('type') == 'text' else '')
+            flatten(block.get('text') if block.get('type') == 'text' else '')
             for block in content
             if isinstance(block, dict)
         )
@@ -132,24 +132,24 @@ def _describe_prompt(
         if isinstance(block, dict) and block.get('type') == 'tool_result':
             tool = reader.tool_names.get(str(block.get('tool_use_id')))
             limit = TEXT_CHARS if tool in _SUBAGENT_TOOLS else TOOL_CHARS
-            result = _flatten(block.get('content'))
-            yield f'  ← {_shorten(result, limit)}'
+            result = flatten(block.get('content'))
+            yield f'  ← {shorten(result, limit)}'
         else:
-            text = _flatten([block] if isinstance(block, dict) else block)
+            text = flatten([block] if isinstance(block, dict) else block)
             if text.strip():
-                yield f'{speaker}: {_shorten(text, TEXT_CHARS)}'
+                yield f'{speaker}: {shorten(text, TEXT_CHARS)}'
 
 
 def _describe_reply(reader: _Reader, content: object) -> Iterator[str]:
     for block in content if isinstance(content, list) else []:
         if isinstance(block, dict) and block.get('type') == 'text':
             text = str(block.get('text', ''))
-            yield f'assistant: {_shorten(text, TEXT_CHARS)}'
+            yield f'assistant: {shorten(text, TEXT_CHARS)}'
         elif isinstance(block, dict) and block.get('type') == 'tool_use':
             name = str(block.get('name'))
             reader.tool_names[str(block.get('id'))] = name
             arguments = json.dumps(block.get('input'), ensure_ascii=False)
-            yield f'  → {name} {_shorten(arguments, TOOL_CHARS)}'
+            yield f'  → {name} {shorten(arguments, TOOL_CHARS)}'
 
 
 def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
@@ -173,7 +173,7 @@ def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
     return lines
 
 
-def _parse_line(raw: str) -> dict[str, object]:
+def parse_line(raw: str) -> dict[str, object]:
     """A transcript line, or nothing for one still being written."""
     try:
         entry = json.loads(raw)
@@ -185,7 +185,7 @@ def _parse_line(raw: str) -> dict[str, object]:
 def _read_entries(transcript: Path) -> Iterator[dict[str, object]]:
     with open(transcript, encoding='utf-8', errors='replace') as file:
         for raw in file:
-            yield _parse_line(raw)
+            yield parse_line(raw)
 
 
 def _read_all(transcripts: Sequence[Path]) -> Iterator[tuple[str, dict[str, object]]]:
@@ -243,7 +243,7 @@ def _is_in_range(
     )
 
 
-def _ends_turn(entry: dict[str, object]) -> bool:
+def ends_turn(entry: dict[str, object]) -> bool:
     message = entry.get('message')
     return (
         entry.get('type') == 'assistant'
@@ -303,7 +303,7 @@ class _Window:
             self._chars += size
             self.cursor = uuid
             self._transcript = transcript if lines else self._transcript
-            if _ends_turn(entry):
+            if ends_turn(entry):
                 self._turn_end = (len(self.lines), len(self.stamps), uuid)
         else:
             self.full = True
@@ -381,7 +381,7 @@ def _find_recent_start(
     sizes = [_measure(lines) for _, _, lines in messages]
     header = _measure([f'--- transcript {messages[0][0]} ---']) if messages else 0
     starts = [0] + [
-        i + 1 for i, (_, entry, _) in enumerate(messages) if _ends_turn(entry)
+        i + 1 for i, (_, entry, _) in enumerate(messages) if ends_turn(entry)
     ]
     printing = [start for start in starts if any(sizes[start:])]
     fitting = [start for start in printing if header + sum(sizes[start:]) <= max_chars]
@@ -414,7 +414,7 @@ def _has_words(content: object) -> bool:
     results and what the harness adds."""
     blocks = content if isinstance(content, list) else [content]
     return any(
-        _flatten([block] if isinstance(block, dict) else block).strip()
+        flatten([block] if isinstance(block, dict) else block).strip()
         for block in blocks
         if not (isinstance(block, dict) and block.get('type') == 'tool_result')
     )
@@ -478,7 +478,7 @@ def find_routine_end(
     for _, entry, unread in _read_after(transcripts, after):
         if unread and not entry.get('isSidechain'):
             routine = routine and _is_routine(entry, skip)
-            turn_end = str(entry.get('uuid')) if _ends_turn(entry) else turn_end
+            turn_end = str(entry.get('uuid')) if ends_turn(entry) else turn_end
     return turn_end if routine else None
 
 
@@ -523,7 +523,7 @@ class _TurnEnds:
             isinstance(uuid, str)
             and uuid not in self.seen
             and ended is not None
-            and _ends_turn(entry)
+            and ends_turn(entry)
         ):
             self.seen.add(uuid)
             self.ends.append(ended)
@@ -550,7 +550,7 @@ def read_times(transcripts: Sequence[Path], after: str | None = None) -> Times:
         for line in text.split('\n'):
             is_after = after is not None and not turn_ends.found and after in line
             if 'end_turn' in line or is_after:
-                turn_ends.add(_parse_line(line))
+                turn_ends.add(parse_line(line))
     return Times(
         last_turn_end=max(turn_ends.ends, default=None),
         found=turn_ends.found,
@@ -575,7 +575,7 @@ _SYNTHETIC_MODEL = '<synthetic>'
 request, such as an API error."""
 
 
-def _read_lines_backward(file: BinaryIO) -> Iterator[bytes]:
+def read_lines_backward(file: BinaryIO) -> Iterator[bytes]:
     """A file's lines, last first, read a block at a time from its end."""
     position = file.seek(0, os.SEEK_END)
     rest = b''
@@ -621,9 +621,9 @@ def read_context(transcripts: Sequence[Path]) -> int | None:
         with open(transcripts[-1], 'rb') as file:
             lines = (
                 line.decode('utf-8', errors='replace')
-                for line in _read_lines_backward(file)
+                for line in read_lines_backward(file)
                 if b'"usage"' in line
             )
-            sizes = (_measure_context(_parse_line(line)) for line in lines)
+            sizes = (_measure_context(parse_line(line)) for line in lines)
             context = next((size for size in sizes if size is not None), None)
     return context

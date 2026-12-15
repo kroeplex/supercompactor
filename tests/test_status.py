@@ -19,6 +19,7 @@ from supercompactor import claude_code
 from tests._claude_code import metered_reply
 from tests._claude_code import prompt
 from tests._claude_code import reply
+from tests._claude_code import tool_result
 from tests._claude_code import write_session
 from tests._claude_code import write_transcript
 from tests._records import make_record
@@ -246,8 +247,8 @@ async def test_check_subject__open_step(
     plan = {
         'type': 'tool_use',
         'id': 't1',
-        'name': 'TodoWrite',
-        'input': {'todos': [{'content': 'Fix it', 'status': 'in_progress'}]},
+        'name': 'mcp__ccd_turn__update_plan',
+        'input': {'items': [{'content': 'Fix it', 'status': 'in_progress'}]},
     }
     calls = {'role': 'assistant', 'content': [plan], 'stop_reason': 'tool_use'}
     _write_subject(
@@ -256,6 +257,7 @@ async def test_check_subject__open_step(
         [
             prompt('u1', 'Go'),
             reply('a1', message=calls),
+            tool_result('r1', 't1', 'Plan shown (1 step).'),
             *_turn('a2', '2026-12-01T12:40:00Z'),
         ],
     )
@@ -600,5 +602,5 @@ def test_render_text__open_step(statuses: list[_status.SubjectStatus]) -> None:
         statuses[0], open_step='Fix it', waits_on=('Bash: make test',)
     )
     assert _status.render_text([status]).endswith(
-        'alpha: left in progress: Fix it (waiting on 1)\n'
+        'alpha: left in progress: Fix it (waiting on: Bash: make test)\n'
     )

@@ -167,16 +167,25 @@ def _describe_times(cursor: str | None, times: claude_code.Times) -> list[str]:
     return notes
 
 
+def _find_transcripts(
+    session_id: str, options: Options
+) -> tuple[list[Path] | None, list[str]]:
+    """The subject's transcripts, or None; and why not."""
+    try:
+        session = claude_code.find_session(session_id, options.sessions_dir)
+        transcripts = claude_code.list_transcripts(session, options.projects_dir)
+        notes: list[str] = []
+    except (LookupError, ValueError, OSError) as error:
+        transcripts, notes = None, [str(error)]
+    return transcripts, notes
+
+
 def _read_times(
-    session_id: str,
-    cursor: str | None,
-    options: Options,
+    transcripts: list[Path], cursor: str | None
 ) -> tuple[claude_code.Times | None, list[str]]:
     """The subject's times, or None; and notes on them."""
     times: claude_code.Times | None = None
     try:
-        session = claude_code.find_session(session_id, options.sessions_dir)
-        transcripts = claude_code.list_transcripts(session, options.projects_dir)
         times = claude_code.read_times(transcripts, cursor)
         notes = _describe_times(cursor, times)
     except (LookupError, ValueError, OSError) as error:
@@ -184,16 +193,31 @@ def _read_times(
     return times, notes
 
 
-def _read_work(session_id: str, options: Options) -> claude_code.Work:
+def _read_work(transcripts: list[Path]) -> claude_code.Work:
     """What the subject's latest turn left open; nothing if it can't be
     read, as the times then say."""
     try:
-        session = claude_code.find_session(session_id, options.sessions_dir)
-        transcripts = claude_code.list_transcripts(session, options.projects_dir)
         work = claude_code.read_work(transcripts)
-    except LookupError, ValueError, OSError:
-        work = claude_code.Work(step=None, waits_on=())
+    except ValueError, OSError:
+        work = claude_code.Work()
     return work
+
+
+def _read_session(
+    session: str | None, cursor: str | None, has_state: bool, options: Options
+) -> tuple[claude_code.Times | None, claude_code.Work, list[str]]:
+    """The subject's times, or None, and the work its latest turn left open;
+    and notes on them."""
+    transcripts, notes = (
+        _find_transcripts(session, options)
+        if has_state and session is not None
+        else (None, ['no state directory' if not has_state else 'no session file'])
+    )
+    times, time_notes = (
+        _read_times(transcripts, cursor) if transcripts is not None else (None, [])
+    )
+    work = _read_work(transcripts) if transcripts is not None else claude_code.Work()
+    return times, work, [*notes, *time_notes]
 
 
 def _read_context(summarizer: str, options: Options) -> tuple[int | None, list[str]]:
@@ -281,17 +305,7 @@ async def check_subject(
     summarizer = _wait.read_value(state_dir / 'summarizer')
     cursor = _wait.read_value(state_dir / 'cursor')
     watch = _check_watch(state_dir) if has_state else _Watch(None)
-    if not has_state:
-        times, notes = None, ['no state directory']
-    elif session is None:
-        times, notes = None, ['no session file']
-    else:
-        times, notes = _read_times(session, cursor, options)
-    work = (
-        _read_work(session, options)
-        if session is not None
-        else claude_code.Work(step=None, waits_on=())
-    )
+    times, work, notes = _read_session(session, cursor, has_state, options)
     context, context_notes = (
         _read_context(summarizer, options)
         if summarizer is not None and not watch.driven
@@ -383,9 +397,11 @@ def _format_context(status: SubjectStatus) -> str:
 
 
 def _describe_open_step(status: SubjectStatus) -> str | None:
-    waits = len(status.waits_on) or 'nothing'
+    """A note on the step the subject left in progress, with what may wake it
+    to carry on; None if it left none."""
+    waits = '; '.join(status.waits_on) or 'nothing'
     return (
-        f'left in progress: {status.open_step} (waiting on {waits})'
+        f'left in progress: {status.open_step} (waiting on: {waits})'
         if status.open_step is not None
         else None
     )
