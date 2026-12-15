@@ -7,4 +7,5 @@ Conventions and how to write a good issue: **[the shared issue tracker guide](ht
 
 | # | Title | Kind | Status |
 |---|---|---|---|
+| [0002](0002.md) | (reserved) Drive a summarizer with one stateless headless call per wake | RFC | Open |
 | [0001](0001.md) | Keep an orchestrator aware of many agent sessions through a summarizer per session, not turn reports | RFC | Open |
