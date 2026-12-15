@@ -105,6 +105,11 @@ fresh, so it carries none of a session's fixed prompt. The design is
    CLAUDE_CONFIG_DIR=~/.config/supercompactor/claude claude auth login
    ```
 
+   The call drops `CLAUDECODE`, `CLAUDE_CODE_*` and `ANTHROPIC_*` from the
+   environment it inherits, so put its auth or provider settings, such as
+   `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK` or `ANTHROPIC_BASE_URL`,
+   in the `env` of that directory's `settings.json`.
+
    To call another host, or a model API directly, pass a command of your own
    as `--call`, as `supercompactor claude-code drive --help` says.
 2. **Give each subject a state directory** in `STATES`, named `SUBJECT`, with

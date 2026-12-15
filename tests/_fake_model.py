@@ -8,7 +8,8 @@ Each run takes the next reply from ``DIR/replies.json``, a list of objects:
 - ``status``: the exit status (default 0);
 - ``stderr``: what to print on stderr;
 - ``rename``: two paths, the first to be renamed to the second before replying;
-- ``sleep``: seconds to sleep before replying.
+- ``sleep``: seconds to sleep before replying;
+- ``wait_for``: a path to wait for before replying, until it exists.
 
 Past the last reply, it replies ``{"records": []}``. Run N saves its stdin to
 ``DIR/prompt-N.txt``, its arguments to ``DIR/args-N.json``, and when it started
@@ -33,6 +34,8 @@ def main() -> None:
     if 'rename' in reply:
         os.rename(*reply['rename'])
     time.sleep(reply.get('sleep', 0))
+    while 'wait_for' in reply and not Path(reply['wait_for']).exists():
+        time.sleep(0.01)
     (directory / f'times-{number}.json').write_text(json.dumps([started, time.time()]))
     output = reply.get('output', {'records': []})
     print(output if isinstance(output, str) else json.dumps(output))

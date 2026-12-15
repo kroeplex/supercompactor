@@ -6,6 +6,7 @@ import pytest
 import pytest_mock
 import sys
 import yaml
+from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,7 +25,6 @@ from tests._claude_code import write_history
 from tests._claude_code import write_transcript
 from tests._records import make_model_record
 from tests._records import make_record
-from typing import Any
 
 FAKE_MODEL = Path(__file__).parent / '_fake_model.py'
 
@@ -103,12 +103,16 @@ class _Fixture:
         return state
 
 
+_replace_options: Callable[..., _drive.Options] = dataclasses.replace
+"""``dataclasses.replace`` for options, taking overrides of any option's type."""
+
+
 async def _make_fixture(
     tmp_path: Path,
     entries: list[dict[str, object]],
     *,
     cursor: str | None = 'a1',
-    **overrides: Any,
+    **overrides: object,
 ) -> _Fixture:
     """A fixture driving ``alpha``, with options as ``overrides`` change them
     from the defaults, but with no backoff unless they set one."""
@@ -129,7 +133,7 @@ async def _make_fixture(
     )
     fixture = _Fixture(
         driver=_drive.Driver(
-            dataclasses.replace(options, **overrides),
+            _replace_options(options, **overrides),
             _call.write_files(files_dir),
         ),
         store=store,
@@ -612,7 +616,7 @@ async def test_Driver__wake__caps_the_calls_and_shares_them_while_catching_up(
 
 
 async def test_Driver__drive_subject__pauses_calls_already_queued(
-    tmp_path: Path,
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
 ) -> None:
     fixture = await _make_fixture(
         tmp_path,
@@ -622,10 +626,24 @@ async def test_Driver__drive_subject__pauses_calls_already_queued(
         max_backoff_seconds=3600,
     )
     beta = fixture.add_state('beta')
-    fixture.reply({'status': _call.ACCOUNT_STATUS, 'stderr': 'quota', 'sleep': 0.3})
+    gate = tmp_path / 'gate'
+    fixture.reply(
+        {'status': _call.ACCOUNT_STATUS, 'stderr': 'quota', 'wait_for': str(gate)}
+    )
+    blocked = asyncio.Event()
+    acquire = asyncio.Semaphore.acquire
+
+    async def acquire_noting_a_block(self: asyncio.Semaphore) -> bool:
+        if self.locked():
+            blocked.set()
+        return await acquire(self)
+
+    mocker.patch.object(asyncio.Semaphore, 'acquire', acquire_noting_a_block)
     task = asyncio.create_task(fixture.driver.drive_subject(fixture.state))
     await _wait_for(fixture.model / 'prompt-0.txt')
     queued = asyncio.create_task(fixture.driver.handle_window(beta))
+    await blocked.wait()
+    gate.touch()
     await _wait_for(fixture.state / 'driver-error')
     await asyncio.sleep(0.3)
     assert not queued.done()

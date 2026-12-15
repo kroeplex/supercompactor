@@ -18,22 +18,37 @@ def _signal_group(process: asyncio.subprocess.Process, number: int) -> None:
         os.killpg(process.pid, number)
 
 
+def _is_group_alive(process: asyncio.subprocess.Process) -> bool:
+    """Whether the process's group still has a member, so its ID is still
+    the group's and not one reused since."""
+    try:
+        os.killpg(process.pid, 0)
+        alive = True
+    except ProcessLookupError, PermissionError:
+        alive = False
+    return alive
+
+
 async def _stop(process: asyncio.subprocess.Process, group: bool) -> None:
-    """End a process still running, and reap it.
+    """End a process still running, and reap it, even if cancelled meanwhile.
 
     A process leading a group of its own gets ``SIGTERM`` with its group, so it
-    and its children can clean up, then ``SIGKILL`` with the group after
-    :data:`GRACE_SECONDS`, so no child outlives it. Any other gets ``SIGKILL``.
+    and its children can clean up, then ``SIGKILL`` with the group, while it
+    has a member, once the process ends or :data:`GRACE_SECONDS` pass, so no
+    child outlives it. Any other gets ``SIGKILL``.
     """
-    if group:
-        _signal_group(process, signal.SIGTERM)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(process.wait()), GRACE_SECONDS)
-        _signal_group(process, signal.SIGKILL)
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
-    await process.wait()
+    try:
+        if group:
+            _signal_group(process, signal.SIGTERM)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(process.wait()), GRACE_SECONDS)
+    finally:
+        if group and (process.returncode is None or _is_group_alive(process)):
+            _signal_group(process, signal.SIGKILL)
+        elif not group and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        await asyncio.shield(process.wait())
 
 
 @contextlib.asynccontextmanager

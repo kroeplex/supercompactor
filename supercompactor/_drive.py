@@ -470,7 +470,7 @@ async def _hold_lock(state: Path) -> AsyncIterator[bool]:
         os.close(descriptor)
 
 
-async def _finish(coroutine: Coroutine[object, object, None]) -> None:
+async def _finish(subject: str, coroutine: Coroutine[object, object, None]) -> None:
     """Run ``coroutine`` to its end even if the caller is cancelled meanwhile,
     then pass the cancellation on, so the caller ends only once it's done.
 
@@ -486,7 +486,9 @@ async def _finish(coroutine: Coroutine[object, object, None]) -> None:
             cancelled = True
     if cancelled:
         if not task.cancelled() and task.exception() is not None:
-            _LOGGER.error('failed while cancelled', exc_info=task.exception())
+            _LOGGER.error(
+                '%s: failed while cancelled', subject, exc_info=task.exception()
+            )
         raise asyncio.CancelledError
     task.result()
 
@@ -604,7 +606,7 @@ class Driver:
             else []
         )
         end = window.turns.cursor if window.turns.cursor != cursor else None
-        await _finish(self._commit(state, records, end))
+        await _finish(state.name, self._commit(state, records, end))
         return window.backfill
 
     async def handle_window(self, state: Path) -> bool:

@@ -2,9 +2,11 @@ import asyncio
 import json
 import os
 import pytest
+import pytest_mock
 import sys
 from pathlib import Path
 from supercompactor import _call
+from supercompactor import _process
 from tests._records import make_model_record
 
 FAKE_MODEL = Path(__file__).parent / '_fake_model.py'
@@ -75,19 +77,30 @@ async def test_call__times_out() -> None:
         await _call.call(command, '', timeout=0.1)
 
 
-async def test_call__timeout_ends_its_children(tmp_path: Path) -> None:
-    pid_file = tmp_path / 'child.pid'
+async def test_call__timeout_ends_its_children(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    mocker.patch.object(_process, 'GRACE_SECONDS', 0.5)
+    child = (
+        'import os, signal, sys, time\n'
+        'if sys.argv[2] == "ignore":\n'
+        '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+        'open(sys.argv[1], "w").write(str(os.getpid()))\n'
+        'time.sleep(60)\n'
+    )
+    pid_files = [tmp_path / 'child.pid', tmp_path / 'ignoring.pid']
     script = (
         'import subprocess, sys, time\n'
-        'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
-        f'open({str(pid_file)!r}, "w").write(str(child.pid))\n'
+        f'for path, mode in [({str(pid_files[0])!r}, "end"),'
+        f' ({str(pid_files[1])!r}, "ignore")]:\n'
+        f'    subprocess.Popen([sys.executable, "-c", {child!r}, path, mode])\n'
         'time.sleep(60)\n'
     )
     with pytest.raises(_call.CallError, match='timed out'):
         await _call.call([sys.executable, '-c', script], '', timeout=2)
-    child = int(pid_file.read_text())
+    children = [int(path.read_text()) for path in pid_files]
     async with asyncio.timeout(10):
-        while _is_running(child):
+        while any(_is_running(pid) for pid in children):
             await asyncio.sleep(0.05)
 
 
