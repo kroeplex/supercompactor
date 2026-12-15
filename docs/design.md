@@ -197,6 +197,20 @@ without waiting and releasing it. For each:
   `--roll-at` (200k tokens by default, given as `200k`, `1m` or a plain
   number). The text table shows it in thousands, such as `212k`, marked
   `212k roll` when it's due. Neither changes the state.
+- **open step:** the step of the desktop app's task list, kept through its
+  `update_plan` tool, that was in progress when the subject's latest
+  main-thread turn ended: by a final reply, an API error or an interrupt.
+  None while a turn is under way, or if the turn ended with `wrap_up`.
+  **Waits on:** the background tasks the subject started, a `Bash` command run
+  or moved to the background or an asynchronous subagent, until a task
+  notification names it or `TaskStop` stops it; and its scheduled prompts, a
+  one-shot one until its prompt arrives and a recurring one until its last
+  run, the first after it expires, unless `CronDelete` removes it or a
+  snapshot of the scheduled prompts that the app writes at a compaction leaves
+  it out. A `Monitor`, a subagent resumed by `SendMessage`, and prompts or
+  tasks that ended with their process aren't read. A step left in progress
+  with nothing else to wake the subject may mean it stalled; the text
+  output notes the step with what it waits on. Neither changes the state.
 - **state,** the first that applies: `stopped` without a watch; `failing`
   with an error; `behind` when
   the oldest unread turn end is older than `--stale` (15 minutes by default),

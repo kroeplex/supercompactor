@@ -21,7 +21,11 @@ driver's; ``failing`` when the driver's last attempt failed; ``behind`` when a
 turn that ended more than a threshold ago is unread; ``unknown`` when the files
 or the transcripts to tell are missing; and ``ok``.
 
-Apart from its state, a summarizer session is due to roll to a fresh session
+Apart from its state, a subject's latest turn can leave a task-list step in
+progress, with what it waits on to wake it: a step left in progress with
+nothing else to wake it is a subject that may have stalled.
+
+A summarizer session is due to roll to a fresh session
 once its own context reaches a cap, since every request re-reads that context.
 A driven subject has no session to roll.
 """
@@ -103,6 +107,14 @@ class SubjectStatus:
     """For a driven subject, the driver's last failure and its time, while
     it's failing."""
 
+    open_step: str | None = None
+    """The task-list step in progress when the subject's latest turn ended;
+    None if none was, a turn is under way, or it can't be read."""
+
+    waits_on: tuple[str, ...] = ()
+    """The background tasks and scheduled prompts the subject started and
+    hasn't heard back from."""
+
 
 def _is_alive(pid: int) -> bool:
     """Whether process ``pid`` exists, even if it's another user's."""
@@ -155,21 +167,57 @@ def _describe_times(cursor: str | None, times: claude_code.Times) -> list[str]:
     return notes
 
 
+def _find_transcripts(
+    session_id: str, options: Options
+) -> tuple[list[Path] | None, list[str]]:
+    """The subject's transcripts, or None; and why not."""
+    try:
+        session = claude_code.find_session(session_id, options.sessions_dir)
+        transcripts = claude_code.list_transcripts(session, options.projects_dir)
+        notes: list[str] = []
+    except (LookupError, ValueError, OSError) as error:
+        transcripts, notes = None, [str(error)]
+    return transcripts, notes
+
+
 def _read_times(
-    session_id: str,
-    cursor: str | None,
-    options: Options,
+    transcripts: list[Path], cursor: str | None
 ) -> tuple[claude_code.Times | None, list[str]]:
     """The subject's times, or None; and notes on them."""
     times: claude_code.Times | None = None
     try:
-        session = claude_code.find_session(session_id, options.sessions_dir)
-        transcripts = claude_code.list_transcripts(session, options.projects_dir)
         times = claude_code.read_times(transcripts, cursor)
         notes = _describe_times(cursor, times)
     except (LookupError, ValueError, OSError) as error:
         notes = [str(error)]
     return times, notes
+
+
+def _read_work(transcripts: list[Path]) -> claude_code.Work:
+    """What the subject's latest turn left open; nothing if it can't be
+    read, as the times then say."""
+    try:
+        work = claude_code.read_work(transcripts)
+    except ValueError, OSError:
+        work = claude_code.Work()
+    return work
+
+
+def _read_session(
+    session: str | None, cursor: str | None, has_state: bool, options: Options
+) -> tuple[claude_code.Times | None, claude_code.Work, list[str]]:
+    """The subject's times, or None, and the work its latest turn left open;
+    and notes on them."""
+    transcripts, notes = (
+        _find_transcripts(session, options)
+        if has_state and session is not None
+        else (None, ['no state directory' if not has_state else 'no session file'])
+    )
+    times, time_notes = (
+        _read_times(transcripts, cursor) if transcripts is not None else (None, [])
+    )
+    work = _read_work(transcripts) if transcripts is not None else claude_code.Work()
+    return times, work, [*notes, *time_notes]
 
 
 def _read_context(summarizer: str, options: Options) -> tuple[int | None, list[str]]:
@@ -257,12 +305,7 @@ async def check_subject(
     summarizer = _wait.read_value(state_dir / 'summarizer')
     cursor = _wait.read_value(state_dir / 'cursor')
     watch = _check_watch(state_dir) if has_state else _Watch(None)
-    if not has_state:
-        times, notes = None, ['no state directory']
-    elif session is None:
-        times, notes = None, ['no session file']
-    else:
-        times, notes = _read_times(session, cursor, options)
+    times, work, notes = _read_session(session, cursor, has_state, options)
     context, context_notes = (
         _read_context(summarizer, options)
         if summarizer is not None and not watch.driven
@@ -283,6 +326,8 @@ async def check_subject(
         note='; '.join([*notes, *context_notes]) or None,
         driven=watch.driven,
         error=watch.error,
+        open_step=work.step,
+        waits_on=work.waits_on,
     )
 
 
@@ -337,6 +382,8 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'note': status.note,
             'driven': status.driven,
             'error': status.error,
+            'open_step': status.open_step,
+            'waits_on': list(status.waits_on),
         }
         for status in statuses
     ]
@@ -347,6 +394,17 @@ def _format_context(status: SubjectStatus) -> str:
     when it's due to."""
     size = f'{status.context // 1000}k' if status.context is not None else '-'
     return f'{size} roll' if status.roll else size
+
+
+def _describe_open_step(status: SubjectStatus) -> str | None:
+    """A note on the step the subject left in progress, with what may wake it
+    to carry on; None if it left none."""
+    waits = '; '.join(status.waits_on) or 'nothing'
+    return (
+        f'left in progress: {status.open_step} (waiting on: {waits})'
+        if status.open_step is not None
+        else None
+    )
 
 
 def render_text(statuses: Sequence[SubjectStatus]) -> str:
@@ -389,7 +447,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
     notes = [
         f'{status.subject}: {note}'
         for status in statuses
-        for note in (status.error, status.note)
+        for note in (status.error, status.note, _describe_open_step(status))
         if note
     ]
     return '\n'.join([*lines, *([''] if notes else []), *notes]) + '\n'

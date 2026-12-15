@@ -25,6 +25,8 @@ from ._turns import read_context
 from ._turns import read_recent
 from ._turns import read_times
 from ._turns import read_turns
+from ._work import Work
+from ._work import read_work
 
 __all__ = [
     'CLAUDE',
@@ -37,6 +39,7 @@ __all__ = [
     'Stamp',
     'Times',
     'Turns',
+    'Work',
     'check_id',
     'find_config_dir',
     'find_projects_dir',
@@ -50,6 +53,7 @@ __all__ = [
     'read_recent',
     'read_times',
     'read_turns',
+    'read_work',
     'run_claude',
     'to_reply',
 ]
