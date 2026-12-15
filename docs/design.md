@@ -18,7 +18,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | `status` | Optional string. |
 | `links` | Optional list of strings. |
 | `continues`, `related` | Optional slug, and list of slugs. |
-| `source` | Optional: `transcript`, and optionally `first` and `last`. |
+| `source` | Optional: `transcript`, and optionally `first` and `last`; from `drive`, also `after` and `end`, its window's cursors. |
 | `as_of` | Optional, a time like `time` and not after it. |
 | `backfill` | Optional, `true` for a record written while catching up. |
 | `proposed_type` | Optional, on a `summary` only, and not an existing type. |
@@ -148,6 +148,13 @@ are listed last, apart, with their type, since they may be stale.
   - Prompts, replies and subagents' results are cut to 4,000 characters, and
     other tool inputs and results to 300.
   - The cursor is the last message ID read.
+  - **The recent past,** for a read without a cursor, is the current
+    transcript from its start or just after a turn end, the earliest from
+    which the rest fits in a size limit, header included. When none fits, it
+    starts after the latest turn end that leaves something to print.
+  - A read also lists each message it printed with a timestamp: that
+    timestamp, its transcript and its ID, for `drive` to resolve a record's
+    `last`.
 - **Context** is how large a session's context was at its latest main-thread
   model request: the `input_tokens`, `cache_creation_input_tokens` and
   `cache_read_input_tokens` in the `usage` of the last main-thread reply that
@@ -164,13 +171,17 @@ subject, with its subject's session ID (`session`), its own session ID
 (`summarizer`), its cursor (`cursor`) and its botwatch state file
 (`state.yaml`). It shows the subjects with a state directory, so moving a
 retired summarizer's directory out of `--states` drops it, and with `--all`
-the store's other subjects too, reading them concurrently. For each:
+the store's other subjects too, reading them concurrently. A subject is
+**driven** when its state directory has a `driver.yaml` or a process holds the
+driver's lock, `STATE/driver`, which `status` tests by taking a shared lock
+without waiting and releasing it. For each:
 
 - **watching:** whether a botwatch run on this machine holds the lock on the
   state file: from botwatch 0.12, the lock's sidecar, `state.yaml.lock`, names
   the host and process ID of the run holding it, and is cleared on release. A
   missing or cleared sidecar, or one naming another host or a process that has
-  ended, isn't a watch. A sidecar that can't be read fails the command.
+  ended, isn't a watch. A sidecar that can't be read fails the command. For a
+  driven subject, it's whether a process holds the driver's lock.
 - **last turn end:** the latest main-thread turn end in the subject's
   transcripts; **cursor at,** when the message in `cursor` was written; and
   **oldest unread,** the oldest of the main-thread turn ends after it, in the
@@ -178,14 +189,16 @@ the store's other subjects too, reading them concurrently. For each:
   message's first copy on, a replayed one counted once. Each transcript is read
   once, parsing only the lines that could be a turn end or the cursor message.
 - **last record:** when the summarizer last wrote a record.
+- **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
-  `summarizer`, as the adapter reads it; none, with a note, when it can't be
+  `summarizer`, as the adapter reads it, unless the subject is driven; none, with a note, when it can't be
   read. Every request re-reads that context, so a summarizer is due to **roll**
   to a fresh session once it reaches `--roll-at` (200k tokens by default,
   given as `200k`, `1m` or a plain number). The text table shows it in
   thousands, such as `212k`, marked `212k roll` when it's due. Neither changes
   the state.
-- **state,** the first that applies: `stopped` without a watch; `behind` when
+- **state,** the first that applies: `stopped` without a watch; `failing`
+  with an error; `behind` when
   the oldest unread turn end is older than `--stale` (15 minutes by default),
   or, with no cursor or one that isn't found, the last turn end is; `unknown`
   when the files or transcripts to tell are missing; and `ok`, which includes a
@@ -230,6 +243,102 @@ printing events for a routine stretch:
 The summarizer saves the cursor only while `wait` isn't running, so the two
 don't write it at once.
 
+## Driving
+
+`supercompactor claude-code drive` (`supercompactor._drive`) summarizes
+subjects without a summarizer session, as [0002](issues/0002.md) proposes. One
+process drives each state directory in `--states` that holds a `driver.yaml`,
+in a task of its own:
+
+- **Config:** `driver.yaml` holds `audience`, a map from each label to a hint,
+  and optionally `skip`, a regex as for `wait --skip`; other keys are refused.
+  The subject is the directory's name, and its session is in `session`. Both
+  are read again on every wake.
+- **Tasks:** every minute (`--rescan`), a directory with a config gets a task
+  unless it has one, has a `summarizer` file, or its task stopped for being
+  replaced; a task whose directory or config has gone is cancelled, killing
+  its botwatch run. A task that ends with an error is logged, and the next
+  rescan starts another.
+- **One writer:** a task holds an `flock` on `STATE/driver`, taken without
+  waiting. A directory another process holds is skipped, and each reason for
+  skipping one is logged once.
+- **A wake** reads windows until one doesn't say there's more. Each reads the
+  subject's records first: if the latest one's `source.after` equals
+  `STATE/cursor` and its `source.end` is set and differs, its window was
+  appended but its cursor wasn't saved, so the cursor becomes `end` and the
+  wake reads on, without a call. Otherwise it reads the turns after the cursor
+  as `turns` does, up to `--max-chars` (100,000 by default), or the recent past
+  without a cursor `turns` finds, writing that window's first timestamp to
+  `STATE/start` if there's none. A window that prints nothing makes no call.
+  The batch is appended, then the cursor saved, together, even if the task is
+  cancelled meanwhile.
+- **The wait** follows a wake, as `wait` runs it, with the config's `skip`
+  and, after the first, `--ack` the last `seq` printed. The task writes
+  `watch.yaml` on the session's current transcript when it's missing, in the
+  brief's form, and again on the one a stale wait names. A wait that exits 143
+  stops the task until the process restarts.
+- **Failure:** a failed wake, or a wait that fails otherwise, writes the error
+  and its time to `STATE/driver-error`, on one line, and retries after a delay
+  doubling from 30 seconds up to an hour. A wake that succeeds removes the
+  file. A failed call that's the account's also pauses every task's next call
+  by the same doubling, until a call succeeds.
+- **Retirement:** each write, the lock file's included, first checks that the
+  directory is still there, and a task whose directory has gone ends.
+
+### The model call
+
+The call is `--call`, a command split as a shell would but run without one.
+`{instructions}` and `{schema}` in an argument become the paths of the
+packaged instructions (`supercompactor/instructions.md`) and the output's JSON
+schema, written to a temporary directory for the process's life. It gets the
+prompt on stdin and prints `{"records": [...]}`, optionally with `usage`, of
+`input`, `cache_read`, `cache_write` and `output` tokens; other keys, there
+or in `usage`, are ignored. An exit other than 0, output that isn't that, or a run past
+`--call-timeout` (10 minutes by default) is a failure, and an exit of 75 says
+it's the account's. At most `--concurrency` calls (4 by default) run at once,
+taken in the order tasks ask, so a catch-up takes turns with the other
+subjects. Each call's window, record count, time and usage go to stderr and a
+line of `STATE/usage.jsonl`.
+
+The default call is `supercompactor claude-code call`, which runs `claude -p`
+with no tools, MCP servers or slash commands, the instructions as the whole
+system prompt and the schema's text as `--json-schema`, in an empty temporary
+working directory, under `CLAUDE_CONFIG_DIR` set to `--config-dir`, or
+`$SUPERCOMPACTOR_CLAUDE_CONFIG_DIR`, or `supercompactor/claude` in the user's
+config directory. It takes the output from the result envelope's
+`structured_output`, or else its result text as JSON, and maps the envelope's
+usage onto the contract's. An error whose text names authentication, OAuth, a
+login, an API key, a quota, a usage or rate limit, a credit balance or an overload,
+or status 401, 403, 429 or 529, exits 75.
+
+### The prompt and the batch
+
+The prompt holds the subject, the audience labels with their hints, whether
+the window is live or backfill, each open or waiting topic's latest record in
+full but for `subject` and `source`, the slugs and titles of the 20 most
+recently dormant topics, and the window as one JSON string. A live window
+also lists the open or waiting topics whose latest record is backfilled, to
+re-assert those still current.
+
+Each record the model returns has `type`, `topic`, `title`, `text`,
+`audience` and `last`, and optionally `links`, `continues`, `related`,
+`status`, `proposed_type`, `action`, `blocking` and `refused`; any other field
+fails the batch. The driver sets the rest:
+
+- **`subject`** is the directory's name, **`time`** now, and **`backfill`**
+  whether the read said there's more.
+- **`source`:** `last` has to equal a timestamp the window printed, and
+  resolves to the last message with it. `source` names that message's
+  transcript and ID, the first message the window printed from the same
+  transcript, and the window's cursors, `after` (left out for a read without
+  one) and `end`.
+- **`as_of`,** on a backfill record only, is `last`'s time, or now if that's
+  later.
+- **`audience`** has to be one of the configured labels.
+
+Any record that fails these, or `Record`'s own validation, fails the whole
+batch, and nothing is appended.
+
 ## The command
 
 `supercompactor` (`supercompactor._cli`):
@@ -243,10 +352,14 @@ don't write it at once.
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
+| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
+| `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states
 from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the
 file system couldn't do what was asked; `claude-code wait` otherwise exits as
-botwatch did, or 75 for a stale config.
+botwatch did, or 75 for a stale config. `claude-code drive` runs until a
+signal (`SIGINT` or `SIGTERM`) stops it, ending its tasks and their child
+processes.

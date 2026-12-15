@@ -37,6 +37,20 @@ _HARNESS_TEXT = re.compile(r'<system-reminder>.*?</system-reminder>', re.DOTALL)
 
 
 @dataclass(frozen=True)
+class Stamp:
+    """A message that a read printed, by the timestamp its first line starts with."""
+
+    time: str
+    """The timestamp as the transcript holds it and the line prints it."""
+
+    transcript: str
+    """The ID of the transcript holding the message."""
+
+    uuid: str
+    """The message's ID."""
+
+
+@dataclass(frozen=True)
 class Turns:
     lines: list[str]
     cursor: str | None
@@ -44,6 +58,9 @@ class Turns:
 
     more: bool = False
     """The read stopped at ``max_chars``, with more to come."""
+
+    stamps: list[Stamp] = field(default_factory=list)
+    """The printed messages with a timestamp, in the order of ``lines``."""
 
 
 @dataclass
@@ -136,6 +153,7 @@ def _describe_reply(reader: _Reader, content: object) -> Iterator[str]:
 
 
 def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
+    """A message's lines, the first starting with its timestamp if it has one."""
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
     attachment = entry.get('attachment')
@@ -235,25 +253,30 @@ def _ends_turn(entry: dict[str, object]) -> bool:
     )
 
 
+def _measure(lines: list[str]) -> int:
+    """How many characters lines take printed, newlines included."""
+    return sum(len(line) + 1 for line in lines)
+
+
 @dataclass
 class _Window:
     """The messages a read keeps, up to ``max_chars`` of output."""
 
     max_chars: int | None
     lines: list[str] = field(default_factory=list)
+    stamps: list[Stamp] = field(default_factory=list)
     cursor: str | None = None
     full: bool = False
     _chars: int = 0
     _transcript: str | None = None
-    _turn_end: tuple[int, str] | None = None
-    """Where the lines stood after the last turn end, and its message."""
+    _turn_end: tuple[int, int, str] | None = None
+    """Where the lines and stamps stood after the last turn end, and its message."""
 
     def add(
         self,
         transcript: str,
-        uuid: str,
+        entry: dict[str, object],
         lines: list[str],
-        ends_turn: bool,
     ) -> bool:
         """Keep a message's lines; or, if they don't fit, end the window.
 
@@ -264,13 +287,10 @@ class _Window:
         Returns:
             Whether the message was kept.
         """
-        header = (
-            [f'--- transcript {transcript} ---']
-            if lines and transcript != self._transcript
-            else []
-        )
-        new = [*header, *lines]
-        size = sum(len(line) + 1 for line in new)
+        uuid = str(entry.get('uuid'))
+        timestamp = entry.get('timestamp')
+        new = [*self._make_header(transcript, lines), *lines]
+        size = _measure(new)
         fits = (
             self.max_chars is None
             or not self.lines
@@ -278,16 +298,36 @@ class _Window:
         )
         if fits:
             self.lines.extend(new)
+            if lines and isinstance(timestamp, str):
+                self.stamps.append(Stamp(timestamp, transcript, uuid))
             self._chars += size
             self.cursor = uuid
             self._transcript = transcript if lines else self._transcript
-            self._turn_end = (len(self.lines), uuid) if ends_turn else self._turn_end
+            if _ends_turn(entry):
+                self._turn_end = (len(self.lines), len(self.stamps), uuid)
         else:
             self.full = True
             if self._turn_end is not None:
-                cut, self.cursor = self._turn_end
+                cut, stamps, self.cursor = self._turn_end
                 del self.lines[cut:]
+                del self.stamps[stamps:]
         return fits
+
+    def _make_header(self, transcript: str, lines: list[str]) -> list[str]:
+        """The line naming a transcript, before the first lines from it."""
+        return (
+            [f'--- transcript {transcript} ---']
+            if lines and transcript != self._transcript
+            else []
+        )
+
+    def to_turns(self, after: str | None) -> Turns:
+        return Turns(
+            lines=self.lines,
+            cursor=self.cursor or after,
+            more=self.full,
+            stamps=self.stamps,
+        )
 
 
 def read_turns(
@@ -325,10 +365,48 @@ def read_turns(
     for transcript, entry, unread in _read_after(scope, after):
         lines = _describe(reader, entry)
         if unread and _is_in_range(entry, since, until):
-            uuid = str(entry.get('uuid'))
-            if not window.add(transcript, uuid, lines, _ends_turn(entry)):
+            if not window.add(transcript, entry, lines):
                 break
-    return Turns(lines=window.lines, cursor=window.cursor or after, more=window.full)
+    return window.to_turns(after)
+
+
+def _find_recent_start(
+    messages: Sequence[tuple[str, dict[str, object], list[str]]],
+    max_chars: int,
+) -> int:
+    """Where the recent past starts among one transcript's messages: the
+    earliest start, or message after a turn end, from which the rest fits in
+    ``max_chars`` printed; or failing that, the latest that leaves something to
+    print."""
+    sizes = [_measure(lines) for _, _, lines in messages]
+    header = _measure([f'--- transcript {messages[0][0]} ---']) if messages else 0
+    starts = [0] + [
+        i + 1 for i, (_, entry, _) in enumerate(messages) if _ends_turn(entry)
+    ]
+    printing = [start for start in starts if any(sizes[start:])]
+    fitting = [start for start in printing if header + sum(sizes[start:]) <= max_chars]
+    return min(fitting, default=max(printing, default=0))
+
+
+def read_recent(transcripts: Sequence[Path], max_chars: int) -> Turns:
+    """The recent past of a session's current transcript, for a read without a
+    cursor: up to its last ``max_chars`` characters, starting at a turn end.
+
+    It starts at the transcript's start or just after a turn end, the earliest
+    from which the rest fits in ``max_chars`` printed. When none fits, it starts after
+    the latest turn end that leaves something to print, and so can pass
+    ``max_chars``. A replayed message is read once, as in :func:`read_turns`.
+    """
+    reader = _Reader()
+    messages = [
+        (transcript, entry, _describe(reader, entry))
+        for transcript, entry, unread in _read_after(transcripts[-1:], None)
+        if unread
+    ]
+    window = _Window(None)
+    for transcript, entry, lines in messages[_find_recent_start(messages, max_chars) :]:
+        window.add(transcript, entry, lines)
+    return window.to_turns(None)
 
 
 def _has_words(content: object) -> bool:

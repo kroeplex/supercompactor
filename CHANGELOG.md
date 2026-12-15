@@ -23,3 +23,8 @@ Summarizers need botwatch 0.12 or later: `supercompactor status` sees a watch
 by the lock botwatch holds on its state file from 0.12, so a summarizer waiting
 with an older botwatch reads as `stopped`. Upgrade botwatch before starting a
 keeper, or it has each such summarizer start a second watch.
+
+The summarizer brief's Records and Rules sections move to
+`supercompactor/instructions.md`, which `docs/summarizer.md` links to by a
+relative path. A summarizer given a copy of the brief, rather than its path in
+a checkout, needs that file at the same relative path.

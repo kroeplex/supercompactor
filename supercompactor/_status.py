@@ -10,21 +10,30 @@ subject, under one directory for all of them:
   ``state.yaml.lock``, names the host and process ID of the run holding it
   (botwatch 0.12 or later).
 
-A subject's state is the first of these that applies: ``stopped`` when no run
-on this machine holds the lock; ``behind`` when a turn that ended more than a
-threshold ago is unread; ``unknown`` when the files or the transcripts to tell
-are missing; and ``ok``.
+A subject that ``drive`` summarizes has a ``driver.yaml`` instead of a
+``summarizer``, and while a driver runs it, the driver holds an ``flock`` on
+``driver``. The driver's last failure, while it's failing, is in
+``driver-error``.
 
-Apart from its state, a summarizer is due to roll to a fresh session once its
-own context reaches a cap, since every request re-reads that context.
+A subject's state is the first of these that applies: ``stopped`` when no run
+on this machine holds the lock, or for a driven subject, no process holds the
+driver's; ``failing`` when the driver's last attempt failed; ``behind`` when a
+turn that ended more than a threshold ago is unread; ``unknown`` when the files
+or the transcripts to tell are missing; and ``ok``.
+
+Apart from its state, a summarizer session is due to roll to a fresh session
+once its own context reaches a cap, since every request re-reads that context.
+A driven subject has no session to roll.
 """
 
 import asyncio
 import os
 import socket
+from . import _drive
 from . import _git_store
 from . import _record
 from . import _store
+from . import _wait
 from . import claude_code
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -33,7 +42,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
-State = Literal['stopped', 'behind', 'unknown', 'ok']
+State = Literal['stopped', 'failing', 'behind', 'unknown', 'ok']
 
 _LOCK_NAME = 'state.yaml.lock'
 """The lock sidecar of the botwatch state file ``state.yaml``."""
@@ -59,8 +68,9 @@ class SubjectStatus:
     subject: str
     state: State
     watching: bool | None
-    """Whether a botwatch run holds the lock on the summarizer's state file;
-    None without a state directory."""
+    """Whether a botwatch run holds the lock on the summarizer's state file,
+    or for a driven subject, a process holds the driver's lock; None without a
+    state directory."""
 
     session: str | None
     summarizer: str | None
@@ -84,6 +94,14 @@ class SubjectStatus:
 
     note: str | None = None
     """Why something is unknown, or what the state was judged without."""
+
+    driven: bool = False
+    """Whether ``drive`` summarizes the subject: it has a ``driver.yaml``, or a
+    driver still holds its lock."""
+
+    error: str | None = None
+    """For a driven subject, the driver's last failure and its time, while
+    it's failing."""
 
 
 def _is_alive(pid: int) -> bool:
@@ -112,14 +130,6 @@ def is_watching(state_dir: Path) -> bool:
         holder = ''
     host, _, pid = holder.strip().rpartition(' ')
     return host == socket.gethostname() and pid.isdigit() and _is_alive(int(pid))
-
-
-def _read_value(path: Path) -> str | None:
-    try:
-        value = path.read_text(encoding='utf-8').strip() or None
-    except FileNotFoundError:
-        value = None
-    return value
 
 
 async def _find_last_record(
@@ -184,12 +194,16 @@ def judge(
     watching: bool | None,
     times: claude_code.Times | None,
     options: Options,
+    *,
+    failing: bool = False,
 ) -> State:
-    """A subject's state, the first that applies of ``stopped``, ``behind``,
-    ``unknown`` and ``ok``."""
+    """A subject's state, the first that applies of ``stopped``, ``failing``,
+    ``behind``, ``unknown`` and ``ok``."""
     pending = _find_pending(times) if times is not None else None
     if watching is False:
         state: State = 'stopped'
+    elif failing:
+        state = 'failing'
     elif pending is not None and options.now - pending > options.stale:
         state = 'behind'
     elif times is None:
@@ -197,6 +211,38 @@ def judge(
     else:
         state = 'ok'
     return state
+
+
+@dataclass(frozen=True)
+class _Watch:
+    """What keeps a subject's records current, as far as status tells."""
+
+    watching: bool | None
+    """Whether a botwatch run or, for a driven subject, a driver holds its
+    lock; None without a state directory."""
+
+    driven: bool = False
+    error: str | None = None
+    """A driven subject's last failure."""
+
+
+def _check_watch(state_dir: Path) -> _Watch:
+    """Whether a subject with a state directory is driven, and its watch.
+
+    Raises:
+        OSError: A lock file exists but can't be read.
+    """
+    driving = _drive.is_driving(state_dir)
+    driven = driving or (state_dir / _drive.CONFIG_NAME).is_file()
+    return (
+        _Watch(
+            watching=driving,
+            driven=True,
+            error=_wait.read_value(state_dir / _drive.ERROR_NAME),
+        )
+        if driven
+        else _Watch(watching=is_watching(state_dir))
+    )
 
 
 async def check_subject(
@@ -207,9 +253,10 @@ async def check_subject(
 ) -> SubjectStatus:
     """One subject's status."""
     has_state = state_dir.is_dir()
-    session = _read_value(state_dir / 'session')
-    summarizer = _read_value(state_dir / 'summarizer')
-    cursor = _read_value(state_dir / 'cursor')
+    session = _wait.read_value(state_dir / 'session')
+    summarizer = _wait.read_value(state_dir / 'summarizer')
+    cursor = _wait.read_value(state_dir / 'cursor')
+    watch = _check_watch(state_dir) if has_state else _Watch(None)
     if not has_state:
         times, notes = None, ['no state directory']
     elif session is None:
@@ -217,13 +264,14 @@ async def check_subject(
     else:
         times, notes = _read_times(session, cursor, options)
     context, context_notes = (
-        _read_context(summarizer, options) if summarizer is not None else (None, [])
+        _read_context(summarizer, options)
+        if summarizer is not None and not watch.driven
+        else (None, [])
     )
-    watching = is_watching(state_dir) if has_state else None
     return SubjectStatus(
         subject=subject,
-        state=judge(watching, times, options),
-        watching=watching,
+        state=judge(watch.watching, times, options, failing=watch.error is not None),
+        watching=watch.watching,
         session=session,
         summarizer=summarizer,
         last_turn_end=times.last_turn_end if times else None,
@@ -233,6 +281,8 @@ async def check_subject(
         context=context,
         roll=context is not None and context >= options.roll_at,
         note='; '.join([*notes, *context_notes]) or None,
+        driven=watch.driven,
+        error=watch.error,
     )
 
 
@@ -285,6 +335,8 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'context': status.context,
             'roll': status.roll,
             'note': status.note,
+            'driven': status.driven,
+            'error': status.error,
         }
         for status in statuses
     ]
@@ -302,6 +354,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
     header = (
         'subject',
         'state',
+        'driven',
         'watching',
         'last turn end',
         'cursor at',
@@ -313,6 +366,7 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
         (
             status.subject,
             status.state,
+            'yes' if status.driven else 'no',
             {True: 'yes', False: 'no', None: '?'}[status.watching],
             *(
                 time.strftime('%m-%d %H:%MZ') if time else '-'
@@ -332,5 +386,10 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
         '  '.join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
         for row in rows
     ]
-    notes = [f'{status.subject}: {status.note}' for status in statuses if status.note]
+    notes = [
+        f'{status.subject}: {note}'
+        for status in statuses
+        for note in (status.error, status.note)
+        if note
+    ]
     return '\n'.join([*lines, *([''] if notes else []), *notes]) + '\n'

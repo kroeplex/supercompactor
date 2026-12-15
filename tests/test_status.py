@@ -1,9 +1,13 @@
 import asyncio
+import contextlib
+import fcntl
 import os
 import pytest
 import pytest_mock
 import socket
 import subprocess
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -30,6 +34,9 @@ _CONTEXT = 212_345
 _A2_ENDED = datetime(2026, 12, 1, 12, 40, tzinfo=UTC)
 """When the fixture session's last turn, ``a2``, ended."""
 
+_ERROR = '2026-12-01T12:50:00Z the call exited 1'
+"""A driven subject's last failure."""
+
 
 def _turn(uuid: str, timestamp: str) -> list[dict[str, object]]:
     return [
@@ -51,6 +58,14 @@ def _write_state(
     for name, value in files.items():
         (state_dir / name).write_text(f'{value}\n')
     return state_dir
+
+
+@contextlib.contextmanager
+def _hold_driver_lock(state_dir: Path) -> Iterator[None]:
+    """Hold the lock a driver holds on ``state_dir``."""
+    with open(state_dir / 'driver', 'w', encoding='utf-8') as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
 
 
 def _write_subject(
@@ -174,6 +189,19 @@ def test_judge(
 
 
 @pytest.mark.parametrize(
+    ('watching', 'state'),
+    [
+        pytest.param(True, 'failing', id='failing'),
+        pytest.param(False, 'stopped', id='stopped'),
+    ],
+)
+def test_judge__failing(watching: bool, state: str) -> None:
+    options = _status.Options(stale=_STALE, roll_at=_ROLL_AT, now=_NOW)
+    times = _times(timedelta(hours=1))
+    assert _status.judge(watching, times, options, failing=True) == state
+
+
+@pytest.mark.parametrize(
     ('cursor', 'watching', 'state'),
     [
         pytest.param('a2', True, 'ok', id='caught-up'),
@@ -208,6 +236,54 @@ async def test_check_subject(
     assert status.last_record == datetime(2026, 12, 1, 12, tzinfo=UTC)
     assert (status.context, status.roll) == (_CONTEXT, True)
     assert status.note is None
+
+
+@dataclass(frozen=True)
+class _DrivenCase:
+    config: bool
+    """Whether the state directory has a ``driver.yaml``."""
+
+    held: bool
+    """Whether a driver holds its lock."""
+
+    error: bool
+    """Whether it has a ``driver-error``."""
+
+    state: str
+    driven: bool
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(_DrivenCase(True, True, False, 'ok', True), id='ok'),
+        pytest.param(_DrivenCase(True, True, True, 'failing', True), id='failing'),
+        pytest.param(_DrivenCase(True, False, True, 'stopped', True), id='stopped'),
+        pytest.param(_DrivenCase(False, True, False, 'ok', True), id='moving-back'),
+        pytest.param(_DrivenCase(False, False, True, 'ok', False), id='moved-back'),
+    ],
+)
+async def test_check_subject__driven(
+    tmp_path: Path, options: _status.Options, case: _DrivenCase
+) -> None:
+    """A driven subject, with a botwatch watch whatever the driver's lock, and a
+    summarizer file whose context isn't read."""
+    files = {'session': 'local_1', 'summarizer': 'local_9', 'cursor': 'a2'}
+    if case.config:
+        files['driver.yaml'] = 'audience: {team: Work}'
+    if case.error:
+        files['driver-error'] = _ERROR
+    store = await GitStore.init(tmp_path / 'store')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', watching=True, **files)
+    (state_dir / 'driver').write_text('')
+    with _hold_driver_lock(state_dir) if case.held else contextlib.nullcontext():
+        status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert (status.state, status.driven) == (case.state, case.driven)
+    assert status.watching is (case.held if case.driven else True)
+    assert status.error == (_ERROR if case.driven and case.error else None)
+    assert (status.context, status.roll) == (
+        (None, False) if case.driven else (_CONTEXT, True)
+    )
 
 
 @pytest.mark.parametrize(
@@ -404,7 +480,17 @@ async def fixture_statuses(
         summarizer='local_9',
         cursor='a1',
     )
-    return await _status.check(store, states, options, all_subjects=True)
+    gamma = _write_state(
+        states,
+        'gamma',
+        watching=False,
+        session='local_1',
+        cursor='a2',
+        **{'driver.yaml': 'audience: {team: Work}', 'driver-error': _ERROR},
+    )
+    with _hold_driver_lock(gamma):
+        statuses = await _status.check(store, states, options, all_subjects=True)
+    return statuses
 
 
 def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
@@ -422,6 +508,8 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'context': _CONTEXT,
             'roll': True,
             'note': None,
+            'driven': False,
+            'error': None,
         },
         {
             'subject': 'beta',
@@ -436,18 +524,39 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'context': None,
             'roll': False,
             'note': 'no state directory',
+            'driven': False,
+            'error': None,
+        },
+        {
+            'subject': 'gamma',
+            'state': 'failing',
+            'watching': True,
+            'session': 'local_1',
+            'summarizer': None,
+            'last_turn_end': '2026-12-01T12:40:00Z',
+            'cursor_at': '2026-12-01T12:40:00Z',
+            'oldest_unread': None,
+            'last_record': None,
+            'context': None,
+            'roll': False,
+            'note': None,
+            'driven': True,
+            'error': _ERROR,
         },
     ]
 
 
 def test_render_text(statuses: list[_status.SubjectStatus]) -> None:
     assert _status.render_text(statuses) == (
-        'subject  state    watching  last turn end  cursor at     oldest unread'
-        '  last record   context\n'
-        'alpha    stopped  no        12-01 12:40Z   12-01 12:00Z  12-01 12:40Z '
-        '  -             212k roll\n'
-        'beta     unknown  ?         -              -             -            '
-        '  12-01 12:00Z  -\n'
+        'subject  state    driven  watching  last turn end  cursor at'
+        '     oldest unread  last record   context\n'
+        'alpha    stopped  no      no        12-01 12:40Z   12-01 12:00Z'
+        '  12-01 12:40Z   -             212k roll\n'
+        'beta     unknown  no      ?         -              -           '
+        '  -              12-01 12:00Z  -\n'
+        'gamma    failing  yes     yes       12-01 12:40Z   12-01 12:40Z'
+        '  -              -             -\n'
         '\n'
         'beta: no state directory\n'
+        f'gamma: {_ERROR}\n'
     )

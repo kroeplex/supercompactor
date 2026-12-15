@@ -3,12 +3,16 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 import pydantic
-import pydantic_core
 import re
+import shlex
+import signal
 import sys
 from . import __version__
+from . import _call
+from . import _drive
 from . import _git_store
 from . import _record
 from . import _snapshot
@@ -36,6 +40,20 @@ _TOKEN_UNITS = {'': 1, 'k': 1000, 'm': 1_000_000}
 
 _ROLL_AT = 200_000
 """The default context, in tokens, at which a summarizer is due to roll."""
+
+_DEFAULT_CALL = (
+    sys.executable,
+    '-m',
+    'supercompactor',
+    'claude-code',
+    'call',
+    '--instructions',
+    '{instructions}',
+    '--schema',
+    '{schema}',
+)
+"""``drive``'s default model call: Claude Code in print mode, through
+``claude-code call``."""
 
 _USAGE_ERROR = 2
 """The exit status for a bad command line or input."""
@@ -76,21 +94,10 @@ def _parse_records(stdin: TextIO, subject: str | None) -> list[_record.Record]:
                         raise ValueError(f'subject is not {subject!r}')
                 records.append(_record.Record.model_validate(data))
             except pydantic.ValidationError as error:
-                _fail(f'line {number}: {_describe_errors(error)}')
+                _fail(f'line {number}: {_record.describe_errors(error)}')
             except ValueError as error:
                 _fail(f'line {number}: {error}')
     return records
-
-
-def _describe_error(detail: pydantic_core.ErrorDetails) -> str:
-    location = '.'.join(str(part) for part in detail['loc']) or 'record'
-    return f'{location}: {detail['msg']}'
-
-
-def _describe_errors(error: pydantic.ValidationError) -> str:
-    return '; '.join(
-        _describe_error(detail) for detail in error.errors(include_url=False)
-    )
 
 
 async def _init(args: argparse.Namespace) -> None:
@@ -206,6 +213,46 @@ async def _wait_command(args: argparse.Namespace) -> None:
         raise SystemExit(run.status)
 
 
+async def _drive_command(args: argparse.Namespace) -> None:
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    options = _drive.Options(
+        store=_get_store(args),
+        states=_get_states(args).resolve(),
+        call=tuple(args.call),
+        max_chars=args.max_chars,
+        concurrency=args.concurrency,
+        call_timeout=args.call_timeout.total_seconds(),
+        rescan_seconds=args.rescan.total_seconds(),
+        botwatch=args.botwatch,
+        sessions_dir=args.sessions_dir,
+        projects_dir=args.projects_dir,
+    )
+    task = asyncio.current_task()
+    assert task is not None
+    loop = asyncio.get_running_loop()
+    for number in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(number, task.cancel)
+    try:
+        await _drive.drive(options)
+    except asyncio.CancelledError:
+        logging.getLogger(__name__).info('stopped')
+
+
+async def _call_command(args: argparse.Namespace) -> None:
+    options = claude_code.CallOptions(
+        instructions=args.instructions,
+        schema=args.schema,
+        model=args.model,
+        claude=args.claude,
+        config_dir=args.config_dir,
+    )
+    try:
+        reply = await claude_code.call(options, sys.stdin.buffer.read())
+    except claude_code.CallError as error:
+        _fail(str(error), _call.ACCOUNT_STATUS if error.account else _FAILURE)
+    print(json.dumps(reply))
+
+
 def _add_store_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--store',
@@ -265,12 +312,26 @@ def _parse_session_id(text: str) -> str:
     return session_id
 
 
+def _parse_call(text: str) -> list[str]:
+    try:
+        command = shlex.split(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f'not a command: {error}') from error
+    if not command:
+        raise argparse.ArgumentTypeError('no command')
+    return command
+
+
 def _add_session_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         'session_id',
         type=_parse_session_id,
         help='the desktop session\'s ID',
     )
+    _add_session_dir_arguments(parser)
+
+
+def _add_session_dir_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--sessions-dir',
         type=Path,
@@ -281,6 +342,15 @@ def _add_session_arguments(parser: argparse.ArgumentParser) -> None:
         '--projects-dir',
         type=Path,
         help=f'Claude Code\'s transcripts (default: {claude_code.find_projects_dir()})',
+    )
+
+
+def _add_botwatch_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        '--botwatch',
+        default=_wait.find_botwatch(),
+        metavar='PATH',
+        help='the botwatch to run (default: %(default)s)',
     )
 
 
@@ -304,12 +374,195 @@ def _add_wait_arguments(parser: argparse.ArgumentParser) -> None:
         metavar='SEQ',
         help='passed to the first botwatch run: the seq of the last line handled',
     )
+    _add_botwatch_argument(parser)
+
+
+def _add_states_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        '--botwatch',
-        default=_wait.find_botwatch(),
-        metavar='PATH',
-        help='the botwatch to run (default: %(default)s)',
+        '--states',
+        type=Path,
+        help='the directory holding a state directory per subject'
+        f' (default: ${_STATES_VARIABLE})',
     )
+
+
+def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
+    _add_store_argument(parser)
+    _add_states_argument(parser)
+    parser.add_argument(
+        '--call',
+        type=_parse_call,
+        default=list(_DEFAULT_CALL),
+        metavar='COMMAND',
+        help='the model call, split as a shell would but run without one:'
+        ' {instructions} and {schema} in an argument become those files\''
+        ' paths, the prompt comes on stdin, and {"records": [...]} is expected'
+        ' on stdout (default: Claude Code in print mode, through'
+        ' `supercompactor claude-code call`)',
+    )
+    parser.add_argument(
+        '--max-chars',
+        type=_parse_positive,
+        default=100_000,
+        metavar='N',
+        help='the most a window holds, as `turns --max-chars` reads it'
+        ' (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--concurrency',
+        type=_parse_positive,
+        default=4,
+        metavar='N',
+        help='the most model calls at once, across subjects (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--call-timeout',
+        type=_parse_duration,
+        default=timedelta(minutes=10),
+        metavar='DURATION',
+        help='how long a model call can take, such as 10m (the default)',
+    )
+    parser.add_argument(
+        '--rescan',
+        type=_parse_duration,
+        default=timedelta(minutes=1),
+        metavar='DURATION',
+        help='how often to rescan the states for subjects, such as 1m (the' ' default)',
+    )
+    _add_botwatch_argument(parser)
+    _add_session_dir_arguments(parser)
+
+
+def _add_call_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        '--instructions',
+        type=Path,
+        required=True,
+        metavar='FILE',
+        help='the system prompt',
+    )
+    parser.add_argument(
+        '--schema',
+        type=Path,
+        required=True,
+        metavar='FILE',
+        help='the JSON schema of the model\'s output',
+    )
+    parser.add_argument(
+        '--model',
+        default=claude_code.MODEL,
+        help='the model (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--claude',
+        default=claude_code.CLAUDE,
+        metavar='PATH',
+        help='the Claude Code to run (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--config-dir',
+        type=Path,
+        metavar='DIR',
+        help='Claude Code\'s config directory for the call, logged in once'
+        f' (default: ${claude_code.CONFIG_DIR_VARIABLE}, or else'
+        f' {claude_code.find_config_dir()})',
+    )
+
+
+def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
+    """The ``claude-code`` commands."""
+    adapter_commands = adapter.add_subparsers(required=True, metavar='COMMAND')
+
+    transcript = adapter_commands.add_parser(
+        'transcript',
+        help='print a session\'s current transcript path',
+    )
+    _add_session_arguments(transcript)
+    transcript.add_argument(
+        '--all',
+        action='store_true',
+        help='print earlier transcripts too, oldest first',
+    )
+    transcript.set_defaults(run=_transcript)
+
+    turns = adapter_commands.add_parser(
+        'turns',
+        help='print a condensed view of a session\'s transcripts',
+        description='Print what a session\'s transcripts hold after a message or'
+        ' a time, condensed, then the cursor to pass next time. With neither,'
+        ' print the current transcript.',
+    )
+    _add_session_arguments(turns)
+    turns.add_argument('--after', metavar='UUID', help='the last message read')
+    turns.add_argument(
+        '--from',
+        dest='since',
+        type=_parse_time,
+        metavar='TIME',
+        help='keep only messages at or after this time, such as'
+        ' 2026-11-29T00:00:00Z, reading all the session\'s transcripts',
+    )
+    turns.add_argument(
+        '--until',
+        type=_parse_time,
+        metavar='TIME',
+        help='keep only messages before this time',
+    )
+    turns.add_argument(
+        '--max-chars',
+        type=_parse_positive,
+        metavar='N',
+        help='stop at a turn end once the output would pass N characters,'
+        ' saying there is more',
+    )
+    turns.set_defaults(run=_turns)
+
+    wait = adapter_commands.add_parser(
+        'wait',
+        help='wait on a session with botwatch, sleeping through routine turns',
+        description='Run `botwatch run --config STATE/watch.yaml --state'
+        ' STATE/state.yaml` and exit as it does, with its output, or exit 75'
+        ' once the config watches one of Claude Code\'s transcripts but not the'
+        ' session\'s current one. With --skip,'
+        ' a run that prints events is skipped when the session\'s messages'
+        ' after the one in STATE/cursor are routine: they hold a main-thread'
+        ' turn end, no prompt from a human or a peer, and no reply text that'
+        ' --skip doesn\'t match in full. The command then writes their last'
+        ' turn end to STATE/cursor, and runs botwatch again, acknowledging the'
+        ' output, without exiting. The summarizer saves the cursor only while'
+        ' this command isn\'t running, so the two never write it at once.',
+    )
+    _add_session_arguments(wait)
+    _add_wait_arguments(wait)
+    wait.set_defaults(run=_wait_command)
+
+    drive = adapter_commands.add_parser(
+        'drive',
+        help='summarize every subject whose state directory has a driver.yaml,'
+        ' with one model call per window',
+        description='Drive every state directory in --states that holds a'
+        ' driver.yaml, rescanning for new and departed ones, until stopped. For'
+        ' each, wait as `wait` does, read the turns after STATE/cursor (or the'
+        ' recent past without one), call the model once per window, append the'
+        ' records it returns once every one is valid, and save the cursor. A'
+        ' failure moves no cursor: it goes to STATE/driver-error, and the call'
+        ' is retried with backoff. A directory another process drives, or with'
+        ' a STATE/summarizer file, is skipped.',
+    )
+    _add_drive_arguments(drive)
+    drive.set_defaults(run=_drive_command)
+
+    call = adapter_commands.add_parser(
+        'call',
+        help='make drive\'s model call with Claude Code in print mode',
+        description='Run `claude -p` with no tools, the instructions as the'
+        ' system prompt and the schema for structured output, the prompt on'
+        ' stdin, under a config directory of its own, and print'
+        ' {"records": [...], "usage": {...}}. Exits 75 when the failure is the'
+        ' account\'s, such as authentication, quota or a rate limit.',
+    )
+    _add_call_arguments(call)
+    call.set_defaults(run=_call_command)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -376,12 +629,7 @@ def _make_parser() -> argparse.ArgumentParser:
         ' --roll-at is due to roll to a fresh session.',
     )
     _add_store_argument(status)
-    status.add_argument(
-        '--states',
-        type=Path,
-        help='the directory holding a state directory per subject'
-        f' (default: ${_STATES_VARIABLE})',
-    )
+    _add_states_argument(status)
     subjects = status.add_mutually_exclusive_group()
     subjects.add_argument(
         '--subject',
@@ -411,71 +659,11 @@ def _make_parser() -> argparse.ArgumentParser:
     status.add_argument('--json', action='store_true', help='print JSON')
     status.set_defaults(run=_status_command)
 
-    adapter = commands.add_parser('claude-code', help='read Claude Code sessions')
-    adapter_commands = adapter.add_subparsers(required=True, metavar='COMMAND')
-
-    transcript = adapter_commands.add_parser(
-        'transcript',
-        help='print a session\'s current transcript path',
+    adapter = commands.add_parser(
+        'claude-code',
+        help='read and summarize Claude Code sessions',
     )
-    _add_session_arguments(transcript)
-    transcript.add_argument(
-        '--all',
-        action='store_true',
-        help='print earlier transcripts too, oldest first',
-    )
-    transcript.set_defaults(run=_transcript)
-
-    turns = adapter_commands.add_parser(
-        'turns',
-        help='print a condensed view of a session\'s transcripts',
-        description='Print what a session\'s transcripts hold after a message or'
-        ' a time, condensed, then the cursor to pass next time. With neither,'
-        ' print the current transcript.',
-    )
-    _add_session_arguments(turns)
-    turns.add_argument('--after', metavar='UUID', help='the last message read')
-    turns.add_argument(
-        '--from',
-        dest='since',
-        type=_parse_time,
-        metavar='TIME',
-        help='keep only messages at or after this time, such as'
-        ' 2026-11-29T00:00:00Z, reading all the session\'s transcripts',
-    )
-    turns.add_argument(
-        '--until',
-        type=_parse_time,
-        metavar='TIME',
-        help='keep only messages before this time',
-    )
-    turns.add_argument(
-        '--max-chars',
-        type=_parse_positive,
-        metavar='N',
-        help='stop at a turn end once the output would pass N characters,'
-        ' saying there is more',
-    )
-    turns.set_defaults(run=_turns)
-
-    wait = adapter_commands.add_parser(
-        'wait',
-        help='wait on a session with botwatch, sleeping through routine turns',
-        description='Run `botwatch run --config STATE/watch.yaml --state'
-        ' STATE/state.yaml` and exit as it does, with its output, or exit 75'
-        ' once the config watches one of Claude Code\'s transcripts but not the'
-        ' session\'s current one. With --skip,'
-        ' a run that prints events is skipped when the session\'s messages'
-        ' after the one in STATE/cursor are routine: they hold a main-thread'
-        ' turn end, no prompt from a human or a peer, and no reply text that'
-        ' --skip doesn\'t match in full. The command then writes their last'
-        ' turn end to STATE/cursor, and runs botwatch again, acknowledging the'
-        ' output, without exiting. The summarizer saves the cursor only while'
-        ' this command isn\'t running, so the two never write it at once.',
-    )
-    _add_session_arguments(wait)
-    _add_wait_arguments(wait)
-    wait.set_defaults(run=_wait_command)
+    _add_adapter_commands(adapter)
 
     return parser
 

@@ -1,3 +1,4 @@
+import json
 import os
 import pytest
 import pytest_mock
@@ -419,6 +420,75 @@ def test_read_turns__a_timestamp_without_an_offset_is_utc(tmp_path: Path) -> Non
         until=datetime(2026, 12, 1, 11, tzinfo=UTC),
     )
     assert turns.cursor == 'u1'
+
+
+def test_read_turns__stamps_the_printed_messages(tmp_path: Path) -> None:
+    entries = []
+    for i in range(3):
+        entries += [
+            _timed(prompt(f'u{i}', f'Question {i}'), f'2026-12-01T12:0{i}:00Z'),
+            prompt(f'm{i}', 'Hidden', isMeta=True),
+            _timed(
+                reply(f'a{i}', {'type': 'text', 'text': f'Answer {i}'}),
+                f'2026-12-01T12:0{i}:01Z',
+            ),
+        ]
+    transcript = write_transcript(tmp_path, 'a', entries)
+    turns = claude_code.read_turns([transcript], 'a0', max_chars=150)
+    assert turns.stamps == [
+        claude_code.Stamp('2026-12-01T12:01:00Z', 'a', 'u1'),
+        claude_code.Stamp('2026-12-01T12:01:01Z', 'a', 'a1'),
+    ]
+    assert (turns.cursor, turns.more) == ('a1', True)
+
+
+def _write_turns(tmp_path: Path, count: int) -> Path:
+    """Turns ``0`` to ``count - 1``, each a question ``uN`` and an answer ``aN``."""
+    entries = []
+    for i in range(count):
+        entries += [
+            prompt(f'u{i}', f'Question {i}'),
+            tool_result(f'r{i}', 't', 'ok'),
+            reply(f'a{i}', {'type': 'text', 'text': f'Answer {i}'}),
+        ]
+    return write_transcript(tmp_path, 'b', entries)
+
+
+@pytest.mark.parametrize(
+    ('max_chars', 'first'),
+    [
+        pytest.param(10_000, '0', id='all'),
+        pytest.param(271, '1', id='last-two-turns'),
+        pytest.param(270, '2', id='last-turn'),
+        pytest.param(146, '2', id='just-the-last-turn'),
+        pytest.param(10, '2', id='past-the-limit'),
+    ],
+)
+def test_read_recent(tmp_path: Path, max_chars: int, first: str) -> None:
+    transcript = _write_turns(tmp_path, 3)
+    turns = claude_code.read_recent([tmp_path / 'other.jsonl', transcript], max_chars)
+    assert turns.lines[:2] == [
+        '--- transcript b ---',
+        f'[2026-12-01T12:00:00.000Z] user: Question {first}',
+    ]
+    assert turns.stamps[0].uuid == f'u{first}'
+    assert (turns.cursor, turns.more) == ('a2', False)
+
+
+def test_read_recent__an_empty_transcript(tmp_path: Path) -> None:
+    transcript = write_transcript(tmp_path, 'b', [])
+    turns = claude_code.read_recent([transcript], 100)
+    assert (turns.lines, turns.cursor, turns.more) == ([], None, False)
+
+
+def test_read_recent__ends_after_a_turn_still_running(tmp_path: Path) -> None:
+    transcript = _write_turns(tmp_path, 2)
+    running = prompt('u2', 'Question 2')
+    with open(transcript, 'a', encoding='utf-8') as file:
+        file.write(f'{json.dumps(running)}\n')
+    turns = claude_code.read_recent([transcript], 65)
+    assert turns.lines[1:] == ['[2026-12-01T12:00:00.000Z] user: Question 2']
+    assert turns.cursor == 'u2'
 
 
 def _ended(uuid: str, timestamp: str, **fields: object) -> dict[str, object]:
