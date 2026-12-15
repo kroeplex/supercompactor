@@ -56,7 +56,8 @@ class Run:
 @dataclass(frozen=True)
 class Options:
     session_id: str
-    """The subject's desktop session ID."""
+    """The subject's desktop session ID; the fallback while ``session_file``
+    has no value."""
 
     state: Path
     """The summarizer's state directory, holding ``watch.yaml``, ``state.yaml``
@@ -117,7 +118,9 @@ def read_value(path: Path) -> str | None:
 
 def _read_session_id(options: Options) -> str:
     """The subject's session ID, from ``session_file`` if it names one."""
-    found = read_value(options.session_file) if options.session_file else None
+    found = (
+        read_value(options.session_file) if options.session_file is not None else None
+    )
     return found or options.session_id
 
 

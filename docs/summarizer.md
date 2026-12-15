@@ -137,8 +137,10 @@ fresh, so it carries none of a session's fixed prompt. The design is
    restart, and logs to stderr.
 
 When a subject moves to a new session, write the new ID to `STATE/session`.
-`drive` re-arms on it within a minute, and its next window is the new
-session's recent past, since the cursor isn't in it.
+`drive` re-arms on it within a minute of the new session's first transcript.
+Its next window reads on from the cursor if the new session's transcripts hold
+it, or else is the new session's recent past; turns the old session wrote
+after the cursor aren't summarized.
 
 `status` shows a driven subject as `stopped` when no `drive` holds it, and as
 `failing`, with the error, while its last attempt failed; otherwise it judges

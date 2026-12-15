@@ -206,6 +206,21 @@ async def test_wait__ends_a_run_once_the_session_file_names_another_session(
     )
 
 
+@pytest.mark.parametrize('content', [None, '', '\n'])
+async def test_wait__falls_back_to_the_session_id_without_a_session_file_value(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path, content: str | None
+) -> None:
+    options = _make_options(tmp_path, [*READ])
+    session_file = options.state / 'session'
+    if content is not None:
+        session_file.write_text(content)
+    options = dataclasses.replace(options, session_file=session_file)
+    _write_config(options.state, _get_transcript(options, 'b'))
+    botwatch = patch_botwatch(mocker, FakeRun())
+    assert await _wait.wait(options) == _wait.Run(status=0, output=b'')
+    assert len(botwatch.commands) == 1
+
+
 async def test_wait__raises_what_the_check_raises(
     mocker: pytest_mock.MockerFixture, tmp_path: Path
 ) -> None:
