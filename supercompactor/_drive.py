@@ -242,7 +242,7 @@ def make_watch_config(transcript: Path) -> str:
                     },
                 ],
                 'fields': ['uuid', 'timestamp'],
-                'delay': '2m',
+                'delay': '15s',
             },
         ],
     }
