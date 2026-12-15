@@ -3,8 +3,8 @@ instructions' *Each request*.
 
 The open topics stand in for a session's memory across wakes: each open or
 waiting topic's latest record goes in full, and recently dormant topics by slug
-and title only, so the prompt doesn't grow over the subject's life. The window
-goes in as one JSON string, so its text can't pass for the prompt's own
+and title only, so the prompt doesn't grow over the subject's life. Records and
+the window go in as JSON, so their text can't pass for the prompt's own
 structure.
 """
 
@@ -41,7 +41,10 @@ def _render_topics(topics: Sequence[_snapshot.Topic]) -> list[str]:
         '',
         *(
             [
-                f'- `{topic.slug}`: {topic.latest.title}'
+                json.dumps(
+                    {'topic': topic.slug, 'title': topic.latest.title},
+                    ensure_ascii=False,
+                )
                 for topic in dormant[:DORMANT_LISTED]
             ]
             or ['None.']

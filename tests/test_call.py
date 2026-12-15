@@ -1,4 +1,6 @@
+import asyncio
 import json
+import os
 import pytest
 import sys
 from pathlib import Path
@@ -71,6 +73,31 @@ async def test_call__times_out() -> None:
     command = [sys.executable, '-c', 'import time; time.sleep(10)']
     with pytest.raises(_call.CallError, match='timed out after 0.1s'):
         await _call.call(command, '', timeout=0.1)
+
+
+async def test_call__timeout_ends_its_children(tmp_path: Path) -> None:
+    pid_file = tmp_path / 'child.pid'
+    script = (
+        'import subprocess, sys, time\n'
+        'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+        f'open({str(pid_file)!r}, "w").write(str(child.pid))\n'
+        'time.sleep(60)\n'
+    )
+    with pytest.raises(_call.CallError, match='timed out'):
+        await _call.call([sys.executable, '-c', script], '', timeout=2)
+    child = int(pid_file.read_text())
+    async with asyncio.timeout(10):
+        while _is_running(child):
+            await asyncio.sleep(0.05)
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        running = True
+    except ProcessLookupError:
+        running = False
+    return running
 
 
 def test_write_files(tmp_path: Path) -> None:

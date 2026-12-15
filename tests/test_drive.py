@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import fcntl
 import json
 import pytest
@@ -6,11 +7,13 @@ import pytest_mock
 import sys
 import yaml
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from supercompactor import GitStore
 from supercompactor import _call
 from supercompactor import _drive
+from supercompactor import _record
 from supercompactor import _wait
 from tests._botwatch import FakeRun
 from tests._botwatch import patch_botwatch
@@ -21,6 +24,7 @@ from tests._claude_code import write_history
 from tests._claude_code import write_transcript
 from tests._records import make_model_record
 from tests._records import make_record
+from typing import Any
 
 FAKE_MODEL = Path(__file__).parent / '_fake_model.py'
 
@@ -70,6 +74,21 @@ class _Fixture:
         count = len(list(self.model.glob('prompt-*.txt')))
         return [(self.model / f'prompt-{i}.txt').read_text() for i in range(count)]
 
+    def read_subjects(self) -> list[str]:
+        """The subject of each call's prompt, in the order of the calls."""
+        return [
+            next(name for name in ('alpha', 'beta') if f'`{name}`' in text)
+            for text in self.read_prompts()
+        ]
+
+    def read_times(self) -> list[tuple[float, float]]:
+        """When each call started and ended, in the order of the calls."""
+        count = len(list(self.model.glob('times-*.json')))
+        return [
+            tuple(json.loads((self.model / f'times-{i}.json').read_text()))
+            for i in range(count)
+        ]
+
     def read_cursor(self) -> str | None:
         return _wait.read_value(self.state / 'cursor')
 
@@ -89,28 +108,28 @@ async def _make_fixture(
     entries: list[dict[str, object]],
     *,
     cursor: str | None = 'a1',
-    **options: object,
+    **overrides: Any,
 ) -> _Fixture:
+    """A fixture driving ``alpha``, with options as ``overrides`` change them
+    from the defaults, but with no backoff unless they set one."""
     sessions_dir, projects_dir, _, _ = write_history(tmp_path, entries)
     model = tmp_path / 'model'
     model.mkdir()
     files_dir = tmp_path / 'files'
     files_dir.mkdir()
     store = await GitStore.init(tmp_path / 'store')
+    options = _drive.Options(
+        store=store,
+        states=tmp_path / 'states',
+        call=(sys.executable, str(FAKE_MODEL), str(model), '{instructions}'),
+        sessions_dir=sessions_dir,
+        projects_dir=projects_dir,
+        backoff_seconds=0,
+        max_backoff_seconds=0,
+    )
     fixture = _Fixture(
         driver=_drive.Driver(
-            _drive.Options(
-                store=store,
-                states=tmp_path / 'states',
-                call=(sys.executable, str(FAKE_MODEL), str(model), '{instructions}'),
-                sessions_dir=sessions_dir,
-                projects_dir=projects_dir,
-                **{  # type: ignore[arg-type]
-                    'backoff_seconds': 0,
-                    'max_backoff_seconds': 0,
-                    **options,
-                },
-            ),
+            dataclasses.replace(options, **overrides),
             _call.write_files(files_dir),
         ),
         store=store,
@@ -193,7 +212,7 @@ async def test_Driver__wake__prompts_with_the_topics(fixture: _Fixture) -> None:
     (text,) = fixture.read_prompts()
     topics = text[text.index('# Open topics') : text.index('# Transcript')]
     assert '"topic": "review"' in topics and '"source"' not in topics
-    assert '- `old_work`: Old work' in topics
+    assert '{"topic": "old_work", "title": "Old work"}' in topics
 
 
 async def test_Driver__wake__makes_no_call_for_an_empty_window(
@@ -387,6 +406,17 @@ async def test_Driver__handle_window__resolves_last_to_the_last_match(
     assert isinstance(source, dict) and source['last'] == 'a3'
 
 
+@pytest.mark.parametrize('last', ['2026-12-01T12:03:01Z', '2026-12-01T06:03:01-06:00'])
+async def test_Driver__handle_window__matches_last_however_it_s_written(
+    fixture: _Fixture, last: str
+) -> None:
+    fixture.reply({'output': {'records': [make_model_record(last)]}})
+    await fixture.driver.handle_window(fixture.state)
+    (record,) = await fixture.store.records('alpha')
+    source = record['source']
+    assert isinstance(source, dict) and source['last'] == 'a3'
+
+
 async def test_Driver__handle_window__sources_a_record_from_its_own_transcript(
     tmp_path: Path,
 ) -> None:
@@ -560,6 +590,156 @@ async def test_Driver__rescan(
         await asyncio.sleep(0.01)
     (process,) = botwatch.processes
     assert (process.killed, process.reaped) == (True, True)
+
+
+async def test_Driver__wake__caps_the_calls_and_shares_them_while_catching_up(
+    tmp_path: Path,
+) -> None:
+    fixture = await _make_fixture(
+        tmp_path, [*TURNS, *_turn(4)], max_chars=120, concurrency=1
+    )
+    beta = fixture.add_state('beta')
+    slow: dict[str, object] = {'sleep': 0.2}
+    fixture.reply(*[slow] * 6)
+    await asyncio.gather(fixture.driver.wake(fixture.state), fixture.driver.wake(beta))
+    times = sorted(fixture.read_times())
+    assert all(end <= start for (_, end), (start, _) in zip(times, times[1:]))
+    subjects = fixture.read_subjects()
+    assert subjects.count('alpha') == subjects.count('beta') == 3
+    last = {subject: index for index, subject in enumerate(subjects)}
+    assert subjects.index('alpha') < last['beta']
+    assert subjects.index('beta') < last['alpha']
+
+
+async def test_Driver__drive_subject__pauses_calls_already_queued(
+    tmp_path: Path,
+) -> None:
+    fixture = await _make_fixture(
+        tmp_path,
+        TURNS,
+        concurrency=1,
+        backoff_seconds=3600,
+        max_backoff_seconds=3600,
+    )
+    beta = fixture.add_state('beta')
+    fixture.reply({'status': _call.ACCOUNT_STATUS, 'stderr': 'quota', 'sleep': 0.3})
+    task = asyncio.create_task(fixture.driver.drive_subject(fixture.state))
+    await _wait_for(fixture.model / 'prompt-0.txt')
+    queued = asyncio.create_task(fixture.driver.handle_window(beta))
+    await _wait_for(fixture.state / 'driver-error')
+    await asyncio.sleep(0.3)
+    assert not queued.done()
+    assert len(fixture.read_prompts()) == 1
+    task.cancel()
+    queued.cancel()
+    await asyncio.gather(task, queued, return_exceptions=True)
+
+
+def test_Pause__extend__counts_one_failure_a_pause() -> None:
+    pause = _drive.Pause(_drive.Backoff(first=3600, cap=7200))
+    pause.extend()
+    until = pause.until
+    pause.extend()
+    assert (pause.until, pause.backoff.failures) == (until, 1)
+    pause.until = 0
+    pause.extend()
+    assert pause.backoff.failures == 2
+
+
+async def test_Driver__handle_window__finishes_a_commit_it_s_cancelled_during(
+    mocker: pytest_mock.MockerFixture, fixture: _Fixture
+) -> None:
+    fixture.reply({'output': {'records': [make_model_record(_at(3, 1))]}})
+    append = fixture.store.append
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def append_slowly(records: Sequence[_record.Record]) -> None:
+        entered.set()
+        await release.wait()
+        await append(records)
+
+    mocker.patch.object(fixture.store, 'append', side_effect=append_slowly)
+    task = asyncio.create_task(fixture.driver.handle_window(fixture.state))
+    await entered.wait()
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fixture.read_cursor() == 'a3'
+    assert len(await fixture.store.records('alpha')) == 1
+
+
+async def test_Driver__handle_window__resumes_a_window_read_without_a_cursor(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    fixture = await _make_fixture(tmp_path, TURNS, cursor=None)
+    (fixture.state / 'start').write_text(f'{_at(1)}\n')
+    fixture.reply({'output': {'records': [make_model_record(_at(3, 1))]}})
+    mocker.patch.object(_wait, 'save_value', side_effect=OSError('disk full'))
+    with pytest.raises(OSError, match='disk full'):
+        await fixture.driver.handle_window(fixture.state)
+    mocker.stopall()
+    assert fixture.read_cursor() is None
+    assert await fixture.driver.handle_window(fixture.state)
+    assert fixture.read_cursor() == 'a3'
+    assert len(fixture.read_prompts()) == 1
+    assert len(await fixture.store.records('alpha')) == 1
+
+
+async def test_Driver__drive_subject__logs_a_window_that_keeps_failing(
+    caplog: pytest.LogCaptureFixture,
+    mocker: pytest_mock.MockerFixture,
+    fixture: _Fixture,
+) -> None:
+    fixture.reply(*[{'status': 1, 'stderr': 'boom'}] * 5)
+    patch_botwatch(mocker, FakeRun(status=143))
+    await fixture.driver.drive_subject(fixture.state)
+    assert 'the window after a1 has failed 5 times in a row' in caplog.text
+    assert fixture.read_cursor() == 'a3'
+
+
+async def test_Driver__drive_subject__backs_off_after_botwatch_fails(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    fixture = await _make_fixture(
+        tmp_path, TURNS, cursor='a3', backoff_seconds=0.5, max_backoff_seconds=0.5
+    )
+    botwatch = patch_botwatch(mocker, FakeRun(status=1), FakeRun(status=143))
+    task = asyncio.create_task(fixture.driver.drive_subject(fixture.state))
+    await _wait_for(fixture.state / 'driver-error')
+    error = (fixture.state / 'driver-error').read_text()
+    assert error.endswith(' botwatch exited 1\n')
+    assert len(botwatch.commands) == 1
+    await asyncio.wait_for(task, 5)
+    assert len(botwatch.commands) == 2
+
+
+async def test_Driver__drive_subject__waits_with_the_config_s_skip(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    fixture = await _make_fixture(tmp_path, TURNS, cursor='a3')
+    (fixture.state / 'driver.yaml').write_text(f'{CONFIG}skip: \'^heartbeat: .*$\'\n')
+    replaced = _wait.Run(status=_drive.REPLACED_STATUS, output=b'')
+    wait = mocker.patch.object(_wait, 'wait', return_value=replaced)
+    await fixture.driver.drive_subject(fixture.state)
+    (options,) = wait.call_args.args
+    assert options.skip is not None and options.skip.pattern == '^heartbeat: .*$'
+
+
+async def test_Driver__drive_subject__waits_out_a_brief_hold(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    fixture = await _make_fixture(tmp_path, TURNS, cursor='a3')
+    botwatch = patch_botwatch(mocker, FakeRun(status=143))
+    with open(fixture.state / 'driver', 'w', encoding='utf-8') as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        task = asyncio.create_task(fixture.driver.drive_subject(fixture.state))
+        await asyncio.sleep(0.1)
+    await task
+    assert len(botwatch.commands) == 1
 
 
 async def test_drive(mocker: pytest_mock.MockerFixture, tmp_path: Path) -> None:

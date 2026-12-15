@@ -213,8 +213,20 @@ async def _wait_command(args: argparse.Namespace) -> None:
         raise SystemExit(run.status)
 
 
+def _cancel_on_signals() -> None:
+    """Have ``SIGINT`` and ``SIGTERM`` cancel the running task, so it ends its
+    child processes and cleans up before exiting."""
+    task = asyncio.current_task()
+    assert task is not None
+    loop = asyncio.get_running_loop()
+    for number in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(number, task.cancel)
+
+
 async def _drive_command(args: argparse.Namespace) -> None:
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    logging.basicConfig(
+        level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s'
+    )
     options = _drive.Options(
         store=_get_store(args),
         states=_get_states(args).resolve(),
@@ -227,11 +239,7 @@ async def _drive_command(args: argparse.Namespace) -> None:
         sessions_dir=args.sessions_dir,
         projects_dir=args.projects_dir,
     )
-    task = asyncio.current_task()
-    assert task is not None
-    loop = asyncio.get_running_loop()
-    for number in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(number, task.cancel)
+    _cancel_on_signals()
     try:
         await _drive.drive(options)
     except asyncio.CancelledError:
@@ -239,17 +247,20 @@ async def _drive_command(args: argparse.Namespace) -> None:
 
 
 async def _call_command(args: argparse.Namespace) -> None:
-    options = claude_code.CallOptions(
+    options = claude_code.ClaudeOptions(
         instructions=args.instructions,
         schema=args.schema,
         model=args.model,
         claude=args.claude,
         config_dir=args.config_dir,
     )
+    _cancel_on_signals()
     try:
-        reply = await claude_code.call(options, sys.stdin.buffer.read())
-    except claude_code.CallError as error:
+        reply = await claude_code.run_claude(options, sys.stdin.buffer.read())
+    except claude_code.ClaudeError as error:
         _fail(str(error), _call.ACCOUNT_STATUS if error.account else _FAILURE)
+    except asyncio.CancelledError:
+        _fail('stopped by a signal', _FAILURE)
     print(json.dumps(reply))
 
 
@@ -403,7 +414,7 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--max-chars',
         type=_parse_positive,
-        default=100_000,
+        default=_drive.Options.max_chars,
         metavar='N',
         help='the most a window holds, as `turns --max-chars` reads it'
         ' (default: %(default)s)',
@@ -411,21 +422,21 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--concurrency',
         type=_parse_positive,
-        default=4,
+        default=_drive.Options.concurrency,
         metavar='N',
         help='the most model calls at once, across subjects (default: %(default)s)',
     )
     parser.add_argument(
         '--call-timeout',
         type=_parse_duration,
-        default=timedelta(minutes=10),
+        default=timedelta(seconds=_drive.Options.call_timeout),
         metavar='DURATION',
         help='how long a model call can take, such as 10m (the default)',
     )
     parser.add_argument(
         '--rescan',
         type=_parse_duration,
-        default=timedelta(minutes=1),
+        default=timedelta(seconds=_drive.Options.rescan_seconds),
         metavar='DURATION',
         help='how often to rescan the states for subjects, such as 1m (the' ' default)',
     )

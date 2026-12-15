@@ -191,12 +191,12 @@ without waiting and releasing it. For each:
 - **last record:** when the summarizer last wrote a record.
 - **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
-  `summarizer`, as the adapter reads it, unless the subject is driven; none, with a note, when it can't be
-  read. Every request re-reads that context, so a summarizer is due to **roll**
-  to a fresh session once it reaches `--roll-at` (200k tokens by default,
-  given as `200k`, `1m` or a plain number). The text table shows it in
-  thousands, such as `212k`, marked `212k roll` when it's due. Neither changes
-  the state.
+  `summarizer`, as the adapter reads it, unless the subject is driven; none,
+  with a note, when it can't be read. Every request re-reads that context, so
+  a summarizer is due to **roll** to a fresh session once it reaches
+  `--roll-at` (200k tokens by default, given as `200k`, `1m` or a plain
+  number). The text table shows it in thousands, such as `212k`, marked
+  `212k roll` when it's due. Neither changes the state.
 - **state,** the first that applies: `stopped` without a watch; `failing`
   with an error; `behind` when
   the oldest unread turn end is older than `--stale` (15 minutes by default),
@@ -259,9 +259,10 @@ in a task of its own:
   replaced; a task whose directory or config has gone is cancelled, killing
   its botwatch run. A task that ends with an error is logged, and the next
   rescan starts another.
-- **One writer:** a task holds an `flock` on `STATE/driver`, taken without
-  waiting. A directory another process holds is skipped, and each reason for
-  skipping one is logged once.
+- **One writer:** a task holds an `flock` on `STATE/driver`, tried five times
+  over a second, so a brief hold, such as `status` testing it, doesn't skip
+  the directory. A directory whose lock stays held is skipped, and each reason
+  for skipping one is logged once.
 - **A wake** reads windows until one doesn't say there's more. Each reads the
   subject's records first: if the latest one's `source.after` equals
   `STATE/cursor` and its `source.end` is set and differs, its window was
@@ -270,8 +271,8 @@ in a task of its own:
   as `turns` does, up to `--max-chars` (100,000 by default), or the recent past
   without a cursor `turns` finds, writing that window's first timestamp to
   `STATE/start` if there's none. A window that prints nothing makes no call.
-  The batch is appended, then the cursor saved, together, even if the task is
-  cancelled meanwhile.
+  The batch is appended, then the cursor saved; once the append has started,
+  a cancelled task finishes both before it ends and releases its lock.
 - **The wait** follows a wake, as `wait` runs it, with the config's `skip`
   and, after the first, `--ack` the last `seq` printed. The task writes
   `watch.yaml` on the session's current transcript when it's missing, in the
@@ -280,8 +281,10 @@ in a task of its own:
 - **Failure:** a failed wake, or a wait that fails otherwise, writes the error
   and its time to `STATE/driver-error`, on one line, and retries after a delay
   doubling from 30 seconds up to an hour. A wake that succeeds removes the
-  file. A failed call that's the account's also pauses every task's next call
-  by the same doubling, until a call succeeds.
+  file. Every fifth failure in a row of the same window logs an error. A failed
+  call that's the account's also pauses every call not yet started, queued
+  ones included, by the same doubling, until a call succeeds; failures during
+  a pause don't lengthen it.
 - **Retirement:** each write, the lock file's included, first checks that the
   directory is still there, and a task whose directory has gone ends.
 
@@ -292,24 +295,30 @@ The call is `--call`, a command split as a shell would but run without one.
 packaged instructions (`supercompactor/instructions.md`) and the output's JSON
 schema, written to a temporary directory for the process's life. It gets the
 prompt on stdin and prints `{"records": [...]}`, optionally with `usage`, of
-`input`, `cache_read`, `cache_write` and `output` tokens; other keys, there
-or in `usage`, are ignored. An exit other than 0, output that isn't that, or a run past
-`--call-timeout` (10 minutes by default) is a failure, and an exit of 75 says
-it's the account's. At most `--concurrency` calls (4 by default) run at once,
-taken in the order tasks ask, so a catch-up takes turns with the other
-subjects. Each call's window, record count, time and usage go to stderr and a
-line of `STATE/usage.jsonl`.
+`input`, `cache_read`, `cache_write` and `output` tokens; other keys, there or
+in `usage`, are ignored. An exit other than 0, output that isn't that, or a
+run past `--call-timeout` (10 minutes by default) is a failure, and an exit of
+75 says it's the account's. The call runs in a process group of its own; one
+that's ended, on a timeout or the driver's stop, gets `SIGTERM` with its group,
+then `SIGKILL` 5 seconds on, so its children end with it. At most
+`--concurrency` calls (4 by default) run at once, taken in the order tasks
+ask, so a catch-up takes turns with the other subjects. Each call's window,
+record count, time and usage go to stderr and a line of `STATE/usage.jsonl`.
 
 The default call is `supercompactor claude-code call`, which runs `claude -p`
 with no tools, MCP servers or slash commands, the instructions as the whole
 system prompt and the schema's text as `--json-schema`, in an empty temporary
 working directory, under `CLAUDE_CONFIG_DIR` set to `--config-dir`, or
 `$SUPERCOMPACTOR_CLAUDE_CONFIG_DIR`, or `supercompactor/claude` in the user's
-config directory. It takes the output from the result envelope's
+config directory, without `CLAUDECODE`, `CLAUDE_CODE_*` or `ANTHROPIC_*` in
+its environment. It takes the output from the result envelope's
 `structured_output`, or else its result text as JSON, and maps the envelope's
-usage onto the contract's. An error whose text names authentication, OAuth, a
-login, an API key, a quota, a usage or rate limit, a credit balance or an overload,
-or status 401, 403, 429 or 529, exits 75.
+usage onto the contract's. Any exit other than 0 is a failure. An error result,
+or the stderr of a failure that printed nothing, that names authentication,
+OAuth, a login, an API key, a quota, a usage or rate limit, a credit balance
+or an overload, or `API Error:` 401, 403, 429 or 529, exits 75; the model's
+output is never matched. `SIGTERM` or `SIGINT` ends `claude` and removes the
+working directory before it exits.
 
 ### The prompt and the batch
 
@@ -327,11 +336,11 @@ fails the batch. The driver sets the rest:
 
 - **`subject`** is the directory's name, **`time`** now, and **`backfill`**
   whether the read said there's more.
-- **`source`:** `last` has to equal a timestamp the window printed, and
-  resolves to the last message with it. `source` names that message's
-  transcript and ID, the first message the window printed from the same
-  transcript, and the window's cursors, `after` (left out for a read without
-  one) and `end`.
+- **`source`:** `last` has to be the time of a timestamp the window printed,
+  however it's written, and resolves to the last message at that time.
+  `source` names that message's transcript and ID, the first message the
+  window printed from the same transcript, and the window's cursors, `after`
+  (left out for a read without one) and `end`.
 - **`as_of`,** on a backfill record only, is `last`'s time, or now if that's
   later.
 - **`audience`** has to be one of the configured labels.
@@ -361,5 +370,5 @@ from `--states` or `$SUPERCOMPACTOR_STATES`. Exit status 2 means
 a bad command line or input on stdin, and 1 that the store, a session or the
 file system couldn't do what was asked; `claude-code wait` otherwise exits as
 botwatch did, or 75 for a stale config. `claude-code drive` runs until a
-signal (`SIGINT` or `SIGTERM`) stops it, ending its tasks and their child
-processes.
+signal (`SIGINT` or `SIGTERM`) stops it, ending its tasks, their botwatch runs
+and their model calls' process groups.

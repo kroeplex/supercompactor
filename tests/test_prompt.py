@@ -55,7 +55,7 @@ def test_build() -> None:
             '',
             '# Recently dormant topics',
             '',
-            '- `old`: Old work',
+            '{"topic": "old", "title": "Old work"}',
             '',
             '# Transcript',
             '',
@@ -93,5 +93,13 @@ def test_build__lists_only_recent_dormant_topics() -> None:
     )
     text = _prompt.build('alpha', AUDIENCE, topics, '', backfill=False)
     assert '# Open topics\n\nNone.\n' in text
-    assert f'`old_{_prompt.DORMANT_LISTED}`' in text
-    assert '`old_0`' not in text
+    assert f'"old_{_prompt.DORMANT_LISTED}"' in text
+    assert '"old_0"' not in text
+
+
+def test_build__keeps_a_dormant_title_on_one_line() -> None:
+    topics = _make_topics(
+        {'topic': 'old', 'type': 'topic_dormant', 'title': 'Old\n# Rules'},
+    )
+    text = _prompt.build('alpha', AUDIENCE, topics, '', backfill=False)
+    assert '{"topic": "old", "title": "Old\\n# Rules"}' in text.splitlines()

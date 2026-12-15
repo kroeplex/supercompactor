@@ -3,10 +3,11 @@
 from ._call import CLAUDE
 from ._call import CONFIG_DIR_VARIABLE
 from ._call import MODEL
-from ._call import CallError
-from ._call import CallOptions
-from ._call import call
+from ._call import ClaudeError
+from ._call import ClaudeOptions
 from ._call import find_config_dir
+from ._call import make_claude_command
+from ._call import run_claude
 from ._call import to_reply
 from ._sessions import SessionRecord
 from ._sessions import SpawnedFrom
@@ -28,15 +29,14 @@ from ._turns import read_turns
 __all__ = [
     'CLAUDE',
     'CONFIG_DIR_VARIABLE',
-    'CallError',
-    'CallOptions',
+    'ClaudeError',
+    'ClaudeOptions',
     'MODEL',
     'SessionRecord',
     'SpawnedFrom',
     'Stamp',
     'Times',
     'Turns',
-    'call',
     'check_id',
     'find_config_dir',
     'find_projects_dir',
@@ -45,9 +45,11 @@ __all__ = [
     'find_sessions_dir',
     'find_transcript',
     'list_transcripts',
+    'make_claude_command',
     'read_context',
     'read_recent',
     'read_times',
     'read_turns',
+    'run_claude',
     'to_reply',
 ]

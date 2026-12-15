@@ -40,7 +40,8 @@ from . import _snapshot
 from . import _store
 from . import _wait
 from . import claude_code
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
+from collections.abc import Coroutine
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
@@ -70,6 +71,14 @@ REPLACED_STATUS = 143
 _MAX_DOUBLINGS = 32
 """Past this many, a backoff's delay is at its cap anyway, and the doubling
 stops before it overflows."""
+
+_LOCK_TRIES = 5
+"""How many times a task tries for its lock before skipping the directory."""
+
+_LOCK_RETRY_SECONDS = 0.2
+
+_REPEATED_FAILURES = 5
+"""Every this many failures in a row of one window, the driver logs an error."""
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -117,7 +126,11 @@ class _Retired(Exception):
 
 @dataclass(frozen=True)
 class Options:
+    """How ``drive`` runs."""
+
     store: _store.Store
+    """The stream the records go to."""
+
     states: Path
     """The directory holding a state directory per subject."""
 
@@ -131,11 +144,17 @@ class Options:
     """The most model calls running at once, across every subject."""
 
     call_timeout: float = 600
+    """How long a model call can run before it's ended and counted a failure."""
+
     rescan_seconds: float = 60
+    """How often ``states`` is rescanned for subjects that came or went."""
+
     backoff_seconds: float = 30
     """The first retry's delay after a failure, doubling with each one after."""
 
     max_backoff_seconds: float = 3600
+    """The longest a retry waits."""
+
     botwatch: str = _wait.BOTWATCH
     sessions_dir: Path | None = None
     projects_dir: Path | None = None
@@ -144,7 +163,7 @@ class Options:
 
 
 @dataclass
-class _Backoff:
+class Backoff:
     """Exponential backoff: each delay doubles, up to a cap, until a reset."""
 
     first: float
@@ -162,10 +181,10 @@ class _Backoff:
 
 
 @dataclass
-class _Pause:
+class Pause:
     """Every task's pause after a failure that's the account's."""
 
-    backoff: _Backoff
+    backoff: Backoff
     until: float = 0
 
     async def wait(self) -> None:
@@ -173,11 +192,17 @@ class _Pause:
             await asyncio.sleep(delay)
 
     def extend(self) -> None:
-        self.until = max(self.until, time.monotonic() + self.backoff.take_delay())
+        """Start a pause, unless one is on: failures during a pause are the same
+        incident, so they don't lengthen it."""
+        now = time.monotonic()
+        if self.until <= now:
+            self.until = now + self.backoff.take_delay()
 
 
 @dataclass(frozen=True)
 class _Window:
+    """A window of turns to summarize, and where it was read from."""
+
     turns: claude_code.Turns
     after: str | None
     """The cursor the window was read after; None without one."""
@@ -250,10 +275,7 @@ def make_watch_config(transcript: Path) -> str:
 
 
 def _write_watch_config(state: Path, transcript: Path) -> None:
-    _check_dir(state)
-    temporary = state / f'.watch.yaml.{os.getpid()}'
-    temporary.write_text(make_watch_config(transcript), encoding='utf-8')
-    os.replace(temporary, state / 'watch.yaml')
+    _save(state, 'watch.yaml', make_watch_config(transcript).rstrip('\n'))
 
 
 def _write_error(state: Path, error: Exception) -> None:
@@ -298,14 +320,10 @@ def _find_resume(
     cursor."""
     latest = _record.parse_stored(raw_records[-1]) if raw_records else None
     source = latest.source if latest is not None else None
-    return (
-        source.end
-        if source is not None
-        and source.end is not None
-        and source.end != cursor
-        and source.after == cursor
-        else None
-    )
+    end = None
+    if source is not None and source.after == cursor and source.end != cursor:
+        end = source.end
+    return end
 
 
 def _read_window(
@@ -328,10 +346,16 @@ def _read_window(
     )
 
 
-def _parse_time(text: str) -> datetime:
-    """A message's time; one with no offset is taken as UTC."""
-    parsed = datetime.fromisoformat(text)
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+def _parse_time(text: str) -> datetime | None:
+    """A message's time, or None if it isn't one; one with no offset is taken
+    as UTC."""
+    try:
+        parsed: datetime | None = datetime.fromisoformat(text)
+    except ValueError:
+        parsed = None
+    if parsed is not None and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
 
 
 def _resolve_record(
@@ -342,12 +366,20 @@ def _resolve_record(
 ) -> _record.Record:
     """A record from the model's, with the fields that are the driver's.
 
+    ``last`` matches a printed timestamp at the same time, however it's
+    written, and the last such message wins.
+
     Raises:
         ValueError: ``last`` isn't a timestamp the window printed, or the
             record isn't valid.
     """
     stamps = window.turns.stamps
-    matches = [stamp for stamp in stamps if stamp.time == model_record.last]
+    wanted = _parse_time(model_record.last)
+    matches = [
+        stamp
+        for stamp in stamps
+        if wanted is not None and _parse_time(stamp.time) == wanted
+    ]
     if not matches:
         raise ValueError(
             f'last: {model_record.last!r} isn\'t a timestamp in the window'
@@ -362,7 +394,7 @@ def _resolve_record(
         end=window.turns.cursor,
     )
     fields = model_record.model_dump(exclude={'last'}, exclude_none=True)
-    as_of = min(_parse_time(last.time), now) if window.backfill else None
+    as_of = min(wanted, now) if window.backfill and wanted is not None else None
     return _record.Record.model_validate(
         {
             **fields,
@@ -407,21 +439,56 @@ def resolve(
     return records
 
 
-@contextlib.contextmanager
-def _hold_lock(state: Path) -> Iterator[bool]:
+def _try_lock(descriptor: int) -> bool:
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+    except BlockingIOError:
+        locked = False
+    return locked
+
+
+@contextlib.asynccontextmanager
+async def _hold_lock(state: Path) -> AsyncIterator[bool]:
     """Hold an ``flock`` on ``STATE/driver``, if no other process does; yields
-    whether it's held. Closing the file releases it, as a process's end does."""
+    whether it's held. Closing the file releases it, as a process's end does.
+
+    A lock held only briefly, as by ``status`` testing it or a task still
+    ending, is tried again for :data:`_LOCK_TRIES` tries.
+    """
     _check_dir(state)
     descriptor = os.open(state / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError:
-            locked = False
+        locked = _try_lock(descriptor)
+        tries = 1
+        while not locked and tries < _LOCK_TRIES:
+            await asyncio.sleep(_LOCK_RETRY_SECONDS)
+            locked = _try_lock(descriptor)
+            tries += 1
         yield locked
     finally:
         os.close(descriptor)
+
+
+async def _finish(coroutine: Coroutine[object, object, None]) -> None:
+    """Run ``coroutine`` to its end even if the caller is cancelled meanwhile,
+    then pass the cancellation on, so the caller ends only once it's done.
+
+    A failure of the coroutine after a cancellation is logged, and the
+    cancellation passed on.
+    """
+    task = asyncio.create_task(coroutine)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        if not task.cancelled() and task.exception() is not None:
+            _LOGGER.error('failed while cancelled', exc_info=task.exception())
+        raise asyncio.CancelledError
+    task.result()
 
 
 def is_driving(state: Path) -> bool:
@@ -457,7 +524,7 @@ class Driver:
     options: Options
     files: _call.Files
     _slots: asyncio.Semaphore = field(init=False)
-    _pause: _Pause = field(init=False)
+    _pause: Pause = field(init=False)
     _tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _stopped: set[str] = field(default_factory=set, init=False)
     """Subjects whose wait a newer writer replaced, left stopped until the
@@ -468,10 +535,10 @@ class Driver:
 
     def __post_init__(self) -> None:
         self._slots = asyncio.Semaphore(self.options.concurrency)
-        self._pause = _Pause(self._make_backoff())
+        self._pause = Pause(self._make_backoff())
 
-    def _make_backoff(self) -> _Backoff:
-        return _Backoff(self.options.backoff_seconds, self.options.max_backoff_seconds)
+    def _make_backoff(self) -> Backoff:
+        return Backoff(self.options.backoff_seconds, self.options.max_backoff_seconds)
 
     def _skip(self, subject: str, reason: str) -> None:
         if self._skipped.get(subject) != reason:
@@ -496,8 +563,8 @@ class Driver:
             backfill=window.backfill,
         )
         command = _call.make_command(self.options.call, self.files)
-        await self._pause.wait()
         async with self._slots:
+            await self._pause.wait()
             started = time.monotonic()
             reply = await _call.call(command, prompt, self.options.call_timeout)
             seconds = time.monotonic() - started
@@ -537,7 +604,7 @@ class Driver:
             else []
         )
         end = window.turns.cursor if window.turns.cursor != cursor else None
-        await asyncio.shield(self._commit(state, records, end))
+        await _finish(self._commit(state, records, end))
         return window.backfill
 
     async def handle_window(self, state: Path) -> bool:
@@ -565,7 +632,7 @@ class Driver:
         while more:
             more = await self.handle_window(state)
 
-    async def _fail(self, state: Path, error: Exception, backoff: _Backoff) -> None:
+    async def _fail(self, state: Path, error: Exception, backoff: Backoff) -> None:
         """Report a failure, and back off before the retry."""
         _LOGGER.warning('%s: %s', state.name, error)
         _write_error(state, error)
@@ -574,18 +641,32 @@ class Driver:
         await asyncio.sleep(backoff.take_delay())
 
     async def _wake_until_done(self, state: Path) -> None:
+        """Wake until a wake succeeds, logging an error each time the same
+        window has failed another :data:`_REPEATED_FAILURES` times in a row."""
         backoff = self._make_backoff()
+        failures = 0
+        failed_after: str | None = None
         done = False
         while not done:
             try:
                 await self.wake(state)
                 done = True
             except _FAILURES as error:
+                cursor = _wait.read_value(state / 'cursor')
+                failures = failures + 1 if failures and cursor == failed_after else 1
+                failed_after = cursor
+                if failures % _REPEATED_FAILURES == 0:
+                    _LOGGER.error(
+                        '%s: the window after %s has failed %d times in a row',
+                        state.name,
+                        cursor or 'no cursor',
+                        failures,
+                    )
                 await self._fail(state, error, backoff)
         _clear_error(state)
 
     async def _wait(
-        self, state: Path, ack: int | None, backoff: _Backoff
+        self, state: Path, ack: int | None, backoff: Backoff
     ) -> tuple[int | None, bool]:
         """Wait once. Returns the ``seq`` to acknowledge next, and whether a
         newer writer replaced the wait."""
@@ -638,13 +719,13 @@ class Driver:
         """Drive one subject until its task is cancelled, its directory leaves,
         or a newer writer replaces its wait."""
         try:
-            with _hold_lock(state) as locked:
+            async with _hold_lock(state) as locked:
                 if locked:
                     self._skipped.pop(state.name, None)
                     _LOGGER.info('%s: driving', state.name)
                     await self._loop(state)
                 else:
-                    self._skip(state.name, f'another process holds {state / LOCK_NAME}')
+                    self._skip(state.name, f'its lock, {state / LOCK_NAME}, is held')
         except _Retired:
             _LOGGER.info('%s: stopped: its state directory is gone', state.name)
 

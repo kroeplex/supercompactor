@@ -8,7 +8,10 @@ call's contract: ``{"records": [...], "usage": {...}}`` on stdout.
 It runs under a config directory of its own (``CLAUDE_CONFIG_DIR``), logged in
 once, so the user's instructions, settings, skills and connectors don't reach
 the call, and in an empty working directory, so no instruction file is found
-from it.
+from it. Claude Code's and the Anthropic API's variables (``CLAUDECODE``,
+``CLAUDE_CODE_*``, ``ANTHROPIC_*``) are left out of its environment, so a
+``drive`` started from a Claude Code session, or a key meant for something
+else, doesn't change how it runs or authenticates.
 """
 
 import json
@@ -31,24 +34,33 @@ CONFIG_DIR_VARIABLE = 'SUPERCOMPACTOR_CLAUDE_CONFIG_DIR'
 
 _ACCOUNT_PATTERN = re.compile(
     r'rate.?limit|usage limit|quota|credit balance|overloaded|authenticat'
-    r'|unauthori[sz]ed|api key|/login|oauth|\b(401|403|429|529)\b',
+    r'|unauthori[sz]ed|api key|/login|oauth|API Error: (401|403|429|529)\b',
     re.IGNORECASE,
 )
-"""What an error's text says when the failure is the account's, or the
-service's, so every subject backs off together."""
+"""What Claude Code's own error says when the failure is the account's, or the
+service's, so every subject backs off together. Only its error result, and its
+stderr when it printed nothing, are matched, never the model's output."""
+
+_DROPPED_VARIABLES = re.compile(r'CLAUDECODE|CLAUDE_CODE_.*|ANTHROPIC_.*')
+"""Variables left out of Claude Code's environment."""
 
 _ERROR_CHARS = 500
 """How much of a failure's output its error keeps, from the end."""
 
 
-class CallError(Exception):
-    """The call failed."""
+class ClaudeError(Exception):
+    """Claude Code's call failed."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, account: bool = False) -> None:
         super().__init__(message)
-        self.account = bool(_ACCOUNT_PATTERN.search(message))
+        self.account = account
         """Whether the failure is the account's, such as authentication, quota
         or a rate limit."""
+
+
+def _is_account(text: str) -> bool:
+    """Whether Claude Code's error text says the failure is the account's."""
+    return bool(_ACCOUNT_PATTERN.search(text))
 
 
 def find_config_dir() -> Path:
@@ -60,11 +72,19 @@ def find_config_dir() -> Path:
 
 
 @dataclass(frozen=True)
-class CallOptions:
+class ClaudeOptions:
+    """How to run Claude Code for a call."""
+
     instructions: Path
+    """The system prompt's file."""
+
     schema: Path
+    """The output's JSON schema's file."""
+
     model: str = MODEL
     claude: str = CLAUDE
+    """The Claude Code to run."""
+
     config_dir: Path | None = None
     """``CLAUDE_CONFIG_DIR`` for the call; by default, :func:`find_config_dir`."""
 
@@ -84,12 +104,14 @@ class _Envelope(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra='ignore', frozen=True)
 
     is_error: bool = False
+    subtype: str | None = None
     result: str | None = None
     structured_output: dict[str, object] | None = None
     usage: _Usage | None = None
 
 
-def make_command(options: CallOptions, schema: str) -> list[str]:
+def make_claude_command(options: ClaudeOptions, schema: str) -> list[str]:
+    """The ``claude -p`` command for a call, given the schema's text."""
     return [
         options.claude,
         '-p',
@@ -118,19 +140,19 @@ def _parse_output(envelope: _Envelope) -> dict[str, object]:
     result text.
 
     Raises:
-        CallError: There is none.
+        ClaudeError: There is none.
     """
     output = envelope.structured_output
     if output is None and envelope.result is not None:
         try:
             parsed = json.loads(envelope.result)
         except ValueError as error:
-            raise CallError(
+            raise ClaudeError(
                 f'the reply isn\'t JSON: {envelope.result[-_ERROR_CHARS:]}'
             ) from error
         output = parsed if isinstance(parsed, dict) else None
     if output is None:
-        raise CallError('the reply holds no JSON object')
+        raise ClaudeError('the reply holds no JSON object')
     return output
 
 
@@ -139,14 +161,19 @@ def to_reply(stdout: bytes) -> dict[str, object]:
     the usage under the contract's names.
 
     Raises:
-        CallError: The envelope is an error, or holds no output.
+        ClaudeError: The envelope is an error, or holds no output.
     """
     try:
         envelope = _Envelope.model_validate_json(stdout)
     except pydantic.ValidationError as error:
-        raise CallError(f'claude printed no result: {_shorten(stdout)}') from error
+        raise ClaudeError(f'claude printed no result: {_shorten(stdout)}') from error
     if envelope.is_error:
-        raise CallError(f'claude failed: {envelope.result}')
+        result = (envelope.result or '').strip()
+        raise ClaudeError(
+            f'claude failed ({envelope.subtype or 'error'})'
+            + (f': {result[-_ERROR_CHARS:]}' if result else ''),
+            account=_is_account(result),
+        )
     usage = envelope.usage
     return {
         **_parse_output(envelope),
@@ -172,24 +199,38 @@ async def _run(
             command,
             prompt,
             cwd=Path(directory),
-            env={**os.environ, 'CLAUDE_CONFIG_DIR': str(config_dir)},
+            env={
+                **{
+                    name: value
+                    for name, value in os.environ.items()
+                    if not _DROPPED_VARIABLES.fullmatch(name)
+                },
+                'CLAUDE_CONFIG_DIR': str(config_dir),
+            },
         )
     return result
 
 
-async def call(options: CallOptions, prompt: bytes) -> dict[str, object]:
+async def run_claude(options: ClaudeOptions, prompt: bytes) -> dict[str, object]:
     """Run one call with ``prompt``, and return its reply.
 
     Raises:
-        CallError: The call failed.
+        ClaudeError: The call failed: it printed an error, no valid reply, or
+            exited non-zero.
         OSError: Claude Code couldn't be started.
     """
     schema = options.schema.read_text(encoding='utf-8')
     status, stdout, stderr = await _run(
-        make_command(options, schema),
+        make_claude_command(options, schema),
         prompt,
         options.config_dir or find_config_dir(),
     )
     if status != 0 and not stdout.strip():
-        raise CallError(f'claude exited {status}: {_shorten(stderr)}')
-    return to_reply(stdout)
+        error = _shorten(stderr)
+        raise ClaudeError(
+            f'claude exited {status}: {error}', account=_is_account(error)
+        )
+    reply = to_reply(stdout)
+    if status != 0:
+        raise ClaudeError(f'claude exited {status} after printing a result')
+    return reply

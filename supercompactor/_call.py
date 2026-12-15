@@ -154,7 +154,8 @@ def _parse_reply(stdout: bytes) -> Reply:
 
 
 async def call(command: Sequence[str], prompt: str, timeout: float) -> Reply:
-    """Run the call once, with the prompt on stdin.
+    """Run the call once, with the prompt on stdin, in a process group of its
+    own, so a call that's ended, as on a timeout, ends with its children.
 
     Raises:
         CallError: It exited non-zero, timed out, or printed no valid reply.
@@ -163,7 +164,7 @@ async def call(command: Sequence[str], prompt: str, timeout: float) -> Reply:
     try:
         async with asyncio.timeout(timeout):
             status, stdout, stderr = await _process.communicate(
-                command, prompt.encode()
+                command, prompt.encode(), new_session=True
             )
     except TimeoutError as error:
         raise CallError(f'the call timed out after {timeout:g}s') from error

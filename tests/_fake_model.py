@@ -7,19 +7,23 @@ Each run takes the next reply from ``DIR/replies.json``, a list of objects:
   it is (default ``{"records": []}``);
 - ``status``: the exit status (default 0);
 - ``stderr``: what to print on stderr;
-- ``rename``: two paths, the first to be renamed to the second before replying.
+- ``rename``: two paths, the first to be renamed to the second before replying;
+- ``sleep``: seconds to sleep before replying.
 
 Past the last reply, it replies ``{"records": []}``. Run N saves its stdin to
-``DIR/prompt-N.txt`` and its arguments to ``DIR/args-N.json``.
+``DIR/prompt-N.txt``, its arguments to ``DIR/args-N.json``, and when it started
+and ended, as ``time.time()``, to ``DIR/times-N.json``.
 """
 
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
 def main() -> None:
+    started = time.time()
     directory = Path(sys.argv[1])
     number = len(list(directory.glob('prompt-*.txt')))
     (directory / f'prompt-{number}.txt').write_text(sys.stdin.read())
@@ -28,6 +32,8 @@ def main() -> None:
     reply = replies[number] if number < len(replies) else {}
     if 'rename' in reply:
         os.rename(*reply['rename'])
+    time.sleep(reply.get('sleep', 0))
+    (directory / f'times-{number}.json').write_text(json.dumps([started, time.time()]))
     output = reply.get('output', {'records': []})
     print(output if isinstance(output, str) else json.dumps(output))
     print(reply.get('stderr', ''), file=sys.stderr)

@@ -192,9 +192,10 @@ cursor, until a read doesn't say there's more.
   last window is live again.
 - **To keep your context small,** hand each window to a subagent instead of
   reading it yourself. Give it the Records and Rules sections of this brief
-  and of the summarizer instructions, your inputs, and the exact `turns` command for its window, and tell it that it
-  handles only that window and only writes records: its records are backfill
-  if its read says there's more, and always when backfilling an earlier range.
+  and of the summarizer instructions, your inputs, and the exact `turns`
+  command for its window, and tell it that it handles only that window and
+  only writes records: its records are backfill if its read says there's more,
+  and always when backfilling an earlier range.
   It reports back only the `next:` cursor and whether the read said there's
   more. Save the cursor yourself once it has.
 - **Once caught up,** look at the backfilled topics in your snapshot, and write

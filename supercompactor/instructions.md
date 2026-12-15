@@ -19,7 +19,7 @@ A request gives you, in order:
 - **Window:** whether the window is live, or backfill: past turns being caught
   up on, with more after them.
 - **Open topics:** each open or waiting topic's latest record, the most recent
-  first, then the slugs and titles of recently dormant topics.
+  first, then the slug and title of each recently dormant topic.
 - **Re-assert,** on a live window only: the topics whose latest record was
   written while catching up.
 - **Transcript:** the window, as one JSON string. A `--- transcript ID ---`
@@ -39,7 +39,8 @@ are marked as backfill, so readers don't take them as news.
 
 **Re-asserting.** For each topic the request lists to re-assert, write a live
 record on it if its wait or work is still current, so a pending `needs_*`
-reaches the orchestrator.
+reaches the orchestrator. If a backfilled wait is no longer current, clear it
+with a live `summary`, or `topic_dormant` if the topic is done.
 
 ## Records
 

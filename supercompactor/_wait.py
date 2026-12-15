@@ -208,8 +208,8 @@ def read_value(path: Path) -> str | None:
 
 
 def save_value(path: Path, value: str) -> None:
-    """Replace a one-line file, such as the cursor, at once, so a reader never
-    sees half of it."""
+    """Replace a file, such as the cursor, with ``value`` and a newline, at
+    once, so a reader never sees half of it."""
     temporary = path.with_name(f'.{path.name}.{os.getpid()}')
     temporary.write_text(f'{value}\n', encoding='utf-8')
     os.replace(temporary, path)
