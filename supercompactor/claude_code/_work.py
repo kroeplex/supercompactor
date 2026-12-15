@@ -9,7 +9,8 @@ so is in what it started and hasn't heard back from:
   subagent run asynchronously, until a task notification names it or
   ``TaskStop`` stops it;
 - a scheduled prompt, ``CronCreate``: a recurring one until ``CronDelete``
-  removes it, a one-shot one until its prompt arrives or it's removed.
+  removes it, it expires, or a snapshot the app takes at a compaction leaves
+  it out; a one-shot one until its prompt arrives or it's removed.
 
 What else can wake a session isn't read: a ``Monitor``, a subagent resumed by
 ``SendMessage``, and scheduled prompts or tasks that ended with the process.
@@ -21,6 +22,9 @@ from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 
 _UPDATE_PLAN = 'mcp__ccd_turn__update_plan'
@@ -36,8 +40,8 @@ _COMPLETED = 'completed'
 _LAUNCHED = re.compile(
     r'^(?:Command running in background with ID: '
     r'|Async agent launched\b.*?\bagentId: '
-    r'|Command did not complete within its \d+s timeout'
-    r' and was moved to the background \(ID: '
+    r'|Command (?:did not complete within its \d+s timeout and )?'
+    r'was moved to the background \(ID: '
     r'|Command was manually backgrounded by user with ID: )'
     r'([\w-]+)',
     re.DOTALL,
@@ -46,7 +50,17 @@ _LAUNCHED = re.compile(
 
 _NOTIFICATION = '<task-notification>'
 _NOTIFIED_TASK = re.compile(r'<task-id>([^<\s]+)</task-id>')
-_SCHEDULED = re.compile(r'^Scheduled (?:recurring job|one-shot task) ([0-9a-f]+)')
+_SCHEDULED = re.compile(
+    r'^Scheduled (recurring job|one-shot task) ([0-9a-f]+)'
+    r'(?:.*?Auto-expires after (\d+) days?)?',
+    re.DOTALL,
+)
+_COMMAND = re.compile(
+    r'<command-name>(.*?)</command-name>.*?<command-args>(.*?)</command-args>',
+    re.DOTALL,
+)
+"""A slash command's prompt, as a scheduled one arrives."""
+_CRON_CARRY = 'session_cron_carry'
 _INTERRUPTED = '[Request interrupted by user'
 _LOCAL_COMMAND = ('<command-name>', '<local-command-')
 
@@ -55,6 +69,7 @@ _BACKGROUND_TOOLS = frozenset({'Bash', 'Agent', 'Task'})
 
 _KEYWORDS = (
     '"run_in_background"',
+    '"Bash"',
     '"Agent"',
     '"Task"',
     'Command running in background',
@@ -69,6 +84,7 @@ _KEYWORDS = (
     _TASK_STOP,
     _NOTIFICATION,
     '"scheduled"',
+    _CRON_CARRY,
 )
 """What a line has to hold, besides an awaited call's ID, for the forward read
 to parse it."""
@@ -95,6 +111,7 @@ class _Cron:
     prompt: str
     recurring: bool
     cron_id: str | None = None
+    expires: datetime | None = None
 
 
 @dataclass
@@ -129,7 +146,7 @@ def _describe_call(name: str, tool_input: dict[str, object]) -> str:
         if name == 'Bash'
         else tool_input.get('description') or tool_input.get('cron')
     )
-    text = _turns.shorten(str(detail or ''), _DESCRIPTION_CHARS)
+    text = _turns.shorten(' '.join(str(detail or '').split()), _DESCRIPTION_CHARS)
     return f'{name}: {text}'
 
 
@@ -208,9 +225,32 @@ def _note_call(reader: _Reader, block: dict[str, object]) -> None:
         reader.calls[call_id] = _describe_call(name, tool_input)
 
 
-def _note_result(reader: _Reader, block: dict[str, object]) -> None:
-    """Note a tool result: an ``update_plan`` call's, or one that started a
-    background task or scheduled a prompt."""
+def _read_time(entry: dict[str, object]) -> datetime | None:
+    """When an entry was written, or None if it doesn't say."""
+    stamp = entry.get('timestamp')
+    try:
+        time = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
+    except ValueError:
+        time = None
+    return time
+
+
+def _note_scheduled(
+    cron: _Cron, scheduled: re.Match[str], time: datetime | None
+) -> None:
+    """Note what a ``CronCreate`` result says of its prompt: its ID, whether it
+    recurs, and when it expires."""
+    days = scheduled.group(3)
+    cron.cron_id = scheduled.group(2)
+    cron.recurring = scheduled.group(1) == 'recurring job'
+    cron.expires = time + timedelta(days=int(days)) if days and time else None
+
+
+def _note_result(
+    reader: _Reader, block: dict[str, object], time: datetime | None
+) -> None:
+    """Note a tool result, written at <time>: an ``update_plan`` call's, or one
+    that started a background task or scheduled a prompt."""
     call_id = str(block.get('tool_use_id', ''))
     text = _turns.flatten(block.get('content')).strip()
     plan = reader.plans.pop(call_id, None)
@@ -223,14 +263,28 @@ def _note_result(reader: _Reader, block: dict[str, object]) -> None:
             call_id, f'background task {launched.group(1)}'
         )
     elif scheduled and call_id in reader.crons:
-        reader.crons[call_id].cron_id = scheduled.group(1)
+        _note_scheduled(reader.crons[call_id], scheduled, time)
+
+
+def _restate_command(text: str) -> str:
+    """A slash command's prompt as it was scheduled, such as ``/loop 4m tick``;
+    the prompt itself if it isn't one."""
+    command = _COMMAND.search(text)
+    return (
+        f'{command.group(1).strip()} {command.group(2).strip()}'.strip()
+        if command
+        else text
+    )
 
 
 def _is_done_cron(cron: _Cron, text: str, scheduled: bool) -> bool:
-    """Whether a prompt is a one-shot scheduled prompt's arriving: alone, or
-    joined with others that fired with it."""
-    return not cron.recurring and (
-        cron.prompt == text or (scheduled and bool(cron.prompt) and cron.prompt in text)
+    """Whether a scheduled prompt is a one-shot one's arriving: alone, as a
+    slash command, or joined with others that fired with it."""
+    return (
+        not cron.recurring
+        and scheduled
+        and bool(cron.prompt)
+        and (cron.prompt == _restate_command(text) or cron.prompt in text)
     )
 
 
@@ -260,6 +314,23 @@ def _read_queued(entry: dict[str, object]) -> str:
     )
 
 
+def _read_carried(entry: dict[str, object]) -> set[str] | None:
+    """The IDs of the scheduled prompts a snapshot the app takes at a
+    compaction lists; None for other entries."""
+    attachment = entry.get('attachment')
+    attachment = attachment if isinstance(attachment, dict) else {}
+    tasks = attachment.get('tasks')
+    return (
+        {
+            str(task.get('id'))
+            for task in (tasks if isinstance(tasks, list) else [])
+            if isinstance(task, dict)
+        }
+        if attachment.get('type') == _CRON_CARRY
+        else None
+    )
+
+
 def _read(reader: _Reader, entry: dict[str, object]) -> None:
     """Note a main-thread message's tool calls, tool results or prompt."""
     message = entry.get('message')
@@ -278,9 +349,13 @@ def _read(reader: _Reader, entry: dict[str, object]) -> None:
                 _note_call(reader, block)
     elif kind == 'user' and results:
         for block in results:
-            _note_result(reader, block)
+            _note_result(reader, block, _read_time(entry))
     elif kind == 'user':
         _note_prompt(reader, _turns.flatten(content).strip(), scheduled)
+    elif kind == 'attachment' and (carried := _read_carried(entry)) is not None:
+        reader.crons = {
+            key: cron for key, cron in reader.crons.items() if cron.cron_id in carried
+        }
     elif kind == 'attachment':
         _note_prompt(reader, _read_queued(entry), scheduled)
 
@@ -363,11 +438,12 @@ def _has_turn_ended(transcripts: Sequence[Path]) -> bool:
     return ended
 
 
-def read_work(transcripts: Sequence[Path]) -> Work:
+def read_work(transcripts: Sequence[Path], now: datetime | None = None) -> Work:
     """What a session's latest turn left open, across its transcripts in
-    order. Each transcript is read once forward, parsing only the lines that
-    could change the task list or what's pending, and the current one, the
-    last, backward from its end to its latest main-thread message."""
+    order, as of <now>, the current time by default. Each transcript is read
+    once forward, parsing only the lines that could change the task list or
+    what's pending, and the current one, the last, backward from its end to its
+    latest main-thread message."""
     reader = _Reader()
     for entry in _read_entries(reader, transcripts):
         _read(reader, entry)
@@ -375,9 +451,14 @@ def read_work(transcripts: Sequence[Path]) -> Work:
         (text for text, status in reversed(reader.steps) if status == _IN_PROGRESS),
         None,
     )
+    now = now or datetime.now(UTC)
     waits_on = (
         *reader.tasks.values(),
-        *(cron.description for cron in reader.crons.values()),
+        *(
+            cron.description
+            for cron in reader.crons.values()
+            if cron.expires is None or cron.expires > now
+        ),
     )
     return Work(
         step=(

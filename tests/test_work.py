@@ -1,5 +1,8 @@
 import pytest
 from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from supercompactor import claude_code
 from tests._claude_code import prompt
@@ -43,6 +46,18 @@ def _notify(task_id: str) -> str:
         '<tool-use-id>t1</tool-use-id>\n<status>completed</status>\n'
         '</task-notification>'
     )
+
+
+def _carry(*cron_ids: str) -> dict[str, object]:
+    """The snapshot of scheduled prompts the app takes at a compaction."""
+    tasks = [{'id': cron_id, 'recurring': True} for cron_id in cron_ids]
+    return {
+        'type': 'attachment',
+        'uuid': 'c1',
+        'timestamp': '2026-12-01T12:00:03.000Z',
+        'isSidechain': False,
+        'attachment': {'type': 'session_cron_carry', 'tasks': tasks},
+    }
 
 
 def _end(uuid: str) -> dict[str, object]:
@@ -213,9 +228,29 @@ class _Launch:
                 {'command': 'make test'},
                 'Command did not complete within its 120s timeout and was moved'
                 ' to the background (ID: b1). Output is …',
-                'background task b1',
+                'Bash: make test',
             ),
             id='timed-out',
+        ),
+        pytest.param(
+            _Launch(
+                'Bash',
+                {'command': 'make test'},
+                'Command was moved to the background (ID: b1) so that a message'
+                ' that arrived while it was running can reach you.',
+                'Bash: make test',
+            ),
+            id='moved-for-a-message',
+        ),
+        pytest.param(
+            _Launch(
+                'Bash',
+                {'command': 'until make test;\n  do sleep 5;\ndone'},
+                'Command was moved to the background (ID: b1) after running for'
+                ' 30s. Output is …',
+                'Bash: until make test; do sleep 5; done',
+            ),
+            id='moved-after-running',
         ),
     ],
 )
@@ -251,7 +286,11 @@ def test_read_work__a_foreground_call_waits_on_nothing(tmp_path: Path) -> None:
 
 
 _ONE_SHOT = 'Scheduled one-shot task c1a2 (7 * * * *). It will fire once.'
-_RECURRING = 'Scheduled recurring job c1a2 (7 * * * *). Session-only.'
+_RECURRING = (
+    'Scheduled recurring job c1a2 (Every hour at :07). Session-only.'
+    ' Auto-expires after 30 days. Use CronDelete to cancel sooner.'
+)
+_CREATED = datetime(2026, 12, 1, 12, 0, 2, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
@@ -288,6 +327,18 @@ _RECURRING = 'Scheduled recurring job c1a2 (7 * * * *). Session-only.'
             True,
             id='deleted-without-id',
         ),
+        pytest.param(
+            True,
+            [_carry('c1a2', 'e5f6')],
+            True,
+            id='carried',
+        ),
+        pytest.param(
+            True,
+            [_carry('e5f6')],
+            False,
+            id='left-out-of-a-carry',
+        ),
     ],
 )
 def test_read_work__a_scheduled_prompt(
@@ -295,20 +346,47 @@ def test_read_work__a_scheduled_prompt(
 ) -> None:
     entries = [
         prompt('u1', 'Go'),
-        _call(
-            'a1',
-            't1',
-            'CronCreate',
-            cron='7 * * * *',
-            prompt='Check CI',
-            recurring=recurring,
-        ),
+        _call('a1', 't1', 'CronCreate', cron='7 * * * *', prompt='Check CI'),
         tool_result('r1', 't1', _RECURRING if recurring else _ONE_SHOT),
         *tail,
         _end('a4'),
     ]
     expected = ('CronCreate: 7 * * * *',) if waits else ()
     assert _read(tmp_path, entries).waits_on == expected
+
+
+def test_read_work__a_one_shot_slash_command_fires(tmp_path: Path) -> None:
+    fired = (
+        '<command-message>loop</command-message>\n'
+        '<command-name>/loop</command-name>\n'
+        '<command-args>4m bebot tick</command-args>'
+    )
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'CronCreate', cron='7 * * * *', prompt='/loop 4m bebot tick'),
+        tool_result('r1', 't1', _ONE_SHOT),
+        prompt('u2', fired, isMeta=True, turnOrigin='scheduled'),
+        _end('a4'),
+    ]
+    assert not _read(tmp_path, entries).waits_on
+
+
+@pytest.mark.parametrize(
+    ('days', 'waits'),
+    [pytest.param(29, True, id='live'), pytest.param(30, False, id='expired')],
+)
+def test_read_work__a_recurring_prompt_expires(
+    tmp_path: Path, days: int, waits: bool
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'CronCreate', cron='7 * * * *', prompt='Check CI'),
+        tool_result('r1', 't1', _RECURRING),
+        _end('a4'),
+    ]
+    transcript = write_transcript(tmp_path, 'a', entries)
+    work = claude_code.read_work([transcript], now=_CREATED + timedelta(days=days))
+    assert bool(work.waits_on) == waits
 
 
 def test_read_work__ignores_a_subagent_s_calls(tmp_path: Path) -> None:
