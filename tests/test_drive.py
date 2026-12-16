@@ -821,7 +821,7 @@ def test_make_watch_config() -> None:
     assert (source['type'], source['path'], source['delay']) == (
         'file',
         '/t/b.jsonl',
-        '15s',
+        '2s',
     )
     turn_end = {'type': 'assistant', 'message.stop_reason': 'end_turn'}
     assert source['include'] == [{**turn_end, 'isSidechain': False}]
