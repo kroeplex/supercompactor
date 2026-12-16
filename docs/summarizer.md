@@ -247,8 +247,9 @@ sources:
 ```
 
 The delay batches turn ends that land within seconds of each other into one
-wake. A reader sees a record about the delay plus a model call after its turn
-ends, so a longer delay costs it that much latency for each wake it saves.
+wake. A longer one saves few wakes, since most turn ends are minutes apart and
+`--skip` already sleeps through the routine ones, but a reader sees every
+record that much later: about the delay plus the wake after its turn ends.
 
 Run `supercompactor claude-code wait SESSION --state STATE` in the background,
 with `STATE` as an absolute path, adding `--skip 'SKIP'` given `SKIP`. It runs
