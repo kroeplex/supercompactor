@@ -243,13 +243,12 @@ sources:
     include:
       - {type: assistant, message.stop_reason: end_turn, isSidechain: false}
     fields: [uuid, timestamp]
-    delay: 15s
+    delay: 2s
 ```
 
-The delay batches a burst of turn ends into one wake while keeping a record no
-more than about a minute behind its turn. A longer delay saves few wakes,
-since most turn ends are minutes apart and `--skip` already sleeps through the
-routine ones, but every wake it does save costs a reader that much latency.
+The delay batches turn ends that land within seconds of each other into one
+wake. A reader sees a record about the delay plus a model call after its turn
+ends, so a longer delay costs it that much latency for each wake it saves.
 
 Run `supercompactor claude-code wait SESSION --state STATE` in the background,
 with `STATE` as an absolute path, adding `--skip 'SKIP'` given `SKIP`. It runs
