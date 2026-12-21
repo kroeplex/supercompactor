@@ -30,7 +30,6 @@ import logging
 import os
 import pydantic
 import re
-import tempfile
 import time
 import yaml
 from . import _call
@@ -524,7 +523,6 @@ class Driver:
     """
 
     options: Options
-    files: _call.Files
     _slots: asyncio.Semaphore = field(init=False)
     _pause: Pause = field(init=False)
     _tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False)
@@ -564,12 +562,13 @@ class Driver:
             '\n'.join(window.turns.lines),
             backfill=window.backfill,
         )
-        command = _call.make_command(self.options.call, self.files)
         async with self._slots:
             await self._pause.wait()
-            started = time.monotonic()
-            reply = await _call.call(command, prompt, self.options.call_timeout)
-            seconds = time.monotonic() - started
+            with _call.written_files() as files:
+                command = _call.make_command(self.options.call, files)
+                started = time.monotonic()
+                reply = await _call.call(command, prompt, self.options.call_timeout)
+                seconds = time.monotonic() - started
         self._pause.backoff.reset()
         _log_usage(state, window, len(reply.records), seconds, reply.usage)
         return resolve(reply, state.name, config, window)
@@ -776,6 +775,4 @@ class Driver:
 async def drive(options: Options) -> None:
     """Drive every subject under ``options.states`` that has a config, until
     cancelled."""
-    with tempfile.TemporaryDirectory(prefix='supercompactor-drive-') as directory:
-        files = _call.write_files(Path(directory))
-        await Driver(options, files).run()
+    await Driver(options).run()

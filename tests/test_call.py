@@ -113,6 +113,13 @@ def _is_running(pid: int) -> bool:
     return running
 
 
+def test_written_files() -> None:
+    with _call.written_files() as files:
+        assert files.instructions.is_file() and files.schema.is_file()
+        directory = files.schema.parent
+    assert not directory.exists()
+
+
 def test_write_files(tmp_path: Path) -> None:
     files = _call.write_files(tmp_path)
     instructions = files.instructions.read_text(encoding='utf-8')

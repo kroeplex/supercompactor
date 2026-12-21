@@ -119,8 +119,6 @@ async def _make_fixture(
     sessions_dir, projects_dir, _, _ = write_history(tmp_path, entries)
     model = tmp_path / 'model'
     model.mkdir()
-    files_dir = tmp_path / 'files'
-    files_dir.mkdir()
     store = await GitStore.init(tmp_path / 'store')
     options = _drive.Options(
         store=store,
@@ -132,10 +130,7 @@ async def _make_fixture(
         max_backoff_seconds=0,
     )
     fixture = _Fixture(
-        driver=_drive.Driver(
-            _replace_options(options, **overrides),
-            _call.write_files(files_dir),
-        ),
+        driver=_drive.Driver(_replace_options(options, **overrides)),
         store=store,
         states=tmp_path / 'states',
         model=model,
@@ -197,9 +192,10 @@ async def test_Driver__wake(fixture: _Fixture) -> None:
         f'[{_at(3)}] user: Step 3',
         f'[{_at(3, 1)}] assistant: Done.',
     ]
-    assert json.loads((fixture.model / 'args-0.json').read_text()) == [
-        str(fixture.driver.files.instructions),
-    ]
+    # The call's own instructions, removed once it returned.
+    (instructions,) = map(Path, json.loads((fixture.model / 'args-0.json').read_text()))
+    assert instructions.name == _call.INSTRUCTIONS
+    assert not instructions.parent.exists()
     (line,) = (fixture.state / 'usage.jsonl').read_text().splitlines()
     logged = json.loads(line)
     assert (logged['window'], logged['records'], logged['usage']) == ('live', 1, usage)
