@@ -309,7 +309,8 @@ in a task of its own:
 The call is `--call`, a command split as a shell would but run without one.
 `{instructions}` and `{schema}` in an argument become the paths of the
 packaged instructions (`supercompactor/instructions.md`) and the output's JSON
-schema, written to a temporary directory for the process's life. It gets the
+schema, written for each call into a temporary directory of its own and
+removed when it returns, so a command reads them during the call. It gets the
 prompt on stdin and prints `{"records": [...]}`, optionally with `usage`, of
 `input`, `cache_read`, `cache_write` and `output` tokens; other keys, there or
 in `usage`, are ignored. An exit other than 0, output that isn't that, or a

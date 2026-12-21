@@ -14,11 +14,14 @@ one host or auth scheme. Its contract:
 """
 
 import asyncio
+import contextlib
 import importlib.resources
 import json
 import pydantic
+import tempfile
 from . import _process
 from . import _record
+from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,17 +112,25 @@ class Files:
     schema: Path
 
 
-def write_files(directory: Path) -> Files:
-    """Write the instructions and the output schema into ``directory``."""
-    files = Files(
-        instructions=directory / INSTRUCTIONS,
-        schema=directory / 'schema.json',
-    )
-    text = importlib.resources.files(__package__).joinpath(INSTRUCTIONS).read_text()
-    files.instructions.write_text(text, encoding='utf-8')
-    schema = ModelOutput.model_json_schema()
-    files.schema.write_text(json.dumps(schema, indent=2), encoding='utf-8')
-    return files
+@contextlib.contextmanager
+def written_files() -> Iterator[Files]:
+    """The instructions and the output schema, written for one call into a
+    temporary directory of its own and removed after it.
+
+    A long-running process writes them per call, since the system may clean
+    out a temporary directory whose files go unchanged for days.
+    """
+    with tempfile.TemporaryDirectory(prefix='supercompactor-call-') as name:
+        directory = Path(name)
+        files = Files(
+            instructions=directory / INSTRUCTIONS,
+            schema=directory / 'schema.json',
+        )
+        text = importlib.resources.files(__package__).joinpath(INSTRUCTIONS).read_text()
+        files.instructions.write_text(text, encoding='utf-8')
+        schema = ModelOutput.model_json_schema()
+        files.schema.write_text(json.dumps(schema, indent=2), encoding='utf-8')
+        yield files
 
 
 def make_command(template: Sequence[str], files: Files) -> list[str]:

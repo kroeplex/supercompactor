@@ -113,11 +113,13 @@ def _is_running(pid: int) -> bool:
     return running
 
 
-def test_write_files(tmp_path: Path) -> None:
-    files = _call.write_files(tmp_path)
-    instructions = files.instructions.read_text(encoding='utf-8')
+def test_written_files() -> None:
+    with _call.written_files() as files:
+        directory = files.schema.parent
+        instructions = files.instructions.read_text(encoding='utf-8')
+        schema = json.loads(files.schema.read_text(encoding='utf-8'))
+    assert not directory.exists()
     assert '## Records' in instructions and '## Rules' in instructions
-    schema = json.loads(files.schema.read_text(encoding='utf-8'))
     assert schema['additionalProperties'] is False
     record = schema['$defs']['ModelRecord']
     assert record['additionalProperties'] is False
