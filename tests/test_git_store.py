@@ -5,10 +5,13 @@ import pytest
 import subprocess
 import time
 from pathlib import Path
-from supercompactor import NEEDS_REF
+from supercompactor import NEEDS_PREFIX
 from supercompactor import GitStore
 from supercompactor import StoreError
 from tests._records import make_record
+
+NEEDS_REF = f'{NEEDS_PREFIX}main'
+"""The asks of a store that ``GitStore.init`` made, writing ``main``."""
 
 
 def _git(store_dir: Path, *args: str) -> str:
@@ -242,11 +245,11 @@ async def test_GitStore__append__clears_a_dead_writer_s_index_lock(
 
 
 def _read_asks(store_dir: Path) -> list[tuple[str, str]]:
-    """Each ``needs`` commit's subject and the commit on main it names, newest first."""
+    """Each asks commit's subject and the commit on main it names, newest first."""
     log = _git(
         store_dir,
         'log',
-        '--format=%s%x00%(trailers:key=Main,valueonly)%x00',
+        '--format=%s%x00%(trailers:key=Commit,valueonly)%x00',
         NEEDS_REF,
     )
     entries = [entry.strip() for entry in log.split('\x00')]
@@ -304,7 +307,7 @@ async def test_GitStore__append__survives_a_stale_needs_lock(
 ) -> None:
     store = await GitStore.init(store_dir)
     first = await store.append([make_record(type='needs_user')])
-    needs_lock = store_dir / '.git' / 'refs' / 'heads' / 'needs.lock'
+    needs_lock = store_dir / '.git' / 'refs' / 'needs' / 'main.lock'
     needs_lock.touch()
     second = await store.append([make_record(type='needs_user', topic='second')])
     third = await store.append([make_record(type='needs_user', topic='third')])
@@ -344,7 +347,8 @@ async def test_GitStore__append__clears_a_dead_writer_s_needs_lock(
 ) -> None:
     store = await GitStore.init(store_dir)
     await store.append([make_record()])
-    needs_lock = store_dir / '.git' / 'refs' / 'heads' / 'needs.lock'
+    needs_lock = store_dir / '.git' / 'refs' / 'needs' / 'main.lock'
+    needs_lock.parent.mkdir()
     needs_lock.touch()
     old = time.time() - 120
     os.utime(needs_lock, (old, old))
@@ -362,7 +366,7 @@ async def test_GitStore__append__reads_the_chain_despite_trailer_config(
         await store.append([make_record(text=f'Routine {i}.')])
     assert _git(store_dir, 'rev-list', '--count', NEEDS_REF).strip() == '1'
     assert _git(store_dir, 'log', '-1', '--format=%b', NEEDS_REF).strip() == (
-        f'Main: {ask}'
+        f'Commit: {ask}'
     )
 
 
@@ -395,7 +399,9 @@ async def test_GitStore__append__a_broken_needs_ref_doesn_t_fail_the_append(
 ) -> None:
     store = await GitStore.init(store_dir)
     await store.append([make_record()])
-    (store_dir / '.git' / 'refs' / 'heads' / 'needs').write_text('1' * 40 + '\n')
+    needs = store_dir / '.git' / 'refs' / 'needs' / 'main'
+    needs.parent.mkdir()
+    needs.write_text('1' * 40 + '\n')
     cursor = await store.append([make_record(type='needs_user')])
     assert _git(store_dir, 'rev-parse', 'HEAD').strip() == cursor
     assert 'not moved' in caplog.text
@@ -556,3 +562,119 @@ async def test_GitStore__append__an_unreadable_log_counts_every_ask_as_new(
     again = await store.append([make_record(type='needs_user')])
     assert _read_asks(store_dir)[0][1] == again
     assert 'every ask counts as new' in caplog.text
+
+
+async def _fetch_branch(store_dir: Path, other_dir: Path, branch: str) -> None:
+    """Copy another store's branch into this one, as a sync between machines does."""
+    _git(
+        store_dir,
+        'fetch',
+        '-q',
+        str(other_dir),
+        f'refs/heads/{branch}:refs/heads/{branch}',
+    )
+
+
+async def test_GitStore__init__writes_the_branch_named(tmp_path: Path) -> None:
+    store = await GitStore.init(tmp_path / 'store', 'laptop')
+    cursor = await store.append([make_record(type='needs_user')])
+    assert await store.branch() == 'laptop'
+    assert await store.needs_ref() == f'{NEEDS_PREFIX}laptop'
+    assert await store.branches() == {'laptop': cursor}
+    assert _git(tmp_path / 'store', 'for-each-ref', '--format=%(refname)') == (
+        f'refs/heads/laptop\n{NEEDS_PREFIX}laptop\n'
+    )
+
+
+async def test_GitStore__append__clears_a_dead_writer_s_branch_lock(
+    tmp_path: Path,
+) -> None:
+    store = await GitStore.init(tmp_path / 'store', 'laptop')
+    await store.append([make_record()])
+    branch_lock = tmp_path / 'store' / '.git' / 'refs' / 'heads' / 'laptop.lock'
+    branch_lock.touch()
+    old = time.time() - 120
+    os.utime(branch_lock, (old, old))
+    await store.append([make_record(text='Later.')])
+    assert not branch_lock.exists()
+
+
+async def test_GitStore__append__refuses_without_a_branch(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    cursor = await store.append([make_record()])
+    _git(store_dir, 'checkout', '-q', '--detach', cursor)
+    with pytest.raises(StoreError, match='no branch checked out'):
+        await store.append([make_record(text='Later.')])
+
+
+async def test_GitStore__append__an_old_chain_s_main_line_still_counts(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    first = await store.append([make_record(type='needs_user')])
+    old = _git(
+        store_dir,
+        'commit-tree',
+        _git(store_dir, 'mktree').strip(),
+        '-m',
+        'alpha: needs_user release_notes',
+        '-m',
+        f'Main: {first}',
+    ).strip()
+    _git(store_dir, 'update-ref', NEEDS_REF, old)
+    await store.append([make_record(text='Routine.')])
+    assert _git(store_dir, 'rev-parse', NEEDS_REF).strip() == old
+
+
+async def test_GitStore__records__every_branch_s(tmp_path: Path) -> None:
+    laptop = await GitStore.init(tmp_path / 'laptop', 'laptop')
+    studio = await GitStore.init(tmp_path / 'studio', 'studio')
+    await laptop.append([make_record(time='2026-12-01T10:00:00Z', text='One.')])
+    await studio.append(
+        [
+            make_record(time='2026-12-01T11:00:00Z', text='Two, after a move.'),
+            make_record(subject='beta', time='2026-12-01T11:00:00Z'),
+        ],
+    )
+    await laptop.append([make_record(time='2026-12-01T12:00:00Z', text='Three.')])
+    await _fetch_branch(laptop.path, studio.path, 'studio')
+    assert await laptop.subjects() == ['alpha', 'beta']
+    assert [record['text'] for record in await laptop.records('alpha')] == [
+        'One.',
+        'Two, after a move.',
+        'Three.',
+    ]
+    assert [entry.record['text'] for entry in await laptop.read()] == ['One.', 'Three.']
+
+
+async def test_GitStore__records__a_branch_keeps_its_own_order(tmp_path: Path) -> None:
+    laptop = await GitStore.init(tmp_path / 'laptop', 'laptop')
+    studio = await GitStore.init(tmp_path / 'studio', 'studio')
+    await laptop.append(
+        [
+            make_record(time='2026-12-01T12:00:00Z', text='Late.'),
+            make_record(time='2026-12-01T09:00:00Z', text='Written after, earlier.'),
+        ],
+    )
+    await studio.append([make_record(time='2026-12-01T10:00:00Z', text='Between.')])
+    await _fetch_branch(laptop.path, studio.path, 'studio')
+    assert [record['text'] for record in await laptop.records('alpha')] == [
+        'Between.',
+        'Late.',
+        'Written after, earlier.',
+    ]
+
+
+async def test_GitStore__records__a_record_on_two_branches_once(tmp_path: Path) -> None:
+    laptop = await GitStore.init(tmp_path / 'laptop', 'laptop')
+    await laptop.append([make_record(text='Shared.'), make_record(text='Shared.')])
+    _git(laptop.path, 'branch', 'copy')
+    await laptop.append([make_record(time='2026-12-01T13:00:00Z', text='Own.')])
+    _git(laptop.path, 'checkout', '-q', 'copy')
+    await laptop.append([make_record(time='2026-12-01T14:00:00Z', text='Copy.')])
+    assert [record['text'] for record in await laptop.records('alpha')] == [
+        'Shared.',
+        'Shared.',
+        'Own.',
+        'Copy.',
+    ]

@@ -101,7 +101,7 @@ def _parse_records(stdin: TextIO, subject: str | None) -> list[_record.Record]:
 
 
 async def _init(args: argparse.Namespace) -> None:
-    await _git_store.GitStore.init(args.store_dir)
+    await _git_store.GitStore.init(args.store_dir, args.branch)
 
 
 async def _append(args: argparse.Namespace) -> None:
@@ -586,6 +586,12 @@ def _make_parser() -> argparse.ArgumentParser:
 
     init = commands.add_parser('init', help='create a git store')
     init.add_argument('store_dir', type=Path, metavar='STORE')
+    init.add_argument(
+        '--branch',
+        default='main',
+        help='the branch this store\'s appends go to, one per writer of a store'
+        ' copied between machines, such as the machine\'s name (default: main)',
+    )
     init.set_defaults(run=_init)
 
     append = commands.add_parser(

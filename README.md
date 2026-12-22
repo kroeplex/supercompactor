@@ -80,7 +80,8 @@ next: --after 0b7a…
   turn ending.
 - **The stream** is an append-only log of records per session, behind a
   pluggable driver. The first driver is a local git repo, whose commits are the
-  readers' cursor.
+  readers' cursor. Its branches let several machines share one stream, each
+  writing a branch of its own.
 - **A reconciler** keeps one summarizer per watched session.
 - **Readers,** such as an orchestrator or a dashboard, read records by cursor
   and render each session's current state.

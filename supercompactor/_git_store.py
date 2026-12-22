@@ -1,13 +1,18 @@
 """The git driver: a local repo with one log file per subject.
 
-Each append is one commit, so a commit is a cursor across every subject. Appends
-take a lock on the repo, so any number of writers can share it; pushing to a
-remote is left to a single pusher.
+Each branch is one writer's, such as one machine's: its appends go to the branch
+checked out. Each append is one commit, so a commit is a cursor across every
+subject of its branch. Appends take a lock on the repo, so any number of
+processes can append to the branch. ``subjects`` and ``records`` read every
+branch, and ``read``, by cursor, the branch checked out. Copying branches between
+repos is left to the caller: each has one writer, so pushing one's own and
+fetching the others' never conflicts.
 """
 
 import asyncio
 import contextlib
 import fcntl
+import heapq
 import json
 import logging
 import os
@@ -15,23 +20,28 @@ import time
 from . import _record
 from . import _store
 from collections.abc import AsyncIterator
+from collections.abc import Iterator
 from collections.abc import Sequence
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 
 LOG_NAME = 'log.jsonl'
 """Each subject's log, at ``<subject>/log.jsonl``."""
 
-NEEDS_REF = 'refs/heads/needs'
-"""A chain of its own, one commit per batch with a new ask, for a reader to wait on.
+NEEDS_PREFIX = 'refs/needs/'
+"""Where each branch's asks are: a chain of their own, ``refs/needs/<branch>``, one
+commit per batch with a new ask, for a reader to wait on.
 
 Each commit has an empty tree, a subject naming the batch's new asks, and a
-``Main:`` trailer naming the commit on ``main`` that holds them, so a reader
-waiting on the ref is woken once per new ask, not for every commit ``main``
+``Commit:`` trailer naming the commit on the branch that holds them, so a reader
+waiting on the ref is woken once per new ask, not for every commit the branch
 got in between.
 """
 
-_MAIN_TRAILER = 'Main'
-"""The trailer on a ``NEEDS_REF`` commit naming its commit on ``main``."""
+_COMMIT_TRAILERS = ('Commit', 'Main')
+"""The trailers on an asks commit naming its commit on the branch: the second is
+how chains written when a store had one branch, ``main``, name it."""
 
 _NEEDS_GREP = ': needs_'
 """How a commit message names a new ask (see ``_describe_record``)."""
@@ -47,8 +57,8 @@ _LOCK_NAME = 'supercompactor.lock'
 _STALE_LOCK_SECONDS = 60
 """A git lock file this old, seen under the append lock, is a dead writer's."""
 
-_GIT_LOCKS = ('index.lock', 'refs/heads/main.lock', 'refs/heads/needs.lock')
-"""The git lock files an append takes, relative to the git directory."""
+_BRANCHES = 'refs/heads/'
+"""Where the writers' branches are: every branch here is one."""
 
 _REPO_VARIABLES = frozenset(
     {
@@ -78,7 +88,7 @@ def _describe_record(record: _record.Record, repeat: bool) -> str:
 
     A backfilled record reads ``<subject>: backfill <type> <topic>``, and a
     repeated ask ``<subject>: still <type> <topic>``, so neither matches
-    ``_NEEDS_GREP`` and reaches ``NEEDS_REF``; any other record reads
+    ``_NEEDS_GREP`` and reaches the branch's asks; any other record reads
     ``<subject>: <type> <topic>``.
     """
     if record.backfill:
@@ -110,6 +120,51 @@ def _parse_record(line: str, where: str) -> dict[str, object]:
     return record
 
 
+def _read_time(record: dict[str, object]) -> datetime | None:
+    """When a record was written, if it says so in a form that can be read."""
+    value = record.get('time')
+    try:
+        written = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        written = None
+    return written if written is not None and written.tzinfo is not None else None
+
+
+def _merge_logs(logs: Sequence[Sequence[dict[str, object]]]) -> list[dict[str, object]]:
+    """One subject's records from several branches' logs, each given in its own order.
+
+    Each branch keeps its order, and the branches are interleaved by when their
+    records were written, ties going to the earlier branch. A record on more than
+    one branch, as when one branch began as a copy of another, is kept as many
+    times as one branch has it.
+    """
+
+    def sort_keys(
+        index: int, log: Sequence[dict[str, object]]
+    ) -> Iterator[tuple[datetime, int, dict[str, object]]]:
+        # A running maximum keeps each branch's sequence sorted, so its order
+        # holds; a record without a readable time stays beside the one before it.
+        latest = datetime.min.replace(tzinfo=UTC)
+        for record in log:
+            written = _read_time(record)
+            latest = max(latest, written) if written is not None else latest
+            yield latest, index, record
+
+    merged: list[dict[str, object]] = []
+    seen: dict[tuple[str, int], int] = {}
+    kept: dict[str, int] = {}
+    for _, index, record in heapq.merge(
+        *(sort_keys(index, log) for index, log in enumerate(logs)),
+        key=lambda entry: entry[:2],
+    ):
+        key = json.dumps(record, sort_keys=True)
+        seen[key, index] = seen.get((key, index), 0) + 1
+        if seen[key, index] > kept.get(key, 0):
+            kept[key] = seen[key, index]
+            merged.append(record)
+    return merged
+
+
 def _parse_log(log: str) -> list[_store.Entry]:
     """The records added by each commit in ``git log -p --unified=0`` output."""
     entries: list[_store.Entry] = []
@@ -134,11 +189,11 @@ class GitStore:
         self.path = path.absolute()
 
     @classmethod
-    async def init(cls, path: Path) -> 'GitStore':
-        """Create a store at ``path``, or open the one already there."""
+    async def init(cls, path: Path, branch: str = 'main') -> 'GitStore':
+        """Create a store at ``path``, writing ``branch``, or open the one already there."""
         path.mkdir(parents=True, exist_ok=True)
         store = cls(path)
-        await store._run('git', '-C', str(store.path), 'init', '-q', '-b', 'main')
+        await store._run('git', '-C', str(store.path), 'init', '-q', '-b', branch)
         return store
 
     async def _run(self, *command: str) -> str:
@@ -187,12 +242,44 @@ class GitStore:
             has_head = True
         return has_head
 
+    async def branch(self) -> str:
+        """The branch this store's appends go to: the one checked out.
+
+        Raises:
+            StoreError: None is checked out.
+        """
+        try:
+            ref = (await self._git('symbolic-ref', '-q', 'HEAD')).strip()
+        except GitError as error:
+            raise _store.StoreError(
+                f'{self.path} has no branch checked out to append to',
+            ) from error
+        return ref.removeprefix(_BRANCHES)
+
+    async def needs_ref(self) -> str:
+        """The ref holding this store's branch's asks (see ``NEEDS_PREFIX``)."""
+        return f'{NEEDS_PREFIX}{await self.branch()}'
+
+    async def branches(self) -> dict[str, str]:
+        """Each writer's branch, by name in order, with the commit at its tip."""
+        listing = await self._git(
+            'for-each-ref', '--format=%(refname) %(objectname)', _BRANCHES
+        )
+        tips = (line.partition(' ') for line in listing.splitlines())
+        return {ref.removeprefix(_BRANCHES): commit for ref, _, commit in sorted(tips)}
+
     @contextlib.asynccontextmanager
     async def _locked(self) -> AsyncIterator[None]:
         git_dir = self._find_git_dir()
+        branch = await self.branch()
+        git_locks = (
+            'index.lock',
+            f'{_BRANCHES}{branch}.lock',
+            f'{NEEDS_PREFIX}{branch}.lock',
+        )
         with open(git_dir / _LOCK_NAME, 'w', encoding='utf-8') as lock:
             await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
-            for name in _GIT_LOCKS:
+            for name in git_locks:
                 with contextlib.suppress(FileNotFoundError):
                     git_lock = git_dir / name
                     if time.time() - git_lock.stat().st_mtime > _STALE_LOCK_SECONDS:
@@ -249,32 +336,33 @@ class GitStore:
             is_ancestor = True
         return is_ancestor
 
-    async def _read_main(self, tip: str) -> str:
-        """The commit on ``main`` a chain commit names, or the tip itself.
+    async def _read_commit(self, tip: str) -> str:
+        """The commit on the branch a chain commit names, or the tip itself.
 
-        The ``Main:`` line is read from the body directly, so trailer config
-        such as ``trailer.separators`` can't hide it. A tip without one is in
-        the previous form: a commit on ``main`` itself.
+        The ``Commit:`` line, or ``Main:`` in an older chain, is read from the
+        body directly, so trailer config such as ``trailer.separators`` can't
+        hide it. A tip without one is in the oldest form: a commit on the branch
+        itself.
         """
         body = await self._git('log', '-1', '--format=%b', tip)
         lines = [
-            line.removeprefix(f'{_MAIN_TRAILER}: ').strip()
+            line.partition(': ')[2].strip()
             for line in body.splitlines()
-            if line.startswith(f'{_MAIN_TRAILER}: ')
+            if line.partition(': ')[0] in _COMMIT_TRAILERS
         ]
         return lines[-1] if lines else tip
 
     async def _find_asks(self, tip: str) -> list[tuple[str, str]]:
-        """The commits on ``main`` with a new ask that the chain is missing.
+        """The commits on the branch with a new ask that the chain is missing.
 
         They're the ones after the commit the chain's tip names, oldest first.
-        With no tip, or one naming a commit outside ``main``'s history, only
+        With no tip, or one naming a commit outside the branch's history, only
         the latest ask counts, so a chain doesn't replay old ones.
 
         Returns:
             Each ask's commit and its message's subject.
         """
-        recorded = await self._read_main(tip) if tip else ''
+        recorded = await self._read_commit(tip) if tip else ''
         if recorded and await self._is_ancestor(recorded):
             since: tuple[str, ...] = ('--reverse', f'{recorded}..HEAD')
         else:
@@ -292,14 +380,15 @@ class GitStore:
         ]
 
     async def _sync_needs(self) -> None:
-        """Add a ``NEEDS_REF`` commit for each batch with a new ask it lacks.
+        """Add an asks commit for each batch with a new ask that the chain lacks.
 
         A failure is logged rather than raised, since the records it follows
         have landed; the next append adds what's missing.
         """
+        needs_ref = await self.needs_ref()
         try:
             tip = (
-                await self._git('for-each-ref', '--format=%(objectname)', NEEDS_REF)
+                await self._git('for-each-ref', '--format=%(objectname)', needs_ref)
             ).strip()
             asks = await self._find_asks(tip)
             parent = tip
@@ -316,14 +405,14 @@ class GitStore:
                         '-m',
                         ask,
                         '-m',
-                        f'{_MAIN_TRAILER}: {commit}',
+                        f'{_COMMIT_TRAILERS[0]}: {commit}',
                     )
                 ).strip()
             if parent != tip:
-                await self._git('update-ref', NEEDS_REF, parent)
+                await self._git('update-ref', needs_ref, parent)
         except GitError as error:
             _LOGGER.warning(
-                '%s not moved; the next append retries: %s', NEEDS_REF, error
+                '%s not moved; the next append retries: %s', needs_ref, error
             )
 
     async def _find_repeats(self, records: Sequence[_record.Record]) -> frozenset[int]:
@@ -414,6 +503,11 @@ class GitStore:
             ) from error
 
     async def read(self, since: str | None = None) -> list[_store.Entry]:
+        """Every record after ``since`` on the branch checked out, or every one there.
+
+        A cursor is a commit on that branch, so this reads that writer's stream;
+        ``subjects`` and ``records`` read every branch.
+        """
         entries: list[_store.Entry] = []
         if since is not None:
             await self._check_cursor(since)
@@ -435,21 +529,30 @@ class GitStore:
             entries = _parse_log(log)
         return entries
 
+    async def _list_subjects(self, commit: str) -> set[str]:
+        listing = await self._git('ls-tree', '-r', '--name-only', commit)
+        return {
+            path.removesuffix(f'/{LOG_NAME}')
+            for path in listing.splitlines()
+            if path.count('/') == 1 and path.endswith(f'/{LOG_NAME}')
+        }
+
     async def subjects(self) -> list[str]:
-        subjects: list[str] = []
-        if await self._has_head():
-            listing = await self._git('ls-tree', '-r', '--name-only', 'HEAD')
-            subjects = sorted(
-                path.removesuffix(f'/{LOG_NAME}')
-                for path in listing.splitlines()
-                if path.count('/') == 1 and path.endswith(f'/{LOG_NAME}')
-            )
-        return subjects
+        """The subjects with a log on any branch."""
+        subjects: set[str] = set()
+        for commit in (await self.branches()).values():
+            subjects |= await self._list_subjects(commit)
+        return sorted(subjects)
 
     async def records(self, subject: str) -> list[dict[str, object]]:
-        records: list[dict[str, object]] = []
-        if subject in await self.subjects():
-            path = f'{subject}/{LOG_NAME}'
-            log = await self._git('show', f'HEAD:{path}')
-            records = [_parse_record(line, path) for line in log.split('\n') if line]
-        return records
+        """One subject's records from every branch, merged as ``_merge_logs`` says."""
+        path = f'{subject}/{LOG_NAME}'
+        logs = []
+        for branch, commit in (await self.branches()).items():
+            if subject in await self._list_subjects(commit):
+                log = await self._git('show', f'{commit}:{path}')
+                where = f'{path} on {branch}'
+                logs.append(
+                    [_parse_record(line, where) for line in log.split('\n') if line]
+                )
+        return logs[0] if len(logs) == 1 else _merge_logs(logs)

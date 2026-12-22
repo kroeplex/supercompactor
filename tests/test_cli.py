@@ -2,6 +2,7 @@ import io
 import json
 import pytest
 import pytest_mock
+import subprocess
 import sys
 from collections.abc import Callable
 from datetime import UTC
@@ -76,6 +77,28 @@ def test_main__append_read_and_snapshot(
     snapshots = json.loads(run('snapshot', '--json'))
     assert [snapshot['subject'] for snapshot in snapshots] == ['alpha', 'beta']
     assert run('snapshot', '--audience', 'private') == ''
+
+
+def test_main__snapshot__every_branch(run: Run, tmp_path: Path) -> None:
+    laptop = tmp_path / 'laptop'
+    studio = tmp_path / 'studio'
+    run('init', '--branch', 'laptop', str(laptop))
+    run('init', '--branch', 'studio', str(studio))
+    run(
+        'append',
+        '--store',
+        str(laptop),
+        stdin=make_record(time='2026-12-01T10:00:00Z', text='Before.').to_json() + '\n',
+    )
+    moved = make_record(type='needs_user', time='2026-12-01T11:00:00Z')
+    run('append', '--store', str(studio), stdin=moved.to_json() + '\n')
+    subprocess.run(
+        ['git', '-C', str(laptop), 'fetch', '-q', str(studio), 'studio:studio'],
+        check=True,
+    )
+    (snapshot,) = json.loads(run('snapshot', '--store', str(laptop), '--json'))
+    assert snapshot['subject'] == 'alpha'
+    assert [topic['state'] for topic in snapshot['topics']] == ['needs_user']
 
 
 @pytest.mark.parametrize(
