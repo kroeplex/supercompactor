@@ -83,8 +83,8 @@ next: --after 0b7a…
   readers' cursor. Its branches let several machines share one stream, each
   writing a branch of its own.
 - **A reconciler** keeps one summarizer per watched session.
-- **Readers,** such as an orchestrator or a dashboard, read records by cursor
-  and render each session's current state.
+- **Readers,** such as an orchestrator or a dashboard, read records by cursor,
+  one per branch, and render each session's current state.
 
 ## License
 

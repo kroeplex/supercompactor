@@ -4,9 +4,9 @@ Each branch is one writer's, such as one machine's: its appends go to the branch
 checked out. Each append is one commit, so a commit is a cursor across every
 subject of its branch. Appends take a lock on the repo, so any number of
 processes can append to the branch. ``subjects`` and ``records`` read every
-branch, and ``read``, by cursor, the branch checked out. Copying branches between
-repos is left to the caller: each has one writer, so pushing one's own and
-fetching the others' never conflicts.
+branch, and ``read``, by cursor, one branch. Copying branches between repos is
+left to the caller: each has one writer, so pushing one's own and fetching the
+others' never conflicts.
 """
 
 import asyncio
@@ -140,7 +140,8 @@ def _merge_logs(logs: Sequence[Sequence[dict[str, object]]]) -> list[dict[str, o
     """
 
     def sort_keys(
-        index: int, log: Sequence[dict[str, object]]
+        index: int,
+        log: Sequence[dict[str, object]],
     ) -> Iterator[tuple[datetime, int, dict[str, object]]]:
         # A running maximum keeps each branch's sequence sorted, so its order
         # holds; a record without a readable time stays beside the one before it.
@@ -189,14 +190,40 @@ class GitStore:
         self.path = path.absolute()
 
     @classmethod
-    async def init(cls, path: Path, branch: str = 'main') -> 'GitStore':
-        """Create a store at ``path``, writing ``branch``, or open the one already there."""
+    async def init(
+        cls,
+        path: Path,
+        branch: str | None = None,
+    ) -> 'GitStore':
+        """Create a store at ``path``, writing ``branch``, ``main`` by default, or
+        open the one already there.
+
+        Raises:
+            StoreError: The store already there writes another branch.
+        """
         path.mkdir(parents=True, exist_ok=True)
         store = cls(path)
-        await store._run('git', '-C', str(store.path), 'init', '-q', '-b', branch)
+        await store._run(
+            'git',
+            '-C',
+            str(store.path),
+            'init',
+            '-q',
+            '-b',
+            branch or 'main',
+        )
+        if branch is not None and (current := await store.read_branch()) != branch:
+            raise _store.StoreError(
+                f'{store.path} writes {current}, not {branch}: rename the branch and'
+                ' its asks with every writer stopped',
+            )
         return store
 
-    async def _run(self, *command: str) -> str:
+    async def _run_bytes(
+        self,
+        *command: str,
+        stdin: bytes = b'',
+    ) -> bytes:
         environment = {
             name: value
             for name, value in os.environ.items()
@@ -204,15 +231,18 @@ class GitStore:
         }
         process = await asyncio.create_subprocess_exec(
             *command,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=environment,
         )
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await process.communicate(stdin)
         if process.returncode != 0:
             raise GitError(f'git failed: {stderr.decode().strip()}')
-        return stdout.decode()
+        return stdout
+
+    async def _run(self, *command: str) -> str:
+        return (await self._run_bytes(*command)).decode()
 
     def _find_git_dir(self) -> Path:
         git_dir = self.path / '.git'
@@ -222,56 +252,90 @@ class GitStore:
             )
         return git_dir
 
-    async def _git(self, *args: str) -> str:
+    async def _git_bytes(
+        self,
+        *args: str,
+        stdin: bytes = b'',
+    ) -> bytes:
         """Run git on this store's repo only, whatever repo encloses it."""
-        return await self._run(
+        return await self._run_bytes(
             'git',
             '-C',
             str(self.path),
             f'--git-dir={self._find_git_dir()}',
             f'--work-tree={self.path}',
             *args,
+            stdin=stdin,
         )
 
-    async def _has_head(self) -> bool:
-        try:
-            await self._git('rev-parse', '--verify', '-q', 'HEAD')
-        except GitError:
-            has_head = False
-        else:
-            has_head = True
-        return has_head
+    async def _git(self, *args: str) -> str:
+        return (await self._git_bytes(*args)).decode()
 
-    async def branch(self) -> str:
+    async def _has_commit(self, revision: str) -> bool:
+        try:
+            await self._git(
+                'rev-parse',
+                '--verify',
+                '-q',
+                f'{revision}^{{commit}}',
+            )
+        except GitError:
+            has_commit = False
+        else:
+            has_commit = True
+        return has_commit
+
+    async def read_branch(self) -> str:
         """The branch this store's appends go to: the one checked out.
 
         Raises:
             StoreError: None is checked out.
         """
         try:
-            ref = (await self._git('symbolic-ref', '-q', 'HEAD')).strip()
+            ref = (
+                await self._git(
+                    'symbolic-ref',
+                    '-q',
+                    'HEAD',
+                )
+            ).strip()
         except GitError as error:
             raise _store.StoreError(
                 f'{self.path} has no branch checked out to append to',
             ) from error
         return ref.removeprefix(_BRANCHES)
 
-    async def needs_ref(self) -> str:
+    async def find_needs_ref(self) -> str:
         """The ref holding this store's branch's asks (see ``NEEDS_PREFIX``)."""
-        return f'{NEEDS_PREFIX}{await self.branch()}'
+        return f'{NEEDS_PREFIX}{await self.read_branch()}'
 
-    async def branches(self) -> dict[str, str]:
-        """Each writer's branch, by name in order, with the commit at its tip."""
+    async def _list_refs(self, prefix: str) -> dict[str, str]:
+        """The refs under ``prefix``, by name in order without it, with their commits."""
         listing = await self._git(
-            'for-each-ref', '--format=%(refname) %(objectname)', _BRANCHES
+            'for-each-ref',
+            '--format=%(refname) %(objectname)',
+            prefix,
         )
         tips = (line.partition(' ') for line in listing.splitlines())
-        return {ref.removeprefix(_BRANCHES): commit for ref, _, commit in sorted(tips)}
+        return {ref.removeprefix(prefix): commit for ref, _, commit in sorted(tips)}
+
+    async def list_branches(self) -> dict[str, str]:
+        """Each writer's branch, by name in order, with the commit at its tip."""
+        return await self._list_refs(_BRANCHES)
+
+    async def list_needs_refs(self) -> dict[str, str]:
+        """Each branch's asks ref that exists, in order, with the commit at its tip.
+
+        A reader of every writer's asks waits on each, and runs this when its set
+        of waits might be out of date, such as after copying in other branches.
+        """
+        chains = await self._list_refs(NEEDS_PREFIX)
+        return {f'{NEEDS_PREFIX}{branch}': tip for branch, tip in chains.items()}
 
     @contextlib.asynccontextmanager
     async def _locked(self) -> AsyncIterator[None]:
         git_dir = self._find_git_dir()
-        branch = await self.branch()
+        branch = await self.read_branch()
         git_locks = (
             'index.lock',
             f'{_BRANCHES}{branch}.lock',
@@ -302,7 +366,7 @@ class GitStore:
         dirty = [line[3:] for line in status.splitlines()]
         if dirty:
             committed = set()
-            if await self._has_head():
+            if await self._has_commit('HEAD'):
                 listing = await self._git(
                     'ls-tree',
                     '--name-only',
@@ -385,10 +449,14 @@ class GitStore:
         A failure is logged rather than raised, since the records it follows
         have landed; the next append adds what's missing.
         """
-        needs_ref = await self.needs_ref()
+        needs_ref = await self.find_needs_ref()
         try:
             tip = (
-                await self._git('for-each-ref', '--format=%(objectname)', needs_ref)
+                await self._git(
+                    'for-each-ref',
+                    '--format=%(objectname)',
+                    needs_ref,
+                )
             ).strip()
             asks = await self._find_asks(tip)
             parent = tip
@@ -409,20 +477,28 @@ class GitStore:
                     )
                 ).strip()
             if parent != tip:
-                await self._git('update-ref', needs_ref, parent)
+                await self._git(
+                    'update-ref',
+                    needs_ref,
+                    parent,
+                )
         except GitError as error:
             _LOGGER.warning(
-                '%s not moved; the next append retries: %s', needs_ref, error
+                '%s not moved; the next append retries: %s',
+                needs_ref,
+                error,
             )
 
     async def _find_repeats(self, records: Sequence[_record.Record]) -> frozenset[int]:
         """Which live ``needs_*`` records repeat their topic's current ask.
 
         A live ``needs_*`` record repeats an ask when its topic's latest record,
-        backfilled ones included, committed or earlier in the batch, is a live
-        one of the same type. So a topic entering a wait, switching between the
-        two, or picking up again after a catch-up is a new ask. A log that
-        can't be read for this is logged, and its asks all count as new.
+        backfilled ones included, committed on this branch or earlier in the
+        batch, is a live one of the same type. So a topic entering a wait,
+        switching between the two, or picking up again after a catch-up is a new
+        ask. Other branches don't count: their copies can lag, and an ask hidden
+        by one would wake no one. A log that can't be read for this is logged,
+        and its asks all count as new.
 
         Returns:
             The repeats' indexes in ``records``.
@@ -435,7 +511,10 @@ class GitStore:
         latest: dict[str, dict[str, _record.Record]] = {}
         for subject in asking:
             try:
-                stored = map(_record.parse_stored, await self.records(subject))
+                stored = map(
+                    _record.parse_stored,
+                    await self.read_own_records(subject),
+                )
                 latest[subject] = _record.find_latest(
                     record for record in stored if record is not None
                 )
@@ -493,25 +572,47 @@ class GitStore:
             await self._sync_needs()
         return cursor
 
-    async def _check_cursor(self, since: str) -> None:
+    async def _check_cursor(
+        self,
+        since: str,
+        tip: str,
+    ) -> None:
         try:
             await self._git('rev-parse', '--verify', '-q', f'{since}^{{commit}}')
-            await self._git('merge-base', '--is-ancestor', since, 'HEAD')
+            await self._git(
+                'merge-base',
+                '--is-ancestor',
+                since,
+                tip,
+            )
         except GitError as error:
             raise _store.StoreError(
-                f'{since!r} is not a commit in this store\'s history',
+                f'{since!r} is not a commit in the history of {tip}',
             ) from error
 
-    async def read(self, since: str | None = None) -> list[_store.Entry]:
-        """Every record after ``since`` on the branch checked out, or every one there.
+    async def read(
+        self,
+        since: str | None = None,
+        branch: str | None = None,
+    ) -> list[_store.Entry]:
+        """Every record after ``since`` on ``branch``, or every one there.
 
-        A cursor is a commit on that branch, so this reads that writer's stream;
-        ``subjects`` and ``records`` read every branch.
+        A cursor is a commit on one branch, so a reader of several keeps one for
+        each; ``subjects`` and ``records`` read every branch.
+
+        Args:
+            branch: The branch to read, by default the one checked out.
+
+        Raises:
+            StoreError: The store has no such branch, or ``since`` isn't on it.
         """
+        tip = 'HEAD' if branch is None else f'{_BRANCHES}{branch}'
+        if branch is not None and not await self._has_commit(tip):
+            raise _store.StoreError(f'{self.path} has no branch {branch}')
         entries: list[_store.Entry] = []
         if since is not None:
-            await self._check_cursor(since)
-        if await self._has_head():
+            await self._check_cursor(since, tip)
+        if await self._has_commit(tip):
             log = await self._git(
                 'log',
                 '--reverse',
@@ -522,7 +623,7 @@ class GitStore:
                 '--no-color',
                 '--no-renames',
                 '--no-ext-diff',
-                'HEAD' if since is None else f'{since}..HEAD',
+                tip if since is None else f'{since}..{tip}',
                 '--',
                 _LOG_PATHSPEC,
             )
@@ -530,7 +631,12 @@ class GitStore:
         return entries
 
     async def _list_subjects(self, commit: str) -> set[str]:
-        listing = await self._git('ls-tree', '-r', '--name-only', commit)
+        listing = await self._git(
+            'ls-tree',
+            '-r',
+            '--name-only',
+            commit,
+        )
         return {
             path.removesuffix(f'/{LOG_NAME}')
             for path in listing.splitlines()
@@ -540,19 +646,49 @@ class GitStore:
     async def subjects(self) -> list[str]:
         """The subjects with a log on any branch."""
         subjects: set[str] = set()
-        for commit in (await self.branches()).values():
+        for commit in (await self.list_branches()).values():
             subjects |= await self._list_subjects(commit)
         return sorted(subjects)
 
-    async def records(self, subject: str) -> list[dict[str, object]]:
-        """One subject's records from every branch, merged as ``_merge_logs`` says."""
+    async def _read_logs(
+        self,
+        subject: str,
+        tips: dict[str, str],
+    ) -> list[list[dict[str, object]]]:
+        """``subject``'s records on each branch in ``tips``, by name, at its commit,
+        for those with a log, read with one ``git cat-file --batch``."""
         path = f'{subject}/{LOG_NAME}'
+        if '\n' in subject:
+            raise _store.StoreError(f'{subject!r} is not a subject')
+        output = await self._git_bytes(
+            'cat-file',
+            '--batch',
+            stdin=''.join(f'{commit}:{path}\n' for commit in tips.values()).encode(),
+        )
         logs = []
-        for branch, commit in (await self.branches()).items():
-            if subject in await self._list_subjects(commit):
-                log = await self._git('show', f'{commit}:{path}')
+        start = 0
+        for branch in tips:
+            header_end = output.index(b'\n', start)
+            header = output[start:header_end].decode().split(' ')
+            start = header_end + 1
+            if header[-1] != 'missing':
+                if header[1] != 'blob':
+                    raise _store.StoreError(f'{path} on {branch} is not a file')
+                end = start + int(header[2])
+                log = output[start:end].decode()
+                start = end + 1
                 where = f'{path} on {branch}'
                 logs.append(
                     [_parse_record(line, where) for line in log.split('\n') if line]
                 )
+        return logs
+
+    async def records(self, subject: str) -> list[dict[str, object]]:
+        """One subject's records from every branch, merged as ``_merge_logs`` says."""
+        logs = await self._read_logs(subject, await self.list_branches())
         return logs[0] if len(logs) == 1 else _merge_logs(logs)
+
+    async def read_own_records(self, subject: str) -> list[dict[str, object]]:
+        """One subject's records on the branch checked out, in append order."""
+        logs = await self._read_logs(subject, {'HEAD': 'HEAD'})
+        return logs[0] if logs else []

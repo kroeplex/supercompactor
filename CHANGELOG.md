@@ -13,9 +13,13 @@
 
 #### Move each store's asks to its branch's chain
 
-A branch's asks are now on `refs/needs/<branch>`, not `refs/heads/needs`. With
-every writer of the store stopped, move the chain, so it carries on from the
-last ask:
+A branch's asks are a chain of their own, one commit per ask, on
+`refs/needs/<branch>`. Upgrade every install that writes a store together: an
+older one moves `refs/heads/needs`, which readers no longer wait on.
+
+With every writer of the store stopped, move the chain, so it carries on from
+the last ask. Skip it if the store has no `refs/heads/needs`, as when it has
+never had an ask:
 
 ```bash
 git -C STORE update-ref --stdin <<'EOF'
@@ -26,20 +30,14 @@ commit
 EOF
 ```
 
-Point each reader waiting on `refs/heads/needs` at `refs/needs/main`, from its
-current commit: the move keeps the chain, so the reader sees no new commit.
+Point each reader waiting on `refs/heads/needs` at `refs/needs/main`, from the
+commit it last saw: the move keeps the chain, so the reader sees each ask once.
 
 To give a store's branch a name of its own, such as its machine's, rename it with
 the writers stopped: `git -C STORE branch -m main NAME`, and then
-`refs/needs/main` to `refs/needs/NAME` the same way. The commits stay as they
-are.
-
-#### Upgrade every store writer together
-
-`refs/heads/needs` becomes a chain of its own, one commit per ask. Upgrade
-every install that writes a store together: an older one moves the ref back
-onto `main`, which a reader sees as a forced move. A reader waiting on the ref
-needs no change; at the switch it sees one new commit.
+`refs/needs/main` to `refs/needs/NAME` the same way, if it exists. The commits
+stay as they are. Point each reader waiting on `refs/heads/main` or
+`refs/needs/main` at the new names.
 
 #### Shorten each summarizer's watch delay to 2s
 

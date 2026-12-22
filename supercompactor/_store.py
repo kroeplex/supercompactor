@@ -44,3 +44,7 @@ class Store(Protocol):
         """One subject's records, in append order, a driver with several writers
         interleaving theirs by when each record was written."""
         ...
+
+    async def read_own_records(self, subject: str) -> list[dict[str, object]]:
+        """One subject's records as this writer appended them, in append order."""
+        ...

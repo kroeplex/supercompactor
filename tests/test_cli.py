@@ -99,6 +99,26 @@ def test_main__snapshot__every_branch(run: Run, tmp_path: Path) -> None:
     (snapshot,) = json.loads(run('snapshot', '--store', str(laptop), '--json'))
     assert snapshot['subject'] == 'alpha'
     assert [topic['state'] for topic in snapshot['topics']] == ['needs_user']
+    (entry,) = run('read', '--store', str(laptop), '--branch', 'studio').splitlines()
+    assert json.loads(entry)['record']['type'] == 'needs_user'
+    subprocess.run(
+        [
+            'git',
+            '-C',
+            str(laptop),
+            'fetch',
+            '-q',
+            str(studio),
+            'refs/needs/*:refs/needs/*',
+        ],
+        check=True,
+    )
+    assert [
+        line.split(' ')[0]
+        for line in run('needs-refs', '--store', str(laptop)).splitlines()
+    ] == [
+        'refs/needs/studio',
+    ]
 
 
 @pytest.mark.parametrize(

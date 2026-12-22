@@ -46,11 +46,11 @@ one subject's `records`. A cursor is opaque to readers.
   repo are ignored.
 - **Branches:** each branch under `refs/heads/` is one writer's, such as one
   machine's, and a store appends to the branch checked out: `init --branch`
-  names it, `main` by default. A writer's branch is only appended to, never
-  rebased or merged, so a reader that keeps a commit can read the branch from
-  there. Copying branches between stores is left to the caller: since each
-  branch has one writer, pushing one's own and fetching the others' never
-  conflicts.
+  names it, `main` by default, and refuses an existing store that writes
+  another. A writer's branch is only appended to, never rebased or merged, so a
+  reader that keeps a commit can read the branch from there. Copying branches
+  between stores is left to the caller: since each branch has one writer,
+  pushing one's own and fetching the others' never conflicts.
 - **Isolation:** git runs on the store's own `.git` and work tree, ignoring any
   enclosing repo and the environment variables that would point it elsewhere. A
   path without a `.git` directory isn't a store.
@@ -60,18 +60,23 @@ one subject's `records`. A cursor is opaque to readers.
   `<subject>: still <type> <topic>`. A log whose committed content doesn't end
   in a newline is refused.
 - **Repeated asks:** a live `needs_*` record repeats an ask when its topic's
-  latest record, by when it happened, backfilled ones included, committed or
-  earlier in the batch, is a live record of the same type. Any other live
-  `needs_*` record is a new ask: a topic entering a wait, switching between
-  `needs_user` and `needs_orchestrator`, or picking a wait up after a
-  catch-up. Only subjects with a live `needs_*` record in the batch are read
-  for this, and a log that can't be read is logged and its asks count as new.
+  latest record, by when it happened, backfilled ones included, committed on
+  the branch checked out or earlier in the batch, is a live record of the same
+  type. Any other live `needs_*` record is a new ask: a topic entering a wait,
+  switching between `needs_user` and `needs_orchestrator`, or picking a wait up
+  after a catch-up. Other branches don't count, since their copies can lag, so
+  a subject that moves with a wait open asks again on its new branch. Only
+  subjects with a live `needs_*` record in the batch are read for this, and a
+  log that can't be read is logged and its asks count as new.
 - **Asks:** each branch's asks are a chain of their own, `refs/needs/<branch>`,
   with one commit for each batch on the branch with a new ask. Each has an empty
   tree, a subject listing the batch's new asks, and a `Commit: <commit>` line
   naming the batch's commit on the branch, so a reader waiting on the ref sees
   one new commit per new ask. A reader of every writer's asks waits on each
-  branch's chain. A chain continued from a ref in the oldest form runs on into
+  branch's chain: `needs-refs` lists them with their tips, for the reader to
+  run whenever its waits might be out of date, such as after copying in other
+  branches, and start a wait on each chain it lacks. A chain continued from a
+  ref in the oldest form runs on into
   the branch's history below the switch, so a reader tells asks by their
   `Commit:` line, or `Main:` in a chain from when a store had one branch.
   - After each append, the chain gains a commit for every such batch after the
@@ -89,16 +94,19 @@ one subject's `records`. A cursor is opaque to readers.
   asks, older than a minute is taken to be a dead writer's and removed, and
   uncommitted changes to the logs being written, such as a partial line, are
   undone.
-- **Read:** the cursor is a commit on the branch checked out. Reading after it
-  lists the lines each later commit added to a log, in commit order, splitting
-  on `\n` only. A cursor that isn't in `HEAD`'s history, a commit that removed a
-  line, or a line that isn't a JSON object is an error.
+- **Read:** the cursor is a commit on one branch, the one checked out unless
+  `--branch` names another, so a reader of several branches keeps a cursor for
+  each. Reading after it lists the lines each later commit added to a log, in
+  commit order, splitting on `\n` only. An unknown branch, a cursor that isn't
+  in the branch's history, a commit that removed a line, or a line that isn't a
+  JSON object is an error.
 - **Subjects and records** come from every branch's tip, so `snapshot`,
   `status` and `drive` see a subject whose records are on several branches,
   as when it moved between machines, as one. Its records are merged by when
   they were written, each branch keeping its own order, with ties going to the
   branch first by name. A record on several branches, as when one began as a
-  copy of another, is kept as many times as one branch has it.
+  copy of another, is kept as many times as one branch has it. One
+  `git cat-file --batch` reads a subject's log on every branch.
 - **Commits** skip hooks and signing, since nobody is there to answer a prompt,
   and logs are added even if an excludes pattern matches them.
 
@@ -295,7 +303,8 @@ in a task of its own:
   the directory. A directory whose lock stays held is skipped, and each reason
   for skipping one is logged once.
 - **A wake** reads windows until one doesn't say there's more. Each reads the
-  subject's records first: if the latest one's `source.after` equals
+  subject's records first: if the latest one on the branch checked out, whose
+  writer this is, has a `source.after` equal to
   `STATE/cursor` and its `source.end` is set and differs, its window was
   appended but its cursor wasn't saved, so the cursor becomes `end` and the
   wake reads on, without a call. Otherwise it reads the turns after the cursor

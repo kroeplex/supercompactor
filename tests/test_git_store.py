@@ -578,9 +578,14 @@ async def _fetch_branch(store_dir: Path, other_dir: Path, branch: str) -> None:
 async def test_GitStore__init__writes_the_branch_named(tmp_path: Path) -> None:
     store = await GitStore.init(tmp_path / 'store', 'laptop')
     cursor = await store.append([make_record(type='needs_user')])
-    assert await store.branch() == 'laptop'
-    assert await store.needs_ref() == f'{NEEDS_PREFIX}laptop'
-    assert await store.branches() == {'laptop': cursor}
+    assert await store.read_branch() == 'laptop'
+    assert await store.find_needs_ref() == f'{NEEDS_PREFIX}laptop'
+    assert await store.list_branches() == {'laptop': cursor}
+    assert await store.list_needs_refs() == {
+        f'{NEEDS_PREFIX}laptop': _git(
+            tmp_path / 'store', 'rev-parse', f'{NEEDS_PREFIX}laptop'
+        ).strip(),
+    }
     assert _git(tmp_path / 'store', 'for-each-ref', '--format=%(refname)') == (
         f'refs/heads/laptop\n{NEEDS_PREFIX}laptop\n'
     )
@@ -678,3 +683,59 @@ async def test_GitStore__records__a_record_on_two_branches_once(tmp_path: Path) 
         'Own.',
         'Copy.',
     ]
+
+
+async def test_GitStore__init__opens_a_store_writing_the_branch_named(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    await GitStore.init(store_dir)
+    await GitStore.init(store_dir, 'main')
+    with pytest.raises(StoreError, match='writes main, not laptop'):
+        await GitStore.init(store_dir, 'laptop')
+    assert await store.read_branch() == 'main'
+
+
+async def test_GitStore__append__an_ask_after_another_branch_s_answer_is_new(
+    tmp_path: Path,
+) -> None:
+    laptop = await GitStore.init(tmp_path / 'laptop', 'laptop')
+    studio = await GitStore.init(tmp_path / 'studio', 'studio')
+    await laptop.append([make_record(type='needs_user', time='2026-12-01T10:00:00Z')])
+    await _fetch_branch(studio.path, laptop.path, 'laptop')
+    await laptop.append([make_record(time='2026-12-01T11:00:00Z', text='Answered.')])
+    ask = await studio.append(
+        [make_record(type='needs_user', time='2026-12-01T12:00:00Z')],
+    )
+    assert _git(studio.path, 'log', '-1', '--format=%s').strip() == (
+        'alpha: needs_user release_notes'
+    )
+    assert _git(
+        studio.path, 'log', '-1', '--format=%b', f'{NEEDS_PREFIX}studio'
+    ).strip() == (f'Commit: {ask}')
+    assert [record['text'] for record in await studio.read_own_records('alpha')] == [
+        'Drafted the notes.',
+    ]
+
+
+async def test_GitStore__read__a_branch_by_name(tmp_path: Path) -> None:
+    laptop = await GitStore.init(tmp_path / 'laptop', 'laptop')
+    studio = await GitStore.init(tmp_path / 'studio', 'studio')
+    await laptop.append([make_record(text='Laptop.')])
+    first = await studio.append([make_record(text='One.')])
+    second = await studio.append([make_record(text='Two.')])
+    await _fetch_branch(laptop.path, studio.path, 'studio')
+    entries = await laptop.read(branch='studio')
+    assert [(entry.cursor, entry.record['text']) for entry in entries] == [
+        (first, 'One.'),
+        (second, 'Two.'),
+    ]
+    assert [entry.record['text'] for entry in await laptop.read(first, 'studio')] == [
+        'Two.',
+    ]
+    assert [entry.record['text'] for entry in await laptop.read()] == ['Laptop.']
+    with pytest.raises(StoreError, match='not a commit in the history of HEAD'):
+        await laptop.read(first)
+    with pytest.raises(StoreError, match='has no branch elsewhere'):
+        await laptop.read(branch='elsewhere')

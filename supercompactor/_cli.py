@@ -113,9 +113,14 @@ async def _append(args: argparse.Namespace) -> None:
 
 async def _read(args: argparse.Namespace) -> None:
     subjects = set(args.subject or ())
-    for entry in await _get_store(args).read(args.since):
+    for entry in await _get_store(args).read(args.since, args.branch):
         if not subjects or entry.record.get('subject') in subjects:
             print(json.dumps({'cursor': entry.cursor, 'record': entry.record}))
+
+
+async def _list_needs_refs(args: argparse.Namespace) -> None:
+    for ref, tip in (await _get_store(args).list_needs_refs()).items():
+        print(f'{ref} {tip}')
 
 
 async def _snapshot_command(args: argparse.Namespace) -> None:
@@ -588,9 +593,9 @@ def _make_parser() -> argparse.ArgumentParser:
     init.add_argument('store_dir', type=Path, metavar='STORE')
     init.add_argument(
         '--branch',
-        default='main',
         help='the branch this store\'s appends go to, one per writer of a store'
-        ' copied between machines, such as the machine\'s name (default: main)',
+        ' copied between machines, such as the machine\'s name (default for a new'
+        ' store: main); an existing store has to write it already',
     )
     init.set_defaults(run=_init)
 
@@ -611,11 +616,25 @@ def _make_parser() -> argparse.ArgumentParser:
     _add_store_argument(read)
     read.add_argument('--since', metavar='CURSOR', help='the last cursor read')
     read.add_argument(
+        '--branch',
+        help='the branch to read, whose commits the cursors are (default: the one'
+        ' checked out)',
+    )
+    read.add_argument(
         '--subject',
         action='append',
         help='only this subject\'s records (repeatable; default: all)',
     )
     read.set_defaults(run=_read)
+
+    needs_refs = commands.add_parser(
+        'needs-refs',
+        help='print each branch\'s asks ref and its tip, one per line',
+        description='Print each branch\'s asks ref and the commit at its tip, one per'
+        ' line, for a reader that waits on each to start a wait on any it lacks.',
+    )
+    _add_store_argument(needs_refs)
+    needs_refs.set_defaults(run=_list_needs_refs)
 
     snapshot = commands.add_parser('snapshot', help='render subjects\' current state')
     _add_store_argument(snapshot)
