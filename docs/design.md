@@ -51,7 +51,9 @@ this one. A cursor is opaque to readers.
   another. A writer's branch is only appended to, never rebased or merged, so a
   reader that keeps a commit can read the branch from there. Copying branches
   between stores is left to the caller: since each branch has one writer,
-  pushing one's own and fetching the others' never conflicts.
+  pushing one's own and fetching the others' never conflicts. A store can't see
+  an answer it hasn't fetched, so a caller that fetches before each append, and
+  pushes after one, keeps repeated asks to those made within a single sync.
 - **Isolation:** git runs on the store's own `.git` and work tree, ignoring any
   enclosing repo and the environment variables that would point it elsewhere. A
   path without a `.git` directory isn't a store.
