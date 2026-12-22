@@ -1,7 +1,8 @@
 """Resolving a Claude Code session to its transcripts.
 
 The desktop app keeps one JSON record per session, ``<session ID>.json``, two
-directories deep under its ``claude-code-sessions`` directory. A record's
+directories deep under its ``claude-code-sessions`` directory. Several copies of
+the app can run at once, each with a profile of its own. A record's
 ``cliSessionId`` names the session's current transcript, and
 ``priorCliSessionIds`` the ones before it. A transcript is ``<ID>.jsonl`` in a
 per-directory folder under ``~/.claude/projects``. Neither is a documented
@@ -33,15 +34,17 @@ def check_id(value: str) -> str:
     return value
 
 
-def find_sessions_dir() -> Path:
-    """Where the desktop app keeps its session records on this platform."""
+def find_sessions_dirs() -> list[Path]:
+    """Where the desktop app keeps its session records on this platform: a
+    directory for each profile, which are those named ``Claude*`` beside the
+    default ``Claude``."""
     if sys.platform == 'darwin':
         base = Path.home() / 'Library' / 'Application Support'
     elif sys.platform == 'win32':
         base = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming'))
     else:
         base = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
-    return base / 'Claude' / 'claude-code-sessions'
+    return sorted(base.glob('Claude*/claude-code-sessions'))
 
 
 def find_projects_dir() -> Path:
@@ -103,13 +106,15 @@ def _read_record(path: Path) -> SessionRecord | None:
 
 
 def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRecord:
-    """A session's current record: the most recently active, if there are several.
+    """A session's current record, in ``sessions_dir`` or else in any profile of the
+    app's: the most recently active, if there are several.
 
     Raises:
         LookupError: No readable record has that ID.
     """
     pattern = f'*/*/{check_id(session_id)}.json'
-    paths = sorted((sessions_dir or find_sessions_dir()).glob(pattern))
+    sessions_dirs = [sessions_dir] if sessions_dir else find_sessions_dirs()
+    paths = [path for root in sessions_dirs for path in sorted(root.glob(pattern))]
     records = [record for record in map(_read_record, paths) if record is not None]
     if not records:
         raise LookupError(

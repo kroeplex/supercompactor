@@ -110,9 +110,11 @@ are listed last, apart, with their type, since they may be stale.
 `supercompactor.claude_code` reads sessions:
 - **Session records** are found as `*/*/<session ID>.json` under the desktop
   app's `claude-code-sessions` directory (on macOS, in `~/Library/Application
-  Support/Claude`). If there's more than one, such as after an account switch,
-  the one with the latest `lastActivityAt` wins; one that can't be parsed, or
-  whose transcript IDs aren't IDs, is skipped.
+  Support/Claude`), and those of any other profile of the app, in a `Claude*`
+  directory beside it, such as one started with its own `--user-data-dir`. If
+  there's more than one, such as after an account switch, the one with the
+  latest `lastActivityAt` wins; one that can't be parsed, or whose transcript
+  IDs aren't IDs, is skipped.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still

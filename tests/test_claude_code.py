@@ -2,6 +2,7 @@ import json
 import os
 import pytest
 import pytest_mock
+import sys
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,50 @@ def test_list_transcripts__the_latest_copy_of_each(tmp_path: Path) -> None:
     os.utime(old, (0, 0))
     session = claude_code.find_session('local_1', sessions_dir)
     assert claude_code.list_transcripts(session, projects_dir) == [copy, current]
+
+
+def test_find_session__in_every_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    support = tmp_path / 'Library' / 'Application Support'
+    main, second, other = (
+        support / name / 'claude-code-sessions'
+        for name in ('Claude', 'Claude-Work', 'Other')
+    )
+    write_session(main, 'account-1', sessionId='local_1', title='in main')
+    write_session(other, 'account-1', sessionId='local_3', title='not the app')
+    assert claude_code.find_session('local_1').title == 'in main'
+    with pytest.raises(LookupError):
+        claude_code.find_session('local_2')
+
+    # A profile added while a process runs is found by its next look.
+    write_session(second, 'account-2', sessionId='local_2', title='in second')
+    assert claude_code.find_sessions_dirs() == [main, second]
+    assert claude_code.find_session('local_2').title == 'in second'
+    with pytest.raises(LookupError):
+        claude_code.find_session('local_3')
+    with pytest.raises(LookupError):
+        claude_code.find_session('local_2', main)
+
+
+@pytest.mark.parametrize('latest', ['Claude', 'Claude-Work'])
+def test_find_session__the_most_recently_active_of_two_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latest: str
+) -> None:
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    support = tmp_path / 'Library' / 'Application Support'
+    for name in ('Claude', 'Claude-Work'):
+        write_session(
+            support / name / 'claude-code-sessions',
+            'account',
+            sessionId='local_1',
+            title=name,
+            lastActivityAt=2 if name == latest else 1,
+        )
+    assert claude_code.find_session('local_1').title == latest
 
 
 def test_find_session__skips_a_record_with_a_malformed_id(tmp_path: Path) -> None:

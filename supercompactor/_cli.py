@@ -346,8 +346,8 @@ def _add_session_dir_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--sessions-dir',
         type=Path,
-        help='the desktop app\'s session records'
-        f' (default: {claude_code.find_sessions_dir()})',
+        help='the desktop app\'s session records (default: every profile\'s,'
+        ' Claude*/claude-code-sessions where the app keeps its data)',
     )
     parser.add_argument(
         '--projects-dir',
