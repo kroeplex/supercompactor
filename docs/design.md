@@ -36,8 +36,9 @@ request there; it never runs or replays the recorded string.
 ## The stream
 
 `supercompactor.Store` is the driver interface: `append` a batch and get the
-cursor after it, `read` every record after a cursor, list `subjects`, and read
-one subject's `records`. A cursor is opaque to readers.
+cursor after it, `read` this writer's records after a cursor, list `subjects`,
+and read one subject's `records` from every writer, or `read_own_records` from
+this one. A cursor is opaque to readers.
 
 ### The git driver
 
@@ -60,14 +61,16 @@ one subject's `records`. A cursor is opaque to readers.
   `<subject>: still <type> <topic>`. A log whose committed content doesn't end
   in a newline is refused.
 - **Repeated asks:** a live `needs_*` record repeats an ask when its topic's
-  latest record, by when it happened, backfilled ones included, committed on
-  the branch checked out or earlier in the batch, is a live record of the same
-  type. Any other live `needs_*` record is a new ask: a topic entering a wait,
-  switching between `needs_user` and `needs_orchestrator`, or picking a wait up
-  after a catch-up. Other branches don't count, since their copies can lag, so
-  a subject that moves with a wait open asks again on its new branch. Only
-  subjects with a live `needs_*` record in the batch are read for this, and a
-  log that can't be read is logged and its asks count as new.
+  latest record, by when it happened, backfilled ones included, committed or
+  earlier in the batch, is a live record of the same type, both on the branch
+  checked out and on every branch merged. Any other live `needs_*` record is a
+  new ask: a topic entering a wait, switching between `needs_user` and
+  `needs_orchestrator`, or picking a wait up after a catch-up. Neither view
+  alone can hide an ask: another branch's copy can lag, and the branch checked
+  out can lag an answer given on another, as when a subject comes back to a
+  machine. A subject that moves with a wait open asks again on its new branch.
+  Only subjects with a live `needs_*` record in the batch are read for this,
+  and a log that can't be read is logged and its asks count as new.
 - **Asks:** each branch's asks are a chain of their own, `refs/needs/<branch>`,
   with one commit for each batch on the branch with a new ask. Each has an empty
   tree, a subject listing the batch's new asks, and a `Commit: <commit>` line

@@ -313,7 +313,9 @@ async def test_Driver__handle_window__resumes_after_a_crash_before_the_cursor(
 
 
 async def test_Driver__handle_window__resumes_despite_another_branch_s_later_record(
-    mocker: pytest_mock.MockerFixture, fixture: _Fixture, tmp_path: Path
+    mocker: pytest_mock.MockerFixture,
+    fixture: _Fixture,
+    tmp_path: Path,
 ) -> None:
     fixture.reply({'output': {'records': [make_model_record(_at(3, 1))]}})
     mocker.patch.object(_wait, 'save_value', side_effect=OSError('disk full'))

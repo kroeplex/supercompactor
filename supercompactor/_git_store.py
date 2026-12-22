@@ -489,16 +489,28 @@ class GitStore:
                 error,
             )
 
+    async def _read_views(self, subject: str) -> list[dict[str, _record.Record]]:
+        """Each of ``subject``'s topics' latest record, as the branch checked out
+        has it, and as every branch merged has it."""
+        views = []
+        for log in (await self.read_own_records(subject), await self.records(subject)):
+            stored = map(_record.parse_stored, log)
+            views.append(
+                _record.find_latest(record for record in stored if record is not None),
+            )
+        return views
+
     async def _find_repeats(self, records: Sequence[_record.Record]) -> frozenset[int]:
         """Which live ``needs_*`` records repeat their topic's current ask.
 
         A live ``needs_*`` record repeats an ask when its topic's latest record,
-        backfilled ones included, committed on this branch or earlier in the
-        batch, is a live one of the same type. So a topic entering a wait,
-        switching between the two, or picking up again after a catch-up is a new
-        ask. Other branches don't count: their copies can lag, and an ask hidden
-        by one would wake no one. A log that can't be read for this is logged,
-        and its asks all count as new.
+        backfilled ones included, committed or earlier in the batch, is a live
+        one of the same type, both on the branch checked out and on every branch
+        merged. So a topic entering a wait, switching between the two, or picking
+        up again after a catch-up is a new ask. Neither view alone can hide one:
+        another branch's copy can lag, and this branch can lag an answer given on
+        another, as when a subject comes back to a machine. A log that can't be
+        read for this is logged, and its asks all count as new.
 
         Returns:
             The repeats' indexes in ``records``.
@@ -508,34 +520,31 @@ class GitStore:
             for record in records
             if record.type.startswith('needs_') and not record.backfill
         }
-        latest: dict[str, dict[str, _record.Record]] = {}
+        latest: dict[str, list[dict[str, _record.Record]]] = {}
         for subject in asking:
             try:
-                stored = map(
-                    _record.parse_stored,
-                    await self.read_own_records(subject),
-                )
-                latest[subject] = _record.find_latest(
-                    record for record in stored if record is not None
-                )
+                latest[subject] = await self._read_views(subject)
             except _store.StoreError as error:
                 _LOGGER.warning('%s: every ask counts as new: %s', subject, error)
         repeats = set()
         for i, record in enumerate(records):
-            topics = latest.get(record.subject)
-            previous = topics.get(record.topic) if topics is not None else None
+            views = latest.get(record.subject, [])
+            previous = [view.get(record.topic) for view in views]
             if (
                 record.type.startswith('needs_')
                 and not record.backfill
-                and previous is not None
-                and not previous.backfill
-                and previous.type == record.type
+                and views
+                and all(
+                    before is not None
+                    and not before.backfill
+                    and before.type == record.type
+                    for before in previous
+                )
             ):
                 repeats.add(i)
-            if topics is not None and (
-                previous is None or record.happened >= previous.happened
-            ):
-                topics[record.topic] = record
+            for view, before in zip(views, previous, strict=True):
+                if before is None or record.happened >= before.happened:
+                    view[record.topic] = record
         return frozenset(repeats)
 
     async def append(self, records: Sequence[_record.Record]) -> str:

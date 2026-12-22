@@ -244,17 +244,23 @@ async def test_GitStore__append__clears_a_dead_writer_s_index_lock(
     assert not index_lock.exists()
 
 
-def _read_asks(store_dir: Path) -> list[tuple[str, str]]:
-    """Each asks commit's subject and the commit on main it names, newest first."""
+def _read_asks_on(store_dir: Path, branch: str) -> list[tuple[str, str]]:
+    """Each asks commit on ``branch``'s chain: its subject and the commit on the
+    branch it names, newest first."""
     log = _git(
         store_dir,
         'log',
         '--format=%s%x00%(trailers:key=Commit,valueonly)%x00',
-        NEEDS_REF,
+        f'{NEEDS_PREFIX}{branch}',
     )
     entries = [entry.strip() for entry in log.split('\x00')]
     pairs = list(zip(entries[::2], entries[1::2]))
-    return [(subject, main) for subject, main in pairs if main]
+    return [(subject, commit) for subject, commit in pairs if commit]
+
+
+def _read_asks(store_dir: Path) -> list[tuple[str, str]]:
+    """``_read_asks_on`` for ``main``, the branch ``GitStore.init`` makes."""
+    return _read_asks_on(store_dir, 'main')
 
 
 async def test_GitStore__append__adds_one_needs_commit_per_ask(
@@ -583,7 +589,9 @@ async def test_GitStore__init__writes_the_branch_named(tmp_path: Path) -> None:
     assert await store.list_branches() == {'laptop': cursor}
     assert await store.list_needs_refs() == {
         f'{NEEDS_PREFIX}laptop': _git(
-            tmp_path / 'store', 'rev-parse', f'{NEEDS_PREFIX}laptop'
+            tmp_path / 'store',
+            'rev-parse',
+            f'{NEEDS_PREFIX}laptop',
         ).strip(),
     }
     assert _git(tmp_path / 'store', 'for-each-ref', '--format=%(refname)') == (
@@ -711,9 +719,14 @@ async def test_GitStore__append__an_ask_after_another_branch_s_answer_is_new(
     assert _git(studio.path, 'log', '-1', '--format=%s').strip() == (
         'alpha: needs_user release_notes'
     )
-    assert _git(
-        studio.path, 'log', '-1', '--format=%b', f'{NEEDS_PREFIX}studio'
-    ).strip() == (f'Commit: {ask}')
+    chain = _git(
+        studio.path,
+        'log',
+        '-1',
+        '--format=%b',
+        f'{NEEDS_PREFIX}studio',
+    )
+    assert chain.strip() == f'Commit: {ask}'
     assert [record['text'] for record in await studio.read_own_records('alpha')] == [
         'Drafted the notes.',
     ]
@@ -739,3 +752,26 @@ async def test_GitStore__read__a_branch_by_name(tmp_path: Path) -> None:
         await laptop.read(first)
     with pytest.raises(StoreError, match='has no branch elsewhere'):
         await laptop.read(branch='elsewhere')
+
+
+async def test_GitStore__append__an_ask_back_on_a_machine_after_another_answered_is_new(
+    tmp_path: Path,
+) -> None:
+    laptop = await GitStore.init(tmp_path / 'laptop', 'laptop')
+    studio = await GitStore.init(tmp_path / 'studio', 'studio')
+    first = await laptop.append(
+        [make_record(type='needs_user', time='2026-12-01T10:00:00Z')],
+    )
+    await _fetch_branch(studio.path, laptop.path, 'laptop')
+    await studio.append([make_record(time='2026-12-01T11:00:00Z', text='Answered.')])
+    await _fetch_branch(laptop.path, studio.path, 'studio')
+    again = await laptop.append(
+        [make_record(type='needs_user', time='2026-12-01T12:00:00Z')],
+    )
+    assert _git(laptop.path, 'log', '-1', '--format=%s').strip() == (
+        'alpha: needs_user release_notes'
+    )
+    assert [commit for _, commit in _read_asks_on(laptop.path, 'laptop')] == [
+        again,
+        first,
+    ]
