@@ -87,12 +87,17 @@ def test_list_transcripts__the_latest_copy_of_each(tmp_path: Path) -> None:
     assert claude_code.list_transcripts(session, projects_dir) == [copy, current]
 
 
-def test_find_session__in_every_profile(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sys, 'platform', 'darwin')
+@pytest.fixture(name='support')
+def fixture_support(
+    tmp_path: Path, mocker: pytest_mock.MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Where the desktop app keeps its profiles, on a synthetic macOS home."""
+    mocker.patch.object(sys, 'platform', 'darwin')
     monkeypatch.setenv('HOME', str(tmp_path))
-    support = tmp_path / 'Library' / 'Application Support'
+    return tmp_path / 'Library' / 'Application Support'
+
+
+def test_find_session__in_other_profiles(support: Path) -> None:
     main, second, other = (
         support / name / 'claude-code-sessions'
         for name in ('Claude', 'Claude-Work', 'Other')
@@ -105,9 +110,8 @@ def test_find_session__in_every_profile(
 
     # A profile added while a process runs is found by its next look.
     write_session(second, 'account-2', sessionId='local_2', title='in second')
-    assert claude_code.find_sessions_dirs() == [main, second]
     assert claude_code.find_session('local_2').title == 'in second'
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError, match=r'in .*/Claude\*/claude-code-sessions \(0'):
         claude_code.find_session('local_3')
     with pytest.raises(LookupError):
         claude_code.find_session('local_2', main)
@@ -115,11 +119,8 @@ def test_find_session__in_every_profile(
 
 @pytest.mark.parametrize('latest', ['Claude', 'Claude-Work'])
 def test_find_session__the_most_recently_active_of_two_profiles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latest: str
+    support: Path, latest: str
 ) -> None:
-    monkeypatch.setattr(sys, 'platform', 'darwin')
-    monkeypatch.setenv('HOME', str(tmp_path))
-    support = tmp_path / 'Library' / 'Application Support'
     for name in ('Claude', 'Claude-Work'):
         write_session(
             support / name / 'claude-code-sessions',

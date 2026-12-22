@@ -14,7 +14,7 @@ from ._sessions import SpawnedFrom
 from ._sessions import check_id
 from ._sessions import find_projects_dir
 from ._sessions import find_session
-from ._sessions import find_sessions_dirs
+from ._sessions import find_sessions_pattern
 from ._sessions import find_transcript
 from ._sessions import list_transcripts
 from ._turns import Stamp
@@ -45,7 +45,7 @@ __all__ = [
     'find_projects_dir',
     'find_routine_end',
     'find_session',
-    'find_sessions_dirs',
+    'find_sessions_pattern',
     'find_transcript',
     'list_transcripts',
     'make_claude_command',

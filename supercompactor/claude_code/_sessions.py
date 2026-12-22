@@ -34,17 +34,16 @@ def check_id(value: str) -> str:
     return value
 
 
-def find_sessions_dirs() -> list[Path]:
-    """Where the desktop app keeps its session records on this platform: a
-    directory for each profile, which are those named ``Claude*`` beside the
-    default ``Claude``."""
+def find_sessions_pattern() -> Path:
+    """Where the desktop app keeps its session records on this platform: a glob for
+    the directory of each profile named ``Claude*`` beside the default ``Claude``."""
     if sys.platform == 'darwin':
         base = Path.home() / 'Library' / 'Application Support'
     elif sys.platform == 'win32':
         base = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming'))
     else:
         base = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
-    return sorted(base.glob('Claude*/claude-code-sessions'))
+    return base / 'Claude*' / 'claude-code-sessions'
 
 
 def find_projects_dir() -> Path:
@@ -106,19 +105,23 @@ def _read_record(path: Path) -> SessionRecord | None:
 
 
 def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRecord:
-    """A session's current record, in ``sessions_dir`` or else in any profile of the
-    app's: the most recently active, if there are several.
+    """A session's current record, in ``sessions_dir`` or else in any profile that
+    :func:`find_sessions_pattern` covers: the most recently active, if there are
+    several.
 
     Raises:
         LookupError: No readable record has that ID.
     """
-    pattern = f'*/*/{check_id(session_id)}.json'
-    sessions_dirs = [sessions_dir] if sessions_dir else find_sessions_dirs()
-    paths = [path for root in sessions_dirs for path in sorted(root.glob(pattern))]
+    where = sessions_dir or find_sessions_pattern()
+    root, pattern = (
+        (where, '.') if sessions_dir else (where.parents[1], '/'.join(where.parts[-2:]))
+    )
+    paths = sorted(root.glob(f'{pattern}/*/*/{check_id(session_id)}.json'))
     records = [record for record in map(_read_record, paths) if record is not None]
     if not records:
         raise LookupError(
-            f'no readable session record for {session_id} ({len(paths)} found)',
+            f'no readable session record for {session_id} in {where}'
+            f' ({len(paths)} found)',
         )
     return max(records, key=lambda record: record.last_activity_at or 0)
 
