@@ -4,6 +4,7 @@ import fcntl
 import json
 import pytest
 import pytest_mock
+import subprocess
 import sys
 import yaml
 from collections.abc import Callable
@@ -309,6 +310,36 @@ async def test_Driver__handle_window__resumes_after_a_crash_before_the_cursor(
     await fixture.driver.wake(fixture.state)
     assert len(fixture.read_prompts()) == 1
     assert len(await fixture.store.records('alpha')) == 1
+
+
+async def test_Driver__handle_window__resumes_despite_another_branch_s_later_record(
+    mocker: pytest_mock.MockerFixture,
+    fixture: _Fixture,
+    tmp_path: Path,
+) -> None:
+    fixture.reply({'output': {'records': [make_model_record(_at(3, 1))]}})
+    mocker.patch.object(_wait, 'save_value', side_effect=OSError('disk full'))
+    with pytest.raises(OSError, match='disk full'):
+        await fixture.driver.handle_window(fixture.state)
+    mocker.stopall()
+    other = await GitStore.init(tmp_path / 'other', 'other')
+    await other.append([make_record(time='2099-01-01T00:00:00Z', text='Elsewhere.')])
+    subprocess.run(
+        [
+            'git',
+            '-C',
+            str(fixture.store.path),
+            'fetch',
+            '-q',
+            str(other.path),
+            'other:other',
+        ],
+        check=True,
+    )
+    assert (await fixture.store.records('alpha'))[-1]['text'] == 'Elsewhere.'
+    assert await fixture.driver.handle_window(fixture.state)
+    assert fixture.read_cursor() == 'a3'
+    assert len(fixture.read_prompts()) == 1
 
 
 @pytest.mark.parametrize(

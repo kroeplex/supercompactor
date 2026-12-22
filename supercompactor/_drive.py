@@ -316,7 +316,7 @@ def _find_resume(
 ) -> str | None:
     """The end of a window whose records were appended but whose cursor wasn't
     saved: the latest record's ``source.end``, if its ``source.after`` is the
-    cursor."""
+    cursor. ``raw_records`` are this writer's own."""
     latest = _record.parse_stored(raw_records[-1]) if raw_records else None
     source = latest.source if latest is not None else None
     end = None
@@ -618,7 +618,10 @@ class Driver:
         config = read_config(state)
         raw_records = await self.options.store.records(state.name)
         cursor = _wait.read_value(state / 'cursor')
-        end = _find_resume(raw_records, cursor)
+        end = _find_resume(
+            await self.options.store.read_own_records(state.name),
+            cursor,
+        )
         if end is not None:
             _LOGGER.info('%s: resumed after a window already appended', state.name)
             _save(state, 'cursor', end)

@@ -33,7 +33,8 @@ class Store(Protocol):
         ...
 
     async def read(self, since: str | None = None) -> list[Entry]:
-        """Every record after ``since``, or every record, in append order."""
+        """Every record this writer appended after ``since``, or every one, in
+        append order."""
         ...
 
     async def subjects(self) -> list[str]:
@@ -41,5 +42,10 @@ class Store(Protocol):
         ...
 
     async def records(self, subject: str) -> list[dict[str, object]]:
-        """One subject's records, in append order."""
+        """One subject's records, in append order, a driver with several writers
+        interleaving theirs by when each record was written."""
+        ...
+
+    async def read_own_records(self, subject: str) -> list[dict[str, object]]:
+        """One subject's records as this writer appended them, in append order."""
         ...

@@ -1,7 +1,7 @@
 """Compact agent sessions, without touching them, into a stream of typed records."""
 
 import importlib.metadata
-from ._git_store import NEEDS_REF
+from ._git_store import NEEDS_PREFIX
 from ._git_store import GitStore
 from ._record import RECORD_TYPES
 from ._record import Record
@@ -14,7 +14,7 @@ from ._store import StoreError
 __all__ = [
     'Entry',
     'GitStore',
-    'NEEDS_REF',
+    'NEEDS_PREFIX',
     'RECORD_TYPES',
     'Record',
     'RecordType',
