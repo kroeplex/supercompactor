@@ -57,7 +57,9 @@ this one. A cursor is opaque to readers.
 - **Isolation:** git runs on the store's own `.git` and work tree, ignoring any
   enclosing repo and the environment variables that would point it elsewhere. A
   path without a `.git` directory isn't a store.
-- **Append:** one commit per batch, whose message lists each record as
+- **Append:** one commit per batch, or, for the batches a process appends
+  while it's committing another, one commit for them all, each whole, so a
+  slow git doesn't queue a commit per batch. The message lists each record as
   `<subject>: <type> <topic>`, separated by `; `. A backfilled record reads
   `<subject>: backfill <type> <topic>`, and a repeated ask
   `<subject>: still <type> <topic>`. A log whose committed content doesn't end
