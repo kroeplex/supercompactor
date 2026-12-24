@@ -364,13 +364,30 @@ def _parse_time(text: str) -> datetime | None:
     return parsed
 
 
+_NEEDS_ONLY = frozenset({'action', 'blocking', 'refused'})
+"""The fields that go only on a ``needs_*`` record."""
+
+
+def _drop_needs_only(subject: str, fields: dict[str, object]) -> dict[str, object]:
+    """A model's record without the fields that go only on a ``needs_*`` record,
+    unless it's one, logging any dropped."""
+    is_needs = str(fields['type']).startswith('needs_')
+    stray = sorted(fields.keys() & _NEEDS_ONLY) if not is_needs else []
+    if stray:
+        _LOGGER.info(
+            '%s: dropped %s from a %s record', subject, ', '.join(stray), fields['type']
+        )
+    return {key: value for key, value in fields.items() if key not in stray}
+
+
 def _resolve_record(
     model_record: _call.ModelRecord,
     subject: str,
     window: _Window,
     now: datetime,
 ) -> _record.Record:
-    """A record from the model's, with the fields that are the driver's.
+    """A record from the model's, with the fields that are the driver's, and
+    without those that go only on a ``needs_*`` record, unless it's one.
 
     ``last`` matches a printed timestamp at the same time, however it's
     written, and the last such message wins.
@@ -399,7 +416,9 @@ def _resolve_record(
         after=window.after,
         end=window.turns.cursor,
     )
-    fields = model_record.model_dump(exclude={'last'}, exclude_none=True)
+    fields = _drop_needs_only(
+        subject, model_record.model_dump(exclude={'last'}, exclude_none=True)
+    )
     as_of = min(wanted, now) if window.backfill and wanted is not None else None
     return _record.Record.model_validate(
         {

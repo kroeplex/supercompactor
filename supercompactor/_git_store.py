@@ -1,9 +1,10 @@
 """The git driver: a local repo with one log file per subject.
 
 Each branch is one writer's, such as one machine's: its appends go to the branch
-checked out. Each append is one commit, so a commit is a cursor across every
-subject of its branch. Appends take a lock on the repo, so any number of
-processes can append to the branch. ``subjects`` and ``records`` read every
+checked out. Each commit holds whole appends, so a commit is a cursor across
+every subject of its branch: the appends a process makes while it's committing
+another go in its next commit together. Appends take a lock on the repo, so any
+number of processes can append to the branch. ``subjects`` and ``records`` read every
 branch, and ``read``, by cursor, one branch. Copying branches between repos is
 left to the caller: each has one writer, so pushing one's own and fetching the
 others' never conflicts.
@@ -22,6 +23,7 @@ from . import _store
 from collections.abc import AsyncIterator
 from collections.abc import Iterator
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
@@ -183,11 +185,27 @@ def _parse_log(log: str) -> list[_store.Entry]:
     return entries
 
 
+@dataclass
+class _Append:
+    """An append waiting for its commit."""
+
+    records: Sequence[_record.Record]
+    done: asyncio.Future[str]
+    """Settled with the commit's cursor, or why the records can't be appended."""
+
+
+def _list_paths(records: Sequence[_record.Record]) -> list[str]:
+    """The logs ``records`` go to, sorted."""
+    return sorted({f'{record.subject}/{LOG_NAME}' for record in records})
+
+
 class GitStore:
     """The stream in a local git repo."""
 
     def __init__(self, path: Path) -> None:
         self.path = path.absolute()
+        self._queue: list[_Append] = []
+        self._turn = asyncio.Lock()
 
     @classmethod
     async def init(
@@ -547,39 +565,70 @@ class GitStore:
                     view[record.topic] = record
         return frozenset(repeats)
 
+    async def _commit(self, group: Sequence[_Append]) -> None:
+        """Append every append in ``group`` that can be, in one commit, settling
+        each: with the commit, or, if one of its logs can't be appended to, with
+        why."""
+        async with self._locked():
+            await self._restore(_list_paths([r for a in group for r in a.records]))
+            accepted = []
+            for append in group:
+                try:
+                    for path in _list_paths(append.records):
+                        self._check_ends_in_newline(path)
+                except _store.StoreError as error:
+                    append.done.set_exception(error)
+                else:
+                    accepted.append(append)
+            if accepted:
+                records = [record for append in accepted for record in append.records]
+                repeats = await self._find_repeats(records)
+                paths = _list_paths(records)
+                for record in records:
+                    log = self.path / record.subject / LOG_NAME
+                    log.parent.mkdir(exist_ok=True)
+                    with open(log, 'a', encoding='utf-8') as file:
+                        file.write(f'{record.to_json()}\n')
+                await self._git('add', '-f', '--', *paths)
+                await self._git(
+                    *_COMMIT_OPTIONS,
+                    'commit',
+                    '-q',
+                    '--no-verify',
+                    '-m',
+                    _describe(records, repeats),
+                    '--',
+                    *paths,
+                )
+                cursor = (await self._git('rev-parse', 'HEAD')).strip()
+                for append in accepted:
+                    append.done.set_result(cursor)
+                await self._sync_needs()
+
     async def append(self, records: Sequence[_record.Record]) -> str:
+        """Append records as one batch, and return the cursor after it.
+
+        A batch appended while this store is committing another waits for that
+        commit, then goes in the next with every other batch waiting, each whole
+        and in the order appended.
+        """
         if not records:
             raise ValueError('nothing to append')
-        lines: dict[str, list[str]] = {}
-        for record in records:
-            lines.setdefault(f'{record.subject}/{LOG_NAME}', []).append(
-                record.to_json(),
-            )
-        paths = sorted(lines)
-        async with self._locked():
-            await self._restore(paths)
-            repeats = await self._find_repeats(records)
-            for path in paths:
-                self._check_ends_in_newline(path)
-            for path, new_lines in lines.items():
-                log = self.path / path
-                log.parent.mkdir(exist_ok=True)
-                with open(log, 'a', encoding='utf-8') as file:
-                    file.writelines(f'{line}\n' for line in new_lines)
-            await self._git('add', '-f', '--', *paths)
-            await self._git(
-                *_COMMIT_OPTIONS,
-                'commit',
-                '-q',
-                '--no-verify',
-                '-m',
-                _describe(records, repeats),
-                '--',
-                *paths,
-            )
-            cursor = (await self._git('rev-parse', 'HEAD')).strip()
-            await self._sync_needs()
-        return cursor
+        append = _Append(records, asyncio.get_running_loop().create_future())
+        self._queue.append(append)
+        async with self._turn:
+            self._queue = [
+                waiting for waiting in self._queue if not waiting.done.done()
+            ]
+            if not append.done.done():
+                group = list(self._queue)
+                try:
+                    await self._commit(group)
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    for waiting in group:
+                        if not waiting.done.done():
+                            waiting.done.set_exception(error)
+        return append.done.result()
 
     async def _check_cursor(
         self,

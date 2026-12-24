@@ -232,6 +232,47 @@ async def test_GitStore__append__refuses_a_log_without_a_final_newline(
     assert len(await store.read()) == 1
 
 
+async def test_GitStore__append__commits_batches_waiting_together(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    first, second, third = await asyncio.gather(
+        store.append([make_record(text='One.')]),
+        store.append([make_record(text='Two.'), make_record(subject='beta')]),
+        store.append([make_record(text='Three.')]),
+    )
+    assert first != second == third
+    assert _git(store_dir, 'log', '--format=%s').splitlines() == [
+        'alpha: summary release_notes; beta: summary release_notes;'
+        ' alpha: summary release_notes',
+        'alpha: summary release_notes',
+    ]
+    assert [entry.record['text'] for entry in await store.read(first)] == [
+        'Two.',
+        'Three.',
+        make_record().text,
+    ]
+
+
+async def test_GitStore__append__fails_only_the_batch_it_can_t_append(
+    store_dir: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    (store_dir / 'beta').mkdir()
+    (store_dir / 'beta' / 'log.jsonl').write_text(make_record(subject='beta').to_json())
+    _git(store_dir, 'add', '.')
+    _git(store_dir, 'commit', '-q', '-m', 'No newline')
+    first, refused, last = await asyncio.gather(
+        store.append([make_record(text='One.')]),
+        store.append([make_record(subject='beta')]),
+        store.append([make_record(text='Two.')]),
+        return_exceptions=True,
+    )
+    assert isinstance(refused, StoreError) and 'newline' in str(refused)
+    assert isinstance(first, str) and isinstance(last, str)
+    assert [entry.record['text'] for entry in await store.read(first)] == ['Two.']
+
+
 async def test_GitStore__append__clears_a_dead_writer_s_index_lock(
     store_dir: Path,
 ) -> None:

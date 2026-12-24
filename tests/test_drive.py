@@ -401,8 +401,12 @@ async def test_Driver__handle_window__resumes_despite_another_branch_s_later_rec
             id='unknown-type',
         ),
         pytest.param(
-            {'output': {'records': [make_model_record(_at(3, 1), action='Merge it')]}},
-            'record 1: .*action goes only on a needs_\\* record',
+            {
+                'output': {
+                    'records': [make_model_record(_at(3, 1), proposed_type='summary')]
+                }
+            },
+            'record 1: .*\'summary\' is a type already',
             id='invalid-record',
         ),
         pytest.param(
@@ -482,6 +486,27 @@ async def test_Driver__handle_window__resolves_last_to_the_last_match(
     (record,) = await fixture.store.records('alpha')
     source = record['source']
     assert isinstance(source, dict) and source['last'] == 'a3'
+
+
+async def test_Driver__handle_window__drops_needs_only_fields_from_other_records(
+    fixture: _Fixture,
+) -> None:
+    fixture.reply(
+        {
+            'output': {
+                'records': [
+                    make_model_record(_at(3), action='Merge it', blocking=False),
+                    make_model_record(
+                        _at(3), type='needs_user', topic='merge', action='Merge it'
+                    ),
+                ]
+            }
+        }
+    )
+    await fixture.driver.handle_window(fixture.state)
+    summary, ask = await fixture.store.records('alpha')
+    assert 'action' not in summary and 'blocking' not in summary
+    assert ask['action'] == 'Merge it'
 
 
 @pytest.mark.parametrize('last', ['2026-12-01T12:03:01Z', '2026-12-01T06:03:01-06:00'])
