@@ -12,8 +12,9 @@ holds a ``driver.yaml``, each in a task of its own:
    window.
 4. **Validate the whole batch, then append it,** setting the fields that
    aren't the model's to judge.
-5. **Save the cursor.** A read that said there's more was backfill, and the
-   next window is read at once.
+5. **Save the cursor.** The next window is read at once after a read that
+   said there's more, which was backfill, or when a turn ended after the saved
+   cursor, as when a window read mid-turn sees the turn end during its call.
 
 A task holds an ``flock`` on ``STATE/driver`` while it runs, so one directory
 has one writer. A failure moves no cursor: the task writes it to
@@ -345,6 +346,12 @@ def _read_window(
     )
 
 
+def _has_unread_turn_end(transcripts: Sequence[Path], cursor: str) -> bool:
+    """Whether a main-thread turn ended after the cursor, as ``status`` finds
+    one."""
+    return claude_code.read_times(transcripts, cursor).oldest_unread is not None
+
+
 def _parse_time(text: str) -> datetime | None:
     """A message's time, or None if it isn't one; one with no offset is taken
     as UTC."""
@@ -591,7 +598,9 @@ class Driver:
         cursor: str | None,
     ) -> bool:
         """Read the next window, call the model on it unless it's empty, and
-        append what comes back. Returns whether there's more to read."""
+        append what comes back. Returns whether there's more to read: the read
+        said so, or a turn ended after the cursor it moved to, which a wait
+        that starts now wouldn't see."""
         session = claude_code.find_session(
             _read_session(state), self.options.sessions_dir
         )
@@ -606,7 +615,9 @@ class Driver:
         )
         end = window.turns.cursor if window.turns.cursor != cursor else None
         await _finish(state.name, self._commit(state, records, end))
-        return window.backfill
+        return window.backfill or (
+            end is not None and _has_unread_turn_end(transcripts, end)
+        )
 
     async def handle_window(self, state: Path) -> bool:
         """Handle the next window. Returns whether there's more to read.
