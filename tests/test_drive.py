@@ -22,6 +22,7 @@ from tests._botwatch import patch_botwatch
 from tests._botwatch import wake
 from tests._claude_code import prompt
 from tests._claude_code import reply
+from tests._claude_code import tool_result
 from tests._claude_code import write_history
 from tests._claude_code import write_transcript
 from tests._records import make_model_record
@@ -294,6 +295,52 @@ async def test_Driver__wake__catches_up_a_window_at_a_time(tmp_path: Path) -> No
     assert '# Re-assert' not in second
     assert '\nLive.\n' in last
     assert '# Re-assert' in last and '- `review` (needs_user)' in last
+
+
+MID_TURN = [
+    *TURNS,
+    {**prompt('p4', 'Step 4', origin={'kind': 'human'}), 'timestamp': _at(4)},
+    reply(
+        'u4',
+        message={
+            'role': 'assistant',
+            'content': [{'type': 'tool_use', 'id': 't', 'name': 'Bash', 'input': {}}],
+            'stop_reason': 'tool_use',
+        },
+        timestamp=_at(4, 1),
+    ),
+    {**tool_result('r4', 't', 'ok'), 'timestamp': _at(4, 2)},
+]
+"""Turn 4 still running, its last message a tool result."""
+
+
+async def test_Driver__wake__reads_a_turn_end_that_lands_during_the_call(
+    tmp_path: Path,
+) -> None:
+    fixture = await _make_fixture(tmp_path, MID_TURN, cursor='a3')
+    ended = [
+        *MID_TURN,
+        {**reply('a4', {'type': 'text', 'text': 'Done.'}), 'timestamp': _at(4, 3)},
+    ]
+    transcript = tmp_path / 'projects' / '-home-user-project' / 'b.jsonl'
+    staged = tmp_path / 'ended.jsonl'
+    staged.write_text(''.join(f'{json.dumps(entry)}\n' for entry in ended))
+    fixture.reply({'rename': [str(staged), str(transcript)]})
+    await fixture.driver.wake(fixture.state)
+    first, second = fixture.read_prompts()
+    assert _decode_window(first).endswith(f'[{_at(4, 2)}]   ← ok')
+    assert _decode_window(second).split('\n') == [
+        '--- transcript b ---',
+        f'[{_at(4, 3)}] assistant: Done.',
+    ]
+    assert fixture.read_cursor() == 'a4'
+
+
+async def test_Driver__wake__leaves_a_running_turn_to_the_wait(tmp_path: Path) -> None:
+    fixture = await _make_fixture(tmp_path, MID_TURN, cursor='a3')
+    await fixture.driver.wake(fixture.state)
+    assert len(fixture.read_prompts()) == 1
+    assert fixture.read_cursor() == 'r4'
 
 
 async def test_Driver__handle_window__resumes_after_a_crash_before_the_cursor(

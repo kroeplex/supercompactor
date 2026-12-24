@@ -317,7 +317,11 @@ in a task of its own:
   without a cursor `turns` finds, writing that window's first timestamp to
   `STATE/start` if there's none. A window that prints nothing makes no call.
   The batch is appended, then the cursor saved; once the append has started,
-  a cancelled task finishes both before it ends and releases its lock.
+  a cancelled task finishes both before it ends and releases its lock. A
+  window says there's more when `turns` did, or when a turn ended after the
+  cursor just saved, as `status` reads it: a window read mid-turn takes its
+  last message as its cursor, and the turn can end during the call, before a
+  wait would see it.
 - **The wait** follows a wake, as `wait` runs it, with the config's `skip`
   and, after the first, `--ack` the last `seq` printed. The task writes
   `watch.yaml` on the session's current transcript when it's missing, in the
