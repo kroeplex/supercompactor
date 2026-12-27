@@ -16,6 +16,16 @@ holds a ``driver.yaml``, each in a task of its own:
    said there's more, which was backfill, or when a turn ended after the saved
    cursor, as when a window read mid-turn sees the turn end during its call.
 
+A reply the model's safeguards stopped is a flag on the subject's session, found
+by its fields alone. Drive wakes on one, and appends a ``flagged`` record on the
+session's own topic whenever the flag changes, written from the session's
+transcripts with no model call (:mod:`supercompactor._flagging`). While the flag
+holds the session, drive calls the model on nothing of the session's: it moves
+the cursor past each window unread, and after a clear reads on from the clear,
+so the stopped turns are never summarized. A held session's summaries go into
+no later call. A flag stays with its session: a subject that moves to another
+session is summarized there.
+
 A task holds an ``flock`` on ``STATE/driver`` while it runs, so one directory
 has one writer. A failure moves no cursor: the task writes it to
 ``STATE/driver-error`` and retries with exponential backoff, and a failure
@@ -40,6 +50,7 @@ import re
 import time
 import yaml
 from . import _call
+from . import _flagging
 from . import _prompt
 from . import _record
 from . import _snapshot
@@ -95,6 +106,7 @@ _REPEATED_FAILURES = 5
 """Every this many failures in a row of one window, the driver logs an error."""
 
 _LOGGER = logging.getLogger(__name__)
+
 
 _FAILURES = (
     _call.CallError,
@@ -174,6 +186,10 @@ class Options:
     projects_dir: Path | None = None
     poll_seconds: float = 60
     """How often a wait checks that its config watches the current transcript."""
+
+    on_flag: tuple[str, ...] | None = None
+    """A command run on each new stop that holds a session, given the flag as
+    JSON on stdin: see :func:`supercompactor._flagging.describe`."""
 
 
 @dataclass
@@ -266,7 +282,8 @@ def _read_session(state: Path) -> str:
 
 
 def make_watch_config(transcript: Path) -> str:
-    """The botwatch config a summarizer waits with, on a transcript's turn ends."""
+    """The botwatch config a summarizer waits with, on a transcript's turn ends
+    and stopped replies."""
     config = {
         'quiet_timeout': '6h',
         'sources': [
@@ -274,11 +291,18 @@ def make_watch_config(transcript: Path) -> str:
                 'type': 'file',
                 'path': str(transcript),
                 'include': [
-                    {
-                        'type': 'assistant',
-                        'message.stop_reason': 'end_turn',
-                        'isSidechain': False,
-                    },
+                    *(
+                        {
+                            'type': 'assistant',
+                            'message.stop_reason': stop_reason,
+                            'isSidechain': False,
+                        }
+                        for stop_reason in ('end_turn', 'refusal')
+                    ),
+                    *(
+                        {'type': 'system', 'subtype': subtype, 'isSidechain': False}
+                        for subtype in claude_code.REFUSAL_SUBTYPES
+                    ),
                 ],
                 'fields': ['uuid', 'timestamp'],
                 'delay': '2s',
@@ -373,14 +397,19 @@ def _find_resume(
 
 
 def _read_window(
-    transcripts: Sequence[Path], cursor: str | None, max_chars: int
+    transcripts: Sequence[Path],
+    cursor: str | None,
+    max_chars: int,
+    since: datetime | None = None,
 ) -> _Window:
     """The turns after the cursor, or the recent past without one ``turns``
-    finds."""
+    finds; from ``since`` on, if it's set."""
     turns = None
-    if cursor is not None:
+    if cursor is not None or since is not None:
         with contextlib.suppress(LookupError):
-            turns = claude_code.read_turns(transcripts, cursor, max_chars=max_chars)
+            turns = claude_code.read_turns(
+                transcripts, cursor, since=since, max_chars=max_chars
+            )
     return _Window(
         turns=(
             turns
@@ -509,6 +538,17 @@ def resolve(
             )
         records.append(record)
     return records
+
+
+def _describe_call(window: _Window) -> _record.Refused:
+    """A stopped summary call, named by its window's first message."""
+    first = window.turns.stamps[0] if window.turns.stamps else None
+    return _record.Refused(
+        message=first.uuid if first is not None else window.after or 'start',
+        time=datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        transcript=first.transcript if first is not None else 'unknown',
+        kind='call',
+    )
 
 
 def _try_lock(descriptor: int) -> bool:
@@ -658,6 +698,26 @@ class Driver:
         (state / CALLING_NAME).unlink()
         return records
 
+    def _list_transcripts(self, session: str) -> list[Path]:
+        """A session's transcripts, or none if it can't be found."""
+        try:
+            found = claude_code.find_session(session, self.options.sessions_dir)
+            paths = claude_code.list_transcripts(found, self.options.projects_dir)
+        except LookupError, OSError:
+            paths = []
+        return paths
+
+    async def _report_flag(
+        self,
+        flag: _record.Record,
+        history: Sequence[_record.Record],
+        judgement: _flagging.Judgement,
+    ) -> None:
+        if self.options.on_flag is not None:
+            await _flagging.report(
+                self.options.on_flag, flag, history, judgement.enforce_from
+            )
+
     async def _commit(
         self, state: Path, records: Sequence[_record.Record], cursor: str | None
     ) -> None:
@@ -675,24 +735,52 @@ class Driver:
         raw_records: Sequence[dict[str, object]],
         cursor: str | None,
     ) -> bool:
-        """Read the next window, call the model on it unless it's empty, and
-        append what comes back. Returns whether there's more to read: the read
-        said so, or a turn ended after the cursor it moved to, which a wait
-        that starts now wouldn't see."""
-        session = claude_code.find_session(
-            _read_session(state), self.options.sessions_dir
-        )
+        """Read the next window, call the model on it unless it's empty or the
+        session's flag stands, and append what comes back, after any change to
+        the flag. Returns whether there's more to read: the read said so, or a
+        turn ended after the cursor it moved to, which a wait that starts now
+        wouldn't see."""
+        session_id = _read_session(state)
+        session = claude_code.find_session(session_id, self.options.sessions_dir)
         transcripts = claude_code.list_transcripts(session, self.options.projects_dir)
-        window = _read_window(transcripts, cursor, self.options.max_chars)
+        judgement = _flagging.judge(
+            state.name,
+            session_id,
+            transcripts,
+            raw_records,
+            next(iter(config.audience)),
+        )
+        window = _read_window(
+            transcripts, cursor, self.options.max_chars, judgement.since
+        )
         if window.recent and window.turns.stamps and not (state / 'start').exists():
             _save(state, 'start', window.turns.stamps[0].time)
-        records = (
-            await self._call(state, config, raw_records, window)
-            if window.turns.lines
-            else []
-        )
+        try:
+            summaries = (
+                await self._call(
+                    state,
+                    config,
+                    _flagging.leave_out_held(
+                        raw_records, judgement.enforce_from, self._list_transcripts
+                    ),
+                    window,
+                )
+                if window.turns.lines and not judgement.held
+                else []
+            )
+        except _call.CallError as error:
+            if error.stopped:
+                stop = judgement.record_stopped_call(_describe_call(window))
+                await _finish(state.name, self._commit(state, [stop], None))
+                await self._report_flag(stop, judgement.history, judgement)
+            raise
         end = window.turns.cursor if window.turns.cursor != cursor else None
-        await _finish(state.name, self._commit(state, records, end))
+        await _finish(
+            state.name,
+            self._commit(state, [*judgement.new_records, *summaries], end),
+        )
+        if judgement.new_flag is not None:
+            await self._report_flag(judgement.new_flag, judgement.earlier, judgement)
         return window.backfill or (
             end is not None and _has_unread_turn_end(transcripts, end)
         )

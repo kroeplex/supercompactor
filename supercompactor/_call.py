@@ -71,7 +71,7 @@ class ModelRecord(pydantic.BaseModel):
 
     model_config = pydantic.ConfigDict(extra='forbid', frozen=True)
 
-    type: _record.RecordType
+    type: _record.ModelRecordType
     topic: str
     title: str
     text: str

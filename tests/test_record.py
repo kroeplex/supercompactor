@@ -143,3 +143,45 @@ def test_Record__as_of_and_backfill() -> None:
 def test_Record__rejects_as_of_after_time() -> None:
     with pytest.raises(pydantic.ValidationError, match='as_of'):
         make_record(as_of='2026-12-02T00:00:00Z')
+
+
+def test_Record__a_flag() -> None:
+    refused = {'message': 'r1', 'time': '2026-12-01T12:00:00Z', 'transcript': 'a'}
+    record = make_record(
+        type='flagged', session='s1', state='cleared', refusals=[refused], by='portal'
+    )
+    assert record.refusals[0].message == 'r1'
+    assert json.loads(record.to_json())['by'] == 'portal'
+
+
+@pytest.mark.parametrize(
+    ('fields', 'match'),
+    [
+        pytest.param(
+            {'type': 'flagged', 'session': 's1'}, 'session and state', id='no-state'
+        ),
+        pytest.param(
+            {'type': 'flagged', 'state': 'flagged'},
+            'session and state',
+            id='no-session',
+        ),
+        pytest.param(
+            {'session': 's1', 'state': 'flagged'}, 'session and state', id='off-a-flag'
+        ),
+        pytest.param(
+            {'refusals': [{'message': 'r1', 'time': 't', 'transcript': 'a'}]},
+            'refusals go only',
+            id='refusals',
+        ),
+        pytest.param(
+            {'by': 'me'},
+            'by goes only',
+            id='by',
+        ),
+    ],
+)
+def test_Record__rejects_flag_fields_out_of_place(
+    fields: dict[str, object], match: str
+) -> None:
+    with pytest.raises(pydantic.ValidationError, match=match):
+        make_record(**fields)

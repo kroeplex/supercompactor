@@ -1,0 +1,416 @@
+"""Flags in the store: each session's ``flagged`` records, and what they hold
+back.
+
+A session's flag is its latest ``flagged`` record, on the session's own topic.
+``drive`` appends one when the session's stopped replies or their state change,
+or when the model's safeguards stop a summary call on it, with no model call. A
+person appends one to clear the flag, or to hold a session that predates the
+switch-on.
+
+Holding is switched off until a switch-on time is set, in
+``$SUPERCOMPACTOR_ENFORCE_FLAGS_FROM`` or else ``supercompactor/enforce-flags-from``
+in the user's config directory. From then, a standing flag holds its session
+when a stop in it is at or after that time and no clear covers it, or a person
+held it since its last clear. A held session's turns are summarized by no call,
+its summaries go into no later call, and ``turns`` prints none of it. Flags from
+before the switch-on are recorded and listed, and wait for a person's decision.
+"""
+
+import asyncio
+import dataclasses
+import json
+import logging
+import os
+import re
+from . import _process
+from . import _record
+from . import claude_code
+from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Sequence
+from datetime import UTC
+from datetime import datetime
+from pathlib import Path
+
+_LOGGER = logging.getLogger(__name__)
+
+ENFORCE_VARIABLE = 'SUPERCOMPACTOR_ENFORCE_FLAGS_FROM'
+
+_PREFIX = 'flagged'
+"""The start of the topic each session's ``flagged`` records go on."""
+
+_TOPIC_MAX = 64
+
+_TITLE = 'Stopped by the model\'s safeguards'
+
+_TEXTS: dict[_record.FlagState, str] = {
+    'flagged': 'A reply or a summary call on this session was stopped by the model\'s'
+    ' safeguards.',
+    'looks_clean': 'A reply on this session was stopped by the model\'s safeguards,'
+    ' and the session has since been rewound to before it. It stays flagged until a'
+    ' person clears it.',
+    'cleared': 'A person cleared the flag.',
+}
+
+
+def find_enforce_file() -> Path:
+    base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    return base / 'supercompactor' / 'enforce-flags-from'
+
+
+def _parse_time(text: str) -> datetime | None:
+    try:
+        time = datetime.fromisoformat(text.strip())
+    except ValueError:
+        time = None
+    return time.replace(tzinfo=time.tzinfo or UTC) if time is not None else None
+
+
+def find_enforce_from() -> datetime | None:
+    """When holding flagged sessions was switched on; None while it's off.
+
+    Raises:
+        ValueError: The time set isn't one.
+    """
+    path = find_enforce_file()
+    text = os.environ.get(ENFORCE_VARIABLE) or (
+        path.read_text(encoding='utf-8') if path.is_file() else ''
+    )
+    time = _parse_time(text) if text.strip() else None
+    if text.strip() and time is None:
+        raise ValueError(f'not a time: {text.strip()!r} ({ENFORCE_VARIABLE} or {path})')
+    return time
+
+
+def name_topic(session: str) -> str:
+    """The topic a session's ``flagged`` records go on: ``flagged_`` and the
+    session's ID in snake case."""
+    words = re.findall(r'[a-z0-9]+', session.lower())
+    return '_'.join([_PREFIX, *words])[:_TOPIC_MAX].rstrip('_')
+
+
+def _parse_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
+    """The ``flagged`` records, in the order they happened."""
+    parsed = (_record.parse_stored(raw) for raw in raw_records)
+    flags = [
+        record for record in parsed if record is not None and record.type == 'flagged'
+    ]
+    return sorted(flags, key=lambda record: record.happened)
+
+
+def list_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
+    """Each session's latest ``flagged`` record, the latest first."""
+    latest = {flag.session: flag for flag in _parse_flags(raw_records)}
+    return sorted(latest.values(), key=lambda record: record.happened, reverse=True)
+
+
+def read_history(
+    raw_records: Iterable[dict[str, object]], session: str
+) -> list[_record.Record]:
+    """A session's ``flagged`` records, in the order they happened."""
+    return [flag for flag in _parse_flags(raw_records) if flag.session == session]
+
+
+def _find_last_clear(history: Sequence[_record.Record]) -> int:
+    return max(
+        (index for index, flag in enumerate(history) if flag.state == 'cleared'),
+        default=-1,
+    )
+
+
+def find_clear_time(history: Sequence[_record.Record]) -> datetime | None:
+    """When a person last cleared the session's flag, if one did."""
+    index = _find_last_clear(history)
+    return history[index].time if index >= 0 else None
+
+
+def is_held(history: Sequence[_record.Record], enforce_from: datetime | None) -> bool:
+    """Whether a session's flag holds it: holding is on, the flag stands, and a
+    stop no clear covers is from after the switch-on, or a person held it."""
+    latest = history[-1] if history else None
+    index = _find_last_clear(history)
+    cleared = (
+        {refused.message for refused in history[index].refusals}
+        if index >= 0
+        else set()
+    )
+    stops = [
+        _parse_time(refused.time)
+        for refused in (latest.refusals if latest is not None else ())
+        if refused.message not in cleared
+    ]
+    return (
+        enforce_from is not None
+        and latest is not None
+        and latest.state in _record.STANDING_FLAGS
+        and (
+            any(flag.by is not None for flag in history[index + 1 :])
+            or any(stop is None or stop >= enforce_from for stop in stops)
+        )
+    )
+
+
+def make_record(
+    subject: str,
+    session: str,
+    state: _record.FlagState,
+    refusals: Sequence[_record.Refused],
+    audience: str,
+    *,
+    by: str | None = None,
+) -> _record.Record:
+    """A ``flagged`` record, its text fixed by its state; ``by`` names the
+    person who wrote it."""
+    return _record.Record(
+        time=datetime.now(UTC),
+        subject=subject,
+        type='flagged',
+        topic=name_topic(session),
+        title=_TITLE,
+        text=_TEXTS[state],
+        audience=audience,
+        session=session,
+        state=state,
+        refusals=tuple(refusals),
+        by=by,
+    )
+
+
+def _to_refused(refusal: claude_code.Refusal) -> _record.Refused:
+    return _record.Refused(
+        message=refusal.message, time=refusal.time, transcript=refusal.transcript
+    )
+
+
+def _carry_calls(latest: _record.Record | None) -> list[_record.Refused]:
+    """The stopped summary calls a session's latest record lists, which its
+    transcripts don't hold."""
+    return [
+        refused
+        for refused in (latest.refusals if latest else ())
+        if refused.kind == 'call'
+    ]
+
+
+def _is_covered(latest: _record.Record, refusals: Sequence[_record.Refused]) -> bool:
+    """Whether a clear covers every stop: none is new since."""
+    cleared = {refused.message for refused in latest.refusals}
+    return latest.state == 'cleared' and all(
+        refused.message in cleared for refused in refusals
+    )
+
+
+def update(
+    subject: str,
+    session: str,
+    flags: claude_code.Flags,
+    history: Sequence[_record.Record],
+    audience: str,
+) -> _record.Record | None:
+    """The ``flagged`` record to append for a session, if its flag changed: a
+    new state, or a stop its clear doesn't cover. Nothing ends a standing
+    flag."""
+    latest = history[-1] if history else None
+    calls = _carry_calls(latest)
+    refusals = [*map(_to_refused, flags.refusals), *calls]
+    state: _record.FlagState | None = 'flagged' if calls else flags.state
+    unchanged = latest is not None and (
+        _is_covered(latest, refusals)
+        or (latest.state == state and tuple(refusals) == latest.refusals)
+    )
+    return (
+        make_record(subject, session, state, refusals, audience)
+        if state is not None and not unchanged
+        else None
+    )
+
+
+def record_stopped_call(
+    subject: str,
+    session: str,
+    flags: claude_code.Flags,
+    history: Sequence[_record.Record],
+    call: _record.Refused,
+    *,
+    audience: str,
+) -> _record.Record:
+    """The ``flagged`` record for a summary call the model's safeguards stopped
+    on a session."""
+    latest = history[-1] if history else None
+    refusals = [*map(_to_refused, flags.refusals), *_carry_calls(latest), call]
+    return make_record(subject, session, 'flagged', refusals, audience)
+
+
+@dataclasses.dataclass(frozen=True)
+class Judgement:
+    """Where a session's flag stands before a summary call."""
+
+    subject: str
+    session: str
+    audience: str
+    flags: claude_code.Flags
+    """The flags its transcripts hold now."""
+
+    earlier: list[_record.Record]
+    """Its ``flagged`` records already in the store."""
+
+    new_flag: _record.Record | None
+    """The record to append for a change its transcripts show, if any."""
+
+    enforce_from: datetime | None
+    """When holding was switched on, if it is."""
+
+    @property
+    def history(self) -> list[_record.Record]:
+        """Its ``flagged`` records, the new one included."""
+        return [*self.earlier, *self.new_records]
+
+    @property
+    def new_records(self) -> list[_record.Record]:
+        """The record to append for the flag, if any."""
+        return [self.new_flag] if self.new_flag is not None else []
+
+    @property
+    def held(self) -> bool:
+        """Whether the flag holds the session."""
+        return is_held(self.history, self.enforce_from)
+
+    @property
+    def since(self) -> datetime | None:
+        """The latest clear, from which the session is read while holding is
+        on."""
+        return find_clear_time(self.history) if self.enforce_from else None
+
+    def record_stopped_call(self, call: _record.Refused) -> _record.Record:
+        """The ``flagged`` record for a summary call stopped on the session."""
+        return record_stopped_call(
+            self.subject,
+            self.session,
+            self.flags,
+            self.history,
+            call,
+            audience=self.audience,
+        )
+
+
+def judge(
+    subject: str,
+    session: str,
+    transcripts: Sequence[Path],
+    raw_records: Sequence[dict[str, object]],
+    audience: str,
+) -> Judgement:
+    """Where a session's flag stands, from its transcripts and the subject's
+    records."""
+    flags = claude_code.read_flags(transcripts)
+    earlier = read_history(raw_records, session)
+    return Judgement(
+        subject=subject,
+        session=session,
+        audience=audience,
+        flags=flags,
+        earlier=earlier,
+        new_flag=update(subject, session, flags, earlier, audience),
+        enforce_from=find_enforce_from(),
+    )
+
+
+def _find_source_transcript(raw: dict[str, object]) -> str | None:
+    source = raw.get('source')
+    transcript = source.get('transcript') if isinstance(source, dict) else None
+    return transcript if isinstance(transcript, str) else None
+
+
+def list_transcript_ids(
+    session: str,
+    raw_records: Sequence[dict[str, object]],
+    list_transcripts: Callable[[str], Iterable[Path]],
+) -> list[str]:
+    """A session's transcripts' IDs, as ``list_transcripts`` and its flag's
+    stops name them, sorted."""
+    return sorted(
+        {
+            *(path.stem for path in list_transcripts(session)),
+            *(
+                refused.transcript
+                for flag in read_history(raw_records, session)
+                for refused in flag.refusals
+            ),
+        }
+    )
+
+
+def leave_out_held(
+    raw_records: Sequence[dict[str, object]],
+    enforce_from: datetime | None,
+    list_transcripts: Callable[[str], Iterable[Path]],
+) -> list[dict[str, object]]:
+    """The records a call's prompt may show: none from a held session's
+    transcripts, as ``list_transcripts`` and its flag's stops name them, and no
+    ``flagged`` record."""
+    held = {
+        str(flag.session)
+        for flag in list_flags(raw_records)
+        if is_held(read_history(raw_records, str(flag.session)), enforce_from)
+    }
+    transcripts = {
+        transcript
+        for session in held
+        for transcript in list_transcript_ids(session, raw_records, list_transcripts)
+    }
+    return [
+        raw
+        for raw in raw_records
+        if raw.get('type') != 'flagged'
+        and _find_source_transcript(raw) not in transcripts
+    ]
+
+
+def describe(flag: _record.Record) -> dict[str, object]:
+    """What an ``on_flag`` command is given: the subject, the session, the
+    state, and how many stops there are and when the first and latest were,
+    with none of the session's text."""
+    times = sorted(refused.time for refused in flag.refusals)
+    return {
+        'subject': flag.subject,
+        'session': flag.session,
+        'state': flag.state,
+        'count': len(times),
+        'first': times[0] if times else None,
+        'last': times[-1] if times else None,
+    }
+
+
+def _adds_stop(flag: _record.Record, history: Sequence[_record.Record]) -> bool:
+    """Whether a new ``flagged`` record lists a stop the session's records
+    before it don't."""
+    known = {refused.message for record in history for refused in record.refusals}
+    return any(refused.message not in known for refused in flag.refusals)
+
+
+_REPORT_SECONDS = 60
+"""How long an ``on_flag`` command can run."""
+
+
+async def report(
+    command: Sequence[str],
+    flag: _record.Record,
+    history: Sequence[_record.Record],
+    enforce_from: datetime | None,
+) -> None:
+    """Run ``command`` with :func:`describe`'s JSON on stdin, if ``flag`` adds
+    a stop that holds its session, logging a failure rather than raising it."""
+    if _adds_stop(flag, history) and is_held([*history, flag], enforce_from):
+        payload = json.dumps(describe(flag)).encode()
+        try:
+            async with asyncio.timeout(_REPORT_SECONDS):
+                status, _, stderr = await _process.communicate(command, payload)
+            if status != 0:
+                _LOGGER.error(
+                    '%s: the on-flag command exited %d: %s',
+                    flag.subject,
+                    status,
+                    stderr.decode('utf-8', errors='replace').strip()[-300:],
+                )
+        except (OSError, TimeoutError) as error:
+            _LOGGER.error('%s: the on-flag command failed: %s', flag.subject, error)

@@ -805,6 +805,14 @@ def test_make_watch_config() -> None:
         '/t/b.jsonl',
         '2s',
     )
-    turn_end = {'type': 'assistant', 'message.stop_reason': 'end_turn'}
-    assert source['include'] == [{**turn_end, 'isSidechain': False}]
+    assert source['include'] == [
+        *(
+            {'type': 'assistant', 'message.stop_reason': reason, 'isSidechain': False}
+            for reason in ('end_turn', 'refusal')
+        ),
+        *(
+            {'type': 'system', 'subtype': subtype, 'isSidechain': False}
+            for subtype in ('model_refusal_fallback', 'model_refusal_no_fallback')
+        ),
+    ]
     assert source['fields'] == ['uuid', 'timestamp']

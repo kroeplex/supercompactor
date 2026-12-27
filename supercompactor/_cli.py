@@ -13,6 +13,7 @@ import sys
 from . import __version__
 from . import _call
 from . import _drive
+from . import _flagging
 from . import _git_store
 from . import _record
 from . import _snapshot
@@ -111,6 +112,29 @@ async def _append(args: argparse.Namespace) -> None:
     print(await _get_store(args).append(records))
 
 
+async def _decide_flag(args: argparse.Namespace) -> None:
+    """Append a person's decision on a session's standing flag: a clear, or a
+    hold, which keeps the flag's state."""
+    if args.by is None and not sys.stdin.isatty():
+        _fail(
+            'a person decides on a flag: run this in a terminal, or say who with --by'
+        )
+    store = _get_store(args)
+    history = _flagging.read_history(await store.records(args.subject), args.session)
+    flag = history[-1] if history else None
+    if flag is None or flag.state not in _record.STANDING_FLAGS:
+        _fail(f'{args.subject} has no standing flag on {args.session}', _FAILURE)
+    decision = _flagging.make_record(
+        args.subject,
+        args.session,
+        'cleared' if args.decision == 'clear' else flag.state or 'flagged',
+        flag.refusals,
+        flag.audience,
+        by=args.by or 'terminal',
+    )
+    print(await store.append([decision]))
+
+
 async def _read(args: argparse.Namespace) -> None:
     subjects = set(args.subject or ())
     for entry in await _get_store(args).read(args.since, args.branch):
@@ -175,22 +199,58 @@ async def _transcript(args: argparse.Namespace) -> None:
         print(path)
 
 
+async def _read_flag_history(
+    args: argparse.Namespace, transcripts: Sequence[Path]
+) -> list[_record.Record]:
+    """The session's ``flagged`` records, from the subject's records in the
+    store when ``--subject`` and a store are given, brought up to date with its
+    transcripts."""
+    has_store = args.store is not None or bool(os.environ.get(_STORE_VARIABLE))
+    records = (
+        await _get_store(args).records(args.subject)
+        if args.subject is not None and has_store
+        else []
+    )
+    history = _flagging.read_history(records, args.session_id)
+    update = _flagging.update(
+        args.subject or 'unknown',
+        args.session_id,
+        claude_code.read_flags(transcripts),
+        history,
+        'unknown',
+    )
+    return [*history, *([update] if update is not None else [])]
+
+
 async def _turns(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
     transcripts = claude_code.list_transcripts(session, args.projects_dir)
-    turns = claude_code.read_turns(
-        transcripts,
-        args.after,
-        since=args.since,
-        until=args.until,
-        max_chars=args.max_chars,
-    )
-    for line in turns.lines:
-        print(line)
-    if turns.more:
-        print('[--max-chars reached; more to read]')
-    if turns.cursor is not None:
-        print(f'next: --after {turns.cursor}')
+    enforce_from = _flagging.find_enforce_from()
+    history = await _read_flag_history(args, transcripts)
+    cleared = _flagging.find_clear_time(history) if enforce_from is not None else None
+    if _flagging.is_held(history, enforce_from):
+        first = min(refused.time for refused in history[-1].refusals)
+        print(
+            f'[flagged: stopped at {first}; nothing of this session is printed until'
+            ' a person clears the flag]'
+        )
+    else:
+        since = max(
+            (time for time in (args.since, cleared) if time is not None), default=None
+        )
+        turns = claude_code.read_turns(
+            transcripts,
+            args.after,
+            since=since,
+            until=args.until,
+            max_chars=args.max_chars,
+        )
+        for line in turns.lines:
+            print(line)
+        if turns.more:
+            print('[--max-chars reached; more to read]')
+        if turns.cursor is not None:
+            print(f'next: --after {turns.cursor}')
 
 
 async def _wait_command(args: argparse.Namespace) -> None:
@@ -241,6 +301,7 @@ async def _drive_command(args: argparse.Namespace) -> None:
         call_timeout=args.call_timeout.total_seconds(),
         rescan_seconds=args.rescan.total_seconds(),
         botwatch=args.botwatch,
+        on_flag=tuple(args.on_flag) if args.on_flag is not None else None,
         sessions_dir=args.sessions_dir,
         projects_dir=args.projects_dir,
     )
@@ -413,6 +474,15 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
     _add_store_argument(parser)
     _add_states_argument(parser)
     parser.add_argument(
+        '--on-flag',
+        type=_parse_call,
+        metavar='COMMAND',
+        help='a command to run on each new stop that holds a session, split as'
+        ' --call is, given on stdin a JSON object with the subject, session,'
+        ' state, count, and first and last stop times, and none of the'
+        ' session\'s text',
+    )
+    parser.add_argument(
         '--call',
         type=_parse_call,
         default=list(_DEFAULT_CALL),
@@ -513,7 +583,8 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
         help='print a condensed view of a session\'s transcripts',
         description='Print what a session\'s transcripts hold after a message or'
         ' a time, condensed, then the cursor to pass next time. With neither,'
-        ' print the current transcript.',
+        ' print the current transcript. While a flag holds the session, print'
+        ' only when it was stopped, and after a clear, nothing from before it.',
     )
     _add_session_arguments(turns)
     turns.add_argument('--after', metavar='UUID', help='the last message read')
@@ -537,6 +608,12 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
         metavar='N',
         help='stop at a turn end once the output would pass N characters,'
         ' saying there is more',
+    )
+    _add_store_argument(turns)
+    turns.add_argument(
+        '--subject',
+        help='the session\'s subject, whose records in the store hold its flag'
+        ' and its clears; without it, the flag is read from the transcripts alone',
     )
     turns.set_defaults(run=_turns)
 
@@ -586,6 +663,42 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
     )
     _add_call_arguments(call)
     call.set_defaults(run=_call_command)
+
+
+def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
+    """Add ``flag clear`` and ``flag hold``: a person's decisions on a flag."""
+    flag_commands = flag.add_subparsers(required=True, metavar='COMMAND')
+    for decision, summary, description in (
+        (
+            'clear',
+            'clear a session\'s standing flag, as a person',
+            'Clear the standing flag on a subject\'s session. Once cleared, drive'
+            ' summarizes the session again from the clear on, and `turns` prints it'
+            ' from the clear on: what came before stays unsummarized and unprinted.',
+        ),
+        (
+            'hold',
+            'hold a session whose flag predates the switch-on, as a person',
+            'Hold a subject\'s session on its standing flag, as a stop after the'
+            ' switch-on would: drive makes no call on it, and `turns` prints none of'
+            ' it, until a person clears it.',
+        ),
+    ):
+        command = flag_commands.add_parser(
+            decision,
+            help=summary,
+            description=f'{description} Only a person decides, so without --by it'
+            ' refuses unless stdin is a terminal.',
+        )
+        _add_store_argument(command)
+        command.add_argument('--subject', required=True)
+        command.add_argument('--session', required=True, help='the session\'s ID')
+        command.add_argument(
+            '--by',
+            help='who is deciding, for a person\'s action from a program, such as a'
+            ' button (default: a terminal is required)',
+        )
+        command.set_defaults(run=_decide_flag, decision=decision)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -642,6 +755,8 @@ def _make_parser() -> argparse.ArgumentParser:
     )
     _add_store_argument(needs_refs)
     needs_refs.set_defaults(run=_list_needs_refs)
+
+    _add_flag_commands(commands.add_parser('flag', help='act on a session\'s flag'))
 
     snapshot = commands.add_parser('snapshot', help='render subjects\' current state')
     _add_store_argument(snapshot)

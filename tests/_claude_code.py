@@ -63,6 +63,24 @@ def reply(uuid: str, *blocks: dict[str, object], **fields: object) -> dict[str, 
     }
 
 
+def refusal(uuid: str, **fields: object) -> dict[str, object]:
+    """A reply the model's safeguards stopped, as Claude Code records one."""
+    return {
+        'type': 'assistant',
+        'uuid': uuid,
+        'timestamp': '2026-12-01T12:00:01.000Z',
+        'isSidechain': False,
+        'isApiErrorMessage': True,
+        'message': {
+            'role': 'assistant',
+            'model': '<synthetic>',
+            'content': [{'type': 'text', 'text': 'API Error'}],
+            'stop_reason': 'refusal',
+        },
+        **fields,
+    }
+
+
 def metered_reply(
     uuid: str,
     input_tokens: int,

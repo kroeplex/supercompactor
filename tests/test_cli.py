@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import pytest
@@ -8,15 +9,20 @@ from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from supercompactor import GitStore
 from supercompactor import __version__
 from supercompactor import _cli
+from supercompactor import _flagging
+from supercompactor import _record
 from supercompactor import _status
 from tests._botwatch import FakeRun
 from tests._botwatch import patch_botwatch
 from tests._botwatch import wake
 from tests._claude_code import prompt
+from tests._claude_code import refusal
 from tests._claude_code import reply
 from tests._claude_code import write_history
+from tests._records import make_clear
 from tests._records import make_record
 
 Run = Callable[..., str]
@@ -406,3 +412,106 @@ def test_main__status__bad_arguments(
     with pytest.raises(SystemExit) as excinfo:
         run('status', '--store', str(store_dir), '--states', str(store_dir), *argv)
     assert excinfo.value.code == 2
+
+
+async def _flag(store_dir: Path, state: _record.FlagState) -> None:
+    store = await GitStore.init(store_dir)
+    refused = _record.Refused(message='r1', time='2026-12-01T12:00:00Z', transcript='a')
+    await store.append(
+        [_flagging.make_record('alpha', 'local_1', state, [refused], 'team')]
+    )
+
+
+def _read_flags(run: Run, store_dir: Path) -> list[tuple[object, object]]:
+    lines = run('read', '--store', str(store_dir)).splitlines()
+    records = [json.loads(line)['record'] for line in lines]
+    return [(record['state'], record.get('by')) for record in records]
+
+
+@pytest.mark.parametrize(
+    ('decision', 'state'), [('clear', 'cleared'), ('hold', 'looks_clean')]
+)
+def test_main__flag_decide(
+    run: Run, store_dir: Path, decision: str, state: str
+) -> None:
+    asyncio.run(_flag(store_dir, 'looks_clean'))
+    command = ('flag', decision, '--store', str(store_dir), '--subject', 'alpha')
+    run(*command, '--session', 'local_1', '--by', 'portal')
+    assert _read_flags(run, store_dir) == [('looks_clean', None), (state, 'portal')]
+
+
+@pytest.mark.parametrize(
+    ('state', 'args', 'code', 'message'),
+    [
+        ('flagged', (), 2, 'run this in a terminal'),
+        ('cleared', ('--by', 'portal'), 1, 'no standing flag'),
+        ('flagged', ('--by', 'portal', '--session', 'local_2'), 1, 'no standing flag'),
+    ],
+)
+def test_main__flag_clear__refuses(
+    *,
+    run: Run,
+    capsys: pytest.CaptureFixture[str],
+    store_dir: Path,
+    state: _record.FlagState,
+    args: tuple[str, ...],
+    code: int,
+    message: str,
+) -> None:
+    asyncio.run(_flag(store_dir, state))
+    session = () if '--session' in args else ('--session', 'local_1')
+    with pytest.raises(SystemExit) as excinfo:
+        run(
+            'flag',
+            'clear',
+            '--store',
+            str(store_dir),
+            '--subject',
+            'alpha',
+            *session,
+            *args,
+        )
+    assert excinfo.value.code == code
+    assert message in capsys.readouterr().err
+
+
+def test_main__claude_code__turns__holds_a_flagged_session(
+    run: Run, tmp_path: Path, store_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv('SUPERCOMPACTOR_STORE', raising=False)
+    turns = [
+        {**entry, 'timestamp': f'2026-12-01T12:{minute:02d}:00.000Z'}
+        for minute, entry in enumerate(
+            [
+                *(
+                    entry
+                    for number in range(1, 6)
+                    for entry in (
+                        prompt(f'u{number}', f'Step {number}'),
+                        reply(f'a{number}', {'type': 'text', 'text': f'Did {number}.'}),
+                    )
+                ),
+                prompt('u6', 'Step 6'),
+                refusal('r1'),
+            ]
+        )
+    ]
+    sessions_dir, projects_dir, _, _ = write_history(tmp_path, turns)
+    dirs = ('--sessions-dir', str(sessions_dir), '--projects-dir', str(projects_dir))
+    since = ('--from', '2026-12-01T00:00:00Z')
+    assert 'Step 6' in run('claude-code', 'turns', 'local_1', *since, *dirs)
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:00:00Z')
+    assert run('claude-code', 'turns', 'local_1', *since, *dirs) == (
+        '[flagged: stopped at 2026-12-01T12:11:00.000Z; nothing of this session is'
+        ' printed until a person clears the flag]\n'
+    )
+    asyncio.run(_flag(store_dir, 'flagged'))
+    store = GitStore(store_dir)
+    (flag,) = asyncio.run(store.records('alpha'))
+    cleared = make_clear(flag, datetime(2026, 12, 1, 12, 9, 30, tzinfo=UTC))
+    asyncio.run(store.append([cleared]))
+    store_args = ('--store', str(store_dir), '--subject', 'alpha')
+    after = run('claude-code', 'turns', 'local_1', *since, *store_args, *dirs)
+    assert 'Step 6' in after
+    assert 'Step 5' not in after
+    assert '[flagged' not in after

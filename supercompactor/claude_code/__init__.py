@@ -9,6 +9,10 @@ from ._call import find_config_dir
 from ._call import make_claude_command
 from ._call import run_claude
 from ._call import to_reply
+from ._flags import Flags
+from ._flags import FlagState
+from ._flags import Refusal
+from ._flags import read_flags
 from ._sessions import SessionRecord
 from ._sessions import SpawnedFrom
 from ._sessions import check_id
@@ -17,6 +21,7 @@ from ._sessions import find_session
 from ._sessions import find_sessions_pattern
 from ._sessions import find_transcript
 from ._sessions import list_transcripts
+from ._turns import REFUSAL_SUBTYPES
 from ._turns import Stamp
 from ._turns import Times
 from ._turns import Turns
@@ -33,7 +38,11 @@ __all__ = [
     'CONFIG_DIR_VARIABLE',
     'ClaudeError',
     'ClaudeOptions',
+    'FlagState',
+    'Flags',
     'MODEL',
+    'REFUSAL_SUBTYPES',
+    'Refusal',
     'SessionRecord',
     'SpawnedFrom',
     'Stamp',
@@ -50,6 +59,7 @@ __all__ = [
     'list_transcripts',
     'make_claude_command',
     'read_context',
+    'read_flags',
     'read_recent',
     'read_times',
     'read_turns',
