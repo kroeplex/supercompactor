@@ -263,7 +263,14 @@ async def _call_command(args: argparse.Namespace) -> None:
     try:
         reply = await claude_code.run_claude(options, sys.stdin.buffer.read())
     except claude_code.ClaudeError as error:
-        _fail(str(error), _call.ACCOUNT_STATUS if error.account else _FAILURE)
+        _fail(
+            str(error),
+            (
+                _call.STOPPED_STATUS
+                if error.stopped
+                else _call.ACCOUNT_STATUS if error.account else _FAILURE
+            ),
+        )
     except asyncio.CancelledError:
         _fail('stopped by a signal', _FAILURE)
     print(json.dumps(reply))

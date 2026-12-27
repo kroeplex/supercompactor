@@ -315,6 +315,27 @@ async def test_check_subject__driven(
     )
 
 
+async def test_check_subject__driven_and_stopped(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    files = {'session': 'local_1', 'cursor': 'a2', 'driver-error': _ERROR}
+    store = await GitStore.init(tmp_path / 'store')
+    state_dir = _write_state(
+        tmp_path / 'states',
+        'alpha',
+        watching=False,
+        **files,
+        **{'driver.yaml': 'audience: {team: Work}'},
+        **{'driver-stopped': '2026-12-01T12:00:00Z the call failed'},
+    )
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert (status.state, status.error) == (
+        'stopped',
+        f'stopped 2026-12-01T12:00:00Z the call failed; remove'
+        f' {state_dir / 'driver-stopped'} to resume after its window',
+    )
+
+
 @pytest.mark.parametrize(
     ('context', 'roll'),
     [

@@ -94,6 +94,7 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         f' --system-prompt-file {options.instructions}'
         ' --json-schema \'{"type": "object"}\''
         ' --output-format json --no-session-persistence'
+        ' --settings \'{"switchModelsOnFlag": false}\''
     )
     assert not Path(run.pop('cwd')).exists()
     del run['pid']
@@ -133,7 +134,7 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
             _envelope(is_error=True, result='Execution error'),
             1,
             '',
-            'Execution error',
+            r'^claude failed \(success\)$',
             False,
             id='other-error',
         ),
@@ -141,9 +142,29 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
             _envelope(is_error=True, result='Error: no such file: 401.txt'),
             1,
             '',
-            '401.txt',
+            r'^claude failed \(success\)$',
             False,
             id='bare-number',
+        ),
+        pytest.param(
+            _envelope(
+                is_error=True,
+                result='Rotate the API key, then retry after the rate limit and OAuth'
+                ' login. Connection error. API Error: 429',
+            ),
+            1,
+            '',
+            r'^claude failed \(success\)$',
+            False,
+            id='model-like-text',
+        ),
+        pytest.param(
+            _envelope(is_error=True, result='API Error: 500 internal error'),
+            1,
+            '',
+            r'^claude failed \(success\)$',
+            False,
+            id='server-error',
         ),
         pytest.param(
             _envelope(is_error=True, subtype='error_during_execution'),
@@ -173,13 +194,18 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
             id='result-then-exit',
         ),
         pytest.param(
-            'oops', 0, '', 'claude printed no result: oops', False, id='garbled'
+            'oops',
+            0,
+            '',
+            r'^claude printed no result \(\d+ bytes of output\)$',
+            False,
+            id='garbled',
         ),
         pytest.param(
             _envelope(result='I think there is nothing to record.'),
             0,
             '',
-            'the reply isn\'t JSON: I think',
+            r'^the reply isn\'t JSON$',
             False,
             id='prose',
         ),
@@ -193,6 +219,22 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         ),
         pytest.param(
             _envelope(result='[]'), 0, '', 'no JSON object', False, id='array'
+        ),
+        pytest.param(
+            '',
+            1,
+            'API Error: Connection error. ECONNRESET',
+            'Connection error',
+            True,
+            id='dropped-connection',
+        ),
+        pytest.param(
+            _envelope(is_error=True, result='API Error: 503 unavailable'),
+            1,
+            '',
+            'API Error: 503',
+            True,
+            id='unavailable',
         ),
     ],
 )
@@ -236,6 +278,25 @@ async def test_main__call_stops_on_sigterm(tmp_path: Path) -> None:
     with pytest.raises(ProcessLookupError):
         os.kill(run['pid'], 0)
     assert not Path(run['cwd']).exists()
+
+
+@pytest.mark.parametrize(
+    'fields',
+    [
+        pytest.param({'safety_stops': 1}, id='safety-stops'),
+        pytest.param({'stop_reason': 'refusal'}, id='stop-reason'),
+        pytest.param({'safety_stops': 2, 'is_error': True}, id='error'),
+    ],
+)
+async def test_run_claude__stopped(tmp_path: Path, fields: dict[str, object]) -> None:
+    stdout = _envelope(result='The stopped text', structured_output=RECORDS, **fields)
+    claude = _write_claude(tmp_path, stdout)
+    with pytest.raises(claude_code.ClaudeError) as excinfo:
+        await claude_code.run_claude(_make_options(tmp_path, claude), b'The prompt')
+    assert (str(excinfo.value), excinfo.value.stopped) == (
+        'the model\'s safeguards stopped the call',
+        True,
+    )
 
 
 def test_to_reply__reads_the_result_text() -> None:
@@ -304,4 +365,22 @@ def test_main__call_fails(
     with pytest.raises(SystemExit) as excinfo:
         _run_call_command(mocker, tmp_path, claude)
     assert excinfo.value.code == status
-    assert result in capsys.readouterr().err
+    assert (result in capsys.readouterr().err) is (status == 75)
+
+
+def test_main__call_stopped(
+    capsys: pytest.CaptureFixture[str],
+    mocker: pytest_mock.MockerFixture,
+    tmp_path: Path,
+) -> None:
+    stdout = _envelope(stop_reason='refusal', result='The stopped text')
+    claude = _write_claude(tmp_path, stdout)
+    with pytest.raises(SystemExit) as excinfo:
+        _run_call_command(mocker, tmp_path, claude)
+    assert excinfo.value.code == 77
+    assert 'The stopped text' not in capsys.readouterr().err
+
+
+def test_to_reply__reads_a_null_safety_stops() -> None:
+    stdout = _envelope(structured_output=RECORDS, safety_stops=None, stop_reason=None)
+    assert claude_code.to_reply(stdout.encode()) == {**RECORDS, 'usage': None}

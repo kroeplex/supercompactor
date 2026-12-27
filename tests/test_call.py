@@ -47,6 +47,12 @@ async def test_call(tmp_path: Path) -> None:
             True,
             id='account',
         ),
+        pytest.param(
+            {'status': _call.STOPPED_STATUS, 'stderr': 'The stopped text'},
+            '^the model\'s safeguards stopped the call$',
+            False,
+            id='stopped',
+        ),
         pytest.param({'output': '[]'}, 'no valid reply', False, id='not-an-object'),
         pytest.param(
             {'output': {'records': [{**RECORD, 'extra': 1}]}},
@@ -69,6 +75,7 @@ async def test_call__fails(
     with pytest.raises(_call.CallError, match=match) as excinfo:
         await _call.call(command, 'The prompt', timeout=10)
     assert excinfo.value.account is account
+    assert excinfo.value.stopped is (match.startswith('^the model'))
 
 
 async def test_call__times_out() -> None:

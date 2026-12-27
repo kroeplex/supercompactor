@@ -19,7 +19,13 @@ holds a ``driver.yaml``, each in a task of its own:
 A task holds an ``flock`` on ``STATE/driver`` while it runs, so one directory
 has one writer. A failure moves no cursor: the task writes it to
 ``STATE/driver-error`` and retries with exponential backoff, and a failure
-that's the account's backs off every task together. Every write checks first
+that's the account's backs off every task together. A call is retried only
+after such a temporary failure: one the model's safeguards stopped, one cut off
+mid-call, or one that failed for any other reason, is never sent again, since a
+stop could be hiding in it. The task moves the cursor past its window, writes
+``STATE/driver-stopped`` and ends, and no task drives the directory until a
+person removes the file. A call that completed with an invalid batch skips its
+window. Every write checks first
 that the directory is still there, so a retired subject is never recreated.
 """
 
@@ -58,6 +64,14 @@ LOCK_NAME = 'driver'
 
 ERROR_NAME = 'driver-error'
 """The last failure and its time, while the subject is failing."""
+
+STOP_NAME = 'driver-stopped'
+"""Why and when drive stopped driving the subject, until a person removes it."""
+
+CALLING_NAME = 'driver-calling'
+"""The cursor at the end of the window a call is on, from before the call until
+its batch is resolved, so a call cut off by a crash or a stop isn't sent
+again."""
 
 USAGE_NAME = 'usage.jsonl'
 """A line per model call: its window, its records and its usage."""
@@ -284,6 +298,38 @@ def _write_error(state: Path, error: Exception) -> None:
     _save(state, ERROR_NAME, f'{now} {message}')
 
 
+class _Stopped(Exception):
+    """Drive stopped driving a subject, until a person removes its stop file."""
+
+
+def _skip_window(state: Path) -> None:
+    """Move the cursor past the window a call was on, as ``CALLING_NAME``
+    names it, and forget the call."""
+    end = _wait.read_value(state / CALLING_NAME)
+    if end is not None:
+        _save(state, 'cursor', end)
+    with contextlib.suppress(FileNotFoundError):
+        (state / CALLING_NAME).unlink()
+
+
+def _stop(state: Path, reason: str) -> None:
+    """Stop driving a subject, for ``reason``, which holds no window's text:
+    write the stop file, then move past the window, so that resuming doesn't
+    send it again.
+
+    Raises:
+        _Stopped: Always, even when a write fails.
+    """
+    now = datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+    try:
+        _save(state, STOP_NAME, f'{now} {reason}')
+        _skip_window(state)
+        _clear_error(state)
+    except (OSError, _Retired) as error:
+        _LOGGER.error('%s: couldn\'t record its stop: %s', state.name, error)
+    raise _Stopped(reason)
+
+
 def _clear_error(state: Path) -> None:
     with contextlib.suppress(FileNotFoundError):
         (state / ERROR_NAME).unlink()
@@ -451,14 +497,15 @@ def resolve(
             record = _resolve_record(model_record, subject, window, now)
         except pydantic.ValidationError as error:
             raise _call.CallError(
-                f'record {number}: {_record.describe_errors(error)}'
+                f'record {number}: {_record.describe_errors(error)}', invalid=True
             ) from error
         except ValueError as error:
-            raise _call.CallError(f'record {number}: {error}') from error
+            raise _call.CallError(f'record {number}: {error}', invalid=True) from error
         if record.audience not in config.audience:
             raise _call.CallError(
                 f'record {number}: audience {record.audience!r} isn\'t one of'
                 f' {', '.join(config.audience)}',
+                invalid=True,
             )
         records.append(record)
     return records
@@ -555,6 +602,10 @@ class Driver:
     _stopped: set[str] = field(default_factory=set, init=False)
     """Subjects whose wait a newer writer replaced, left stopped until the
     process restarts."""
+    _halted: set[str] = field(default_factory=set, init=False)
+    """Subjects stopped for a call, until their stop file is seen, which guards
+    them from then on, so a stop file that couldn't be written still stops
+    them."""
 
     _skipped: dict[str, str] = field(default_factory=dict, init=False)
     """Why each skipped subject was last skipped, to report each reason once."""
@@ -590,14 +641,22 @@ class Driver:
         )
         async with self._slots:
             await self._pause.wait()
+            _save(state, CALLING_NAME, window.turns.cursor or '')
             with _call.written_files() as files:
                 command = _call.make_command(self.options.call, files)
                 started = time.monotonic()
-                reply = await _call.call(command, prompt, self.options.call_timeout)
+                try:
+                    reply = await _call.call(command, prompt, self.options.call_timeout)
+                except _call.CallError as error:
+                    if error.account:
+                        (state / CALLING_NAME).unlink()
+                    raise
                 seconds = time.monotonic() - started
         self._pause.backoff.reset()
         _log_usage(state, window, len(reply.records), seconds, reply.usage)
-        return resolve(reply, state.name, config, window)
+        records = resolve(reply, state.name, config, window)
+        (state / CALLING_NAME).unlink()
+        return records
 
     async def _commit(
         self, state: Path, records: Sequence[_record.Record], cursor: str | None
@@ -645,6 +704,8 @@ class Driver:
         as after a crash, this saves the cursor and makes no call.
         """
         _check_dir(state)
+        if (state / CALLING_NAME).exists():
+            raise _call.CallError('a call was cut off before it finished')
         config = read_config(state)
         raw_records = await self.options.store.records(state.name)
         cursor = _wait.read_value(state / 'cursor')
@@ -676,7 +737,12 @@ class Driver:
 
     async def _wake_until_done(self, state: Path) -> None:
         """Wake until a wake succeeds, logging an error each time the same
-        window has failed another :data:`_REPEATED_FAILURES` times in a row."""
+        window has failed another :data:`_REPEATED_FAILURES` times in a row.
+
+        Raises:
+            _Stopped: A call failed for a reason not known to be temporary,
+                such as the model's safeguards stopping it.
+        """
         backoff = self._make_backoff()
         failures = 0
         failed_after: str | None = None
@@ -687,13 +753,29 @@ class Driver:
                 done = True
             except _FAILURES as error:
                 cursor = _wait.read_value(state / 'cursor')
+                window = f'the window after {cursor or 'no cursor'}'
+                if isinstance(error, _call.CallError) and error.invalid:
+                    _LOGGER.error('%s: skipped %s: %s', state.name, window, error)
+                    _write_error(state, error)
+                    _skip_window(state)
+                    continue
+                if isinstance(error, _call.CallError) and not error.account:
+                    self._halted.add(state.name)
+                    _stop(
+                        state,
+                        (
+                            f'the model\'s safeguards stopped the call on {window}'
+                            if error.stopped
+                            else f'the call on {window} failed: {error}'
+                        ),
+                    )
                 failures = failures + 1 if failures and cursor == failed_after else 1
                 failed_after = cursor
                 if failures % _REPEATED_FAILURES == 0:
                     _LOGGER.error(
-                        '%s: the window after %s has failed %d times in a row',
+                        '%s: %s has failed %d times in a row',
                         state.name,
-                        cursor or 'no cursor',
+                        window,
                         failures,
                     )
                 await self._fail(state, error, backoff)
@@ -763,6 +845,13 @@ class Driver:
                     self._skip(state.name, f'its lock, {state / LOCK_NAME}, is held')
         except _Retired:
             _LOGGER.info('%s: stopped: its state directory is gone', state.name)
+        except _Stopped as stopped:
+            _LOGGER.error(
+                '%s: stopped: %s; remove %s to resume after its window',
+                state.name,
+                stopped,
+                state / STOP_NAME,
+            )
 
     def _report_end(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and task.exception() is not None:
@@ -784,6 +873,13 @@ class Driver:
                 pass
             elif (state / SUMMARIZER_NAME).exists():
                 self._skip(subject, f'a session drives it ({state / SUMMARIZER_NAME})')
+            elif (state / STOP_NAME).exists():
+                self._halted.discard(subject)
+                self._skip(subject, f'stopped: remove {state / STOP_NAME} to resume')
+            elif subject in self._halted:
+                self._skip(
+                    subject, 'stopped, though its stop file couldn\'t be written'
+                )
             elif task is None or task.done():
                 task = asyncio.create_task(self.drive_subject(state), name=subject)
                 task.add_done_callback(self._report_end)

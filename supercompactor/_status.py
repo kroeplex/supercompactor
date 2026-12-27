@@ -13,7 +13,8 @@ subject, under one directory for all of them:
 A subject that ``drive`` summarizes has a ``driver.yaml`` instead of a
 ``summarizer``, and while a driver runs it, the driver holds an ``flock`` on
 ``driver``. The driver's last failure, while it's failing, is in
-``driver-error``.
+``driver-error``, and why it stopped driving the subject, until a person
+resumes it, in ``driver-stopped``, which ``status`` shows in its place.
 
 A subject's state is the first of these that applies: ``stopped`` when no run
 on this machine holds the lock, or for a driven subject, no process holds the
@@ -274,6 +275,18 @@ class _Watch:
     """A driven subject's last failure."""
 
 
+def _read_driver_error(state_dir: Path) -> str | None:
+    """Why drive stopped driving the subject, or else its last failure."""
+    path = state_dir / _drive.STOP_NAME
+    stop = _wait.read_value(path)
+    return (
+        f'stopped{f' {stop}' if stop else ''}; remove {path} to resume after its'
+        ' window'
+        if path.exists()
+        else _wait.read_value(state_dir / _drive.ERROR_NAME)
+    )
+
+
 def _check_watch(state_dir: Path) -> _Watch:
     """Whether a subject with a state directory is driven, and its watch.
 
@@ -286,7 +299,7 @@ def _check_watch(state_dir: Path) -> _Watch:
         _Watch(
             watching=driving,
             driven=True,
-            error=_wait.read_value(state_dir / _drive.ERROR_NAME),
+            error=_read_driver_error(state_dir),
         )
         if driven
         else _Watch(watching=is_watching(state_dir))
