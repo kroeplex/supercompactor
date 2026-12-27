@@ -172,3 +172,108 @@ def test_list_flags_and_read_history() -> None:
     assert _flagging.find_clear_time(
         _flagging.read_history(raw, 'local_1')
     ) == cleared.time.replace(microsecond=0)
+
+
+def _hold(start: str, end: str | None = None) -> _flagging.Hold:
+    return _flagging.Hold(
+        datetime.fromisoformat(start), datetime.fromisoformat(end) if end else None
+    )
+
+
+def _at_time(record: _record.Record, minute: int) -> _record.Record:
+    return record.model_copy(
+        update={'time': datetime(2026, 12, 1, 12, minute, tzinfo=UTC)}
+    )
+
+
+@pytest.mark.parametrize(
+    ('history', 'enforce_from', 'holds'),
+    [
+        pytest.param([_flag('flagged', _refused('r1', 40))], None, [], id='off'),
+        pytest.param(
+            [_flag('flagged', _refused('r1', 10))],
+            SWITCH_ON,
+            [],
+            id='before-the-switch',
+        ),
+        pytest.param(
+            [_flag('flagged', _refused('r1', 40), _refused('r2', 45))],
+            SWITCH_ON,
+            [_hold('2026-12-01T11:40:00Z')],
+            id='holding',
+        ),
+        pytest.param(
+            [
+                _at_time(_flag('flagged', _refused('r1', 40)), 41),
+                _at_time(_flag('cleared', _refused('r1', 40), by='karl'), 50),
+            ],
+            SWITCH_ON,
+            [_hold('2026-12-01T11:40:00Z', '2026-12-01T12:50:00Z')],
+            id='cleared',
+        ),
+        pytest.param(
+            [
+                _at_time(_flag('flagged', _refused('r1', 10)), 11),
+                _at_time(_flag('flagged', _refused('r1', 10), by='karl'), 50),
+            ],
+            SWITCH_ON,
+            [_hold('2026-12-01T11:10:00Z')],
+            id='held-by-a-person',
+        ),
+        pytest.param(
+            [
+                _at_time(_flag('flagged', _refused('r1', 40)), 41),
+                _at_time(_flag('cleared', _refused('r1', 40), by='karl'), 50),
+                _at_time(_flag('flagged', _refused('r1', 40), _refused('r2', 55)), 56),
+            ],
+            SWITCH_ON,
+            [
+                _hold('2026-12-01T11:40:00Z', '2026-12-01T12:50:00Z'),
+                _hold('2026-12-01T11:55:00Z'),
+            ],
+            id='held-again',
+        ),
+    ],
+)
+def test_find_holds(
+    history: list[_record.Record],
+    enforce_from: datetime | None,
+    holds: list[_flagging.Hold],
+) -> None:
+    assert _flagging.find_holds(history, enforce_from) == holds
+
+
+def _summary(time: str, transcript: str, **source: object) -> dict[str, object]:
+    return {
+        'time': time,
+        'subject': 'alpha',
+        'type': 'summary',
+        'topic': 'work',
+        'title': 'Work',
+        'text': f'At {time}.',
+        'audience': 'team',
+        'source': {'transcript': transcript, **source},
+    }
+
+
+def test_leave_out_held(tmp_path: Path) -> None:
+    flag = _at_time(_flag('flagged', _refused('r1', 40)), 41)
+    cleared = _at_time(_flag('cleared', _refused('r1', 40), by='karl'), 50)
+    raw = [
+        _summary('2026-12-01T11:30:00Z', 'a'),
+        _summary('2026-12-01T11:45:00Z', 'a'),
+        _summary('2026-12-01T11:45:00Z', 'other'),
+        _summary('2026-12-01T11:45:00Z', 'c', session='local_1'),
+        json.loads(flag.to_json()),
+        json.loads(cleared.to_json()),
+        _summary('2026-12-01T12:55:00Z', 'a'),
+    ]
+    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path, tmp_path)
+    assert [record['text'] for record in shown if record['type'] == 'summary'] == [
+        'At 2026-12-01T11:30:00Z.',
+        'At 2026-12-01T11:45:00Z.',
+        'At 2026-12-01T12:55:00Z.',
+    ]
+    assert raw[2] in shown
+    assert len(shown) == 5
+    assert _flagging.leave_out_held(raw, None, tmp_path, tmp_path) == raw

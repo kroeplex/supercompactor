@@ -428,6 +428,25 @@ def _read_flags(run: Run, store_dir: Path) -> list[tuple[object, object]]:
     return [(record['state'], record.get('by')) for record in records]
 
 
+def test_main__flag_list(run: Run, store_dir: Path) -> None:
+    asyncio.run(_flag(store_dir, 'flagged'))
+    listing = ('flag', 'list', '--store', str(store_dir))
+    (flag,) = json.loads(run(*listing, '--json'))
+    assert {key: flag[key] for key in ('subject', 'session', 'state', 'held')} == {
+        'subject': 'alpha',
+        'session': 'local_1',
+        'state': 'flagged',
+        'held': False,
+    }
+    assert (flag['holds'], [entry['state'] for entry in flag['history']]) == (
+        [],
+        ['flagged'],
+    )
+    assert run(*listing) == (
+        'alpha: local_1: flagged, 1 stopped, the first at 2026-12-01T12:00:00Z\n'
+    )
+
+
 @pytest.mark.parametrize(
     ('decision', 'state'), [('clear', 'cleared'), ('hold', 'looks_clean')]
 )

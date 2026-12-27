@@ -18,7 +18,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | `status` | Optional string. |
 | `links` | Optional list of strings. |
 | `continues`, `related` | Optional slug, and list of slugs. |
-| `source` | Optional: `transcript`, and optionally `first` and `last`; from `drive`, also `after` and `end`, its window's cursors. |
+| `source` | Optional: `transcript`, and optionally `first` and `last`; from `drive`, also `after` and `end`, its window's cursors, and `session`, the session it read. |
 | `as_of` | Optional, a time like `time` and not after it. |
 | `backfill` | Optional, `true` for a record written while catching up. |
 | `proposed_type` | Optional, on a `summary` only, and not an existing type. |
@@ -208,9 +208,15 @@ are listed last, apart, with their type, since they may be stale.
   `$XDG_CONFIG_HOME` when set), and off without one. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
-  before the switch-on holds nothing until a person decides. While a flag
-  holds its session, `claude-code turns` prints only when it was first
-  stopped, and once it's cleared, nothing from before the clear. It reads the
+  before the switch-on holds nothing until a person decides. Each hold runs
+  from an hour before the first stop that started it until the clear that
+  ends it. A record read from one of the session's transcripts and written
+  during a hold stays out of view for good: out of `snapshot` and drive's
+  prompts, even after the clear. The session's transcripts are its files on
+  this machine, its flag's stops' transcripts, and those its records name as
+  read from it. While a flag holds its session, `claude-code turns` prints only
+  when it was first stopped, and once it's cleared, nothing from before the
+  clear. It reads the
   flag from the subject's records in the store (`--subject`, and `--store` or
   `$SUPERCOMPACTOR_STORE`), and from the transcripts alone without them.
 - **Context** is how large a session's context was at its latest main-thread
@@ -250,8 +256,8 @@ without waiting and releasing it. For each:
 - **flags:** each of the subject's sessions' latest `flagged` record, the
   latest first, with its state, its session, the times of its first and last
   stop, how many there are, when it was written, whether it holds the session,
-  and the session's transcripts, so a reader can leave out their records while
-  it does. The text output notes each that stands. Neither changes the state.
+  its holds, its history of decisions, and the session's transcripts: a reader
+  leaves out a record read from one and written during a hold. The text output notes each that stands. Neither changes the state.
 - **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
   `summarizer`, as the adapter reads it, unless the subject is driven; none,
@@ -395,8 +401,8 @@ in a task of its own:
   flags the session again. A summary call the model's safeguards stopped is
   recorded on the flag as a stop of kind `call`. While the flag holds the
   session, no call is made on it; once cleared, its windows are read from the
-  clear on. No call's prompt shows a held session's records, nor any `flagged`
-  record. `--on-flag COMMAND` runs once for each new stop that holds a
+  clear on. No call's prompt shows a record written during a hold, nor any
+  `flagged` record. `--on-flag COMMAND` runs once for each new stop that holds a
   session, given on stdin a JSON object of the subject, the session, the state,
   the count and the first and last stop times, with none of the session's
   text; its failure is logged. A flag stays with its session: a subject moved
@@ -480,6 +486,7 @@ batch, and nothing is appended.
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `flag clear --subject S --session SESSION [--by WHO]` | Clear a session's standing flag; without `--by`, only from a terminal. |
+| `flag list [--subject S]… [--json]` | List each session's latest flag from the store alone, as `status` shows flags, with its subject. |
 | `flag hold --subject S --session SESSION [--by WHO]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |

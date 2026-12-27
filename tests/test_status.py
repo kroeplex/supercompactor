@@ -268,7 +268,7 @@ async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> 
     (shown,) = _status.to_json([status])
     flags = shown['flags']
     assert isinstance(flags, list)
-    assert [{**flag, 'since': None} for flag in flags] == [
+    assert [{**flag, 'since': None, 'history': None} for flag in flags] == [
         {
             'state': 'looks_clean',
             'session': 'local_1',
@@ -278,7 +278,12 @@ async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> 
             'since': None,
             'held': False,
             'transcripts': ['b', 'local_1-0'],
+            'holds': [],
+            'history': None,
         }
+    ]
+    assert [(entry['state'], entry['by']) for entry in flags[0]['history']] == [
+        ('looks_clean', None)
     ]
 
 

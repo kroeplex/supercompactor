@@ -25,11 +25,11 @@ import re
 from . import _process
 from . import _record
 from . import claude_code
-from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
@@ -281,6 +281,19 @@ class Judgement:
         on."""
         return find_clear_time(self.history) if self.enforce_from else None
 
+    def show(
+        self,
+        raw_records: Sequence[dict[str, object]],
+        sessions_dir: Path | None,
+        projects_dir: Path | None,
+    ) -> list[dict[str, object]]:
+        """The records a summary call's prompt may show: none held, and no
+        ``flagged`` record."""
+        shown = leave_out_held(
+            raw_records, self.enforce_from, sessions_dir, projects_dir
+        )
+        return [raw for raw in shown if raw.get('type') != 'flagged']
+
     def record_stopped_call(self, call: _record.Refused) -> _record.Record:
         """The ``flagged`` record for a summary call stopped on the session."""
         return record_stopped_call(
@@ -315,54 +328,132 @@ def judge(
     )
 
 
-def _find_source_transcript(raw: dict[str, object]) -> str | None:
+def _read_source(raw: dict[str, object]) -> dict[str, object]:
     source = raw.get('source')
-    transcript = source.get('transcript') if isinstance(source, dict) else None
-    return transcript if isinstance(transcript, str) else None
+    return source if isinstance(source, dict) else {}
+
+
+HOLD_LEAD = timedelta(hours=1)
+"""How long before a held session's first stop its hold starts."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Hold:
+    """A stretch over which a session's records stay out of view, for good:
+    from :data:`HOLD_LEAD` before the first stop that held it, to the clear
+    that ended the hold, or on while it holds."""
+
+    start: datetime
+    end: datetime | None
+
+
+def _start_hold(history: Sequence[_record.Record], record: _record.Record) -> datetime:
+    """When a hold that ``record`` starts begins: :data:`HOLD_LEAD` before its
+    first stop the clears before it don't cover, or before it, with none."""
+    index = _find_last_clear(history)
+    cleared = (
+        {refused.message for refused in history[index].refusals}
+        if index >= 0
+        else set()
+    )
+    stops = [
+        stop
+        for refused in record.refusals
+        if refused.message not in cleared
+        and (stop := _parse_time(refused.time)) is not None
+    ]
+    return min(stops, default=record.time) - HOLD_LEAD
+
+
+def find_holds(
+    history: Sequence[_record.Record], enforce_from: datetime | None
+) -> list[Hold]:
+    """Each stretch over which a session's flag held it, oldest first."""
+    holds: list[Hold] = []
+    start: datetime | None = None
+    for index, record in enumerate(history):
+        held = is_held(history[: index + 1], enforce_from)
+        if held and start is None:
+            start = _start_hold(history[:index], record)
+        elif not held and start is not None:
+            holds.append(Hold(start, record.time))
+            start = None
+    return [*holds, *([Hold(start, None)] if start is not None else [])]
+
+
+def list_local_transcripts(
+    session: str,
+    sessions_dir: Path | None = None,
+    projects_dir: Path | None = None,
+) -> list[Path]:
+    """A session's transcripts on this machine, or none if it isn't here."""
+    try:
+        found = claude_code.find_session(session, sessions_dir)
+        paths = claude_code.list_transcripts(found, projects_dir)
+    except LookupError, OSError:
+        paths = []
+    return paths
 
 
 def list_transcript_ids(
     session: str,
     raw_records: Sequence[dict[str, object]],
-    list_transcripts: Callable[[str], Iterable[Path]],
+    sessions_dir: Path | None = None,
+    projects_dir: Path | None = None,
 ) -> list[str]:
-    """A session's transcripts' IDs, as ``list_transcripts`` and its flag's
-    stops name them, sorted."""
+    """A session's transcripts' IDs, as its files on this machine, its flag's
+    stops and the records drive read from it name them, sorted."""
+    paths = list_local_transcripts(session, sessions_dir, projects_dir)
     return sorted(
         {
-            *(path.stem for path in list_transcripts(session)),
+            *(path.stem for path in paths),
             *(
                 refused.transcript
                 for flag in read_history(raw_records, session)
                 for refused in flag.refusals
             ),
+            *(
+                str(source['transcript'])
+                for source in map(_read_source, raw_records)
+                if source.get('session') == session and 'transcript' in source
+            ),
         }
+    )
+
+
+def _is_in(raw: dict[str, object], holds: Sequence[Hold]) -> bool:
+    """Whether a record was written during any of ``holds``."""
+    time = _parse_time(str(raw.get('time', '')))
+    return time is not None and any(
+        hold.start <= time and (hold.end is None or time < hold.end) for hold in holds
     )
 
 
 def leave_out_held(
     raw_records: Sequence[dict[str, object]],
     enforce_from: datetime | None,
-    list_transcripts: Callable[[str], Iterable[Path]],
+    sessions_dir: Path | None = None,
+    projects_dir: Path | None = None,
 ) -> list[dict[str, object]]:
-    """The records a call's prompt may show: none from a held session's
-    transcripts, as ``list_transcripts`` and its flag's stops name them, and no
-    ``flagged`` record."""
+    """The records that may be shown: all but those read from a session's
+    transcripts, as :func:`list_transcript_ids` names them, written during one
+    of its holds."""
     held = {
-        str(flag.session)
+        transcript: holds
         for flag in list_flags(raw_records)
-        if is_held(read_history(raw_records, str(flag.session)), enforce_from)
-    }
-    transcripts = {
-        transcript
-        for session in held
-        for transcript in list_transcript_ids(session, raw_records, list_transcripts)
+        if (
+            holds := find_holds(
+                read_history(raw_records, str(flag.session)), enforce_from
+            )
+        )
+        for transcript in list_transcript_ids(
+            str(flag.session), raw_records, sessions_dir, projects_dir
+        )
     }
     return [
         raw
         for raw in raw_records
-        if raw.get('type') != 'flagged'
-        and _find_source_transcript(raw) not in transcripts
+        if not _is_in(raw, held.get(str(_read_source(raw).get('transcript')), ()))
     ]
 
 

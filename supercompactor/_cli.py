@@ -112,6 +112,23 @@ async def _append(args: argparse.Namespace) -> None:
     print(await _get_store(args).append(records))
 
 
+async def _list_flags(args: argparse.Namespace) -> None:
+    store = _get_store(args)
+    listed = [
+        {'subject': subject, **_status.flag_to_json(flag)}
+        for subject in args.subject or await store.subjects()
+        for flag in _status.read_flags(await store.records(subject))
+    ]
+    if args.json:
+        print(json.dumps(listed, indent=2))
+    for flag in [] if args.json else listed:
+        print(
+            f'{flag['subject']}: {flag['session']}: {flag['state']}'
+            f'{', held' if flag['held'] else ''}, {flag['count']} stopped,'
+            f' the first at {flag['first']}'
+        )
+
+
 async def _decide_flag(args: argparse.Namespace) -> None:
     """Append a person's decision on a session's standing flag: a clear, or a
     hold, which keeps the flag's state."""
@@ -152,7 +169,10 @@ async def _snapshot_command(args: argparse.Namespace) -> None:
     audiences = frozenset(args.audience) if args.audience else None
     snapshots = []
     for subject in args.subject or await store.subjects():
-        snapshot = _snapshot.build(subject, await store.records(subject), audiences)
+        shown = _flagging.leave_out_held(
+            await store.records(subject), _flagging.find_enforce_from()
+        )
+        snapshot = _snapshot.build(subject, shown, audiences)
         if snapshot is not None:
             snapshots.append(snapshot)
     if args.json:
@@ -666,8 +686,23 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
 
 
 def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
-    """Add ``flag clear`` and ``flag hold``: a person's decisions on a flag."""
+    """Add ``flag list``, and ``flag clear`` and ``flag hold``: a person's
+    decisions on a flag."""
     flag_commands = flag.add_subparsers(required=True, metavar='COMMAND')
+    listing = flag_commands.add_parser(
+        'list',
+        help='list every session\'s flag in the store',
+        description='List each subject\'s sessions\' latest flags from the store'
+        ' alone, with whether each holds its session by this machine\'s switch-on,'
+        ' its holds, its history of decisions and the session\'s transcripts: a'
+        ' record read from one and written during a hold stays out of view.',
+    )
+    _add_store_argument(listing)
+    listing.add_argument(
+        '--subject', action='append', help='a subject (repeatable; default: all)'
+    )
+    listing.add_argument('--json', action='store_true', help='print JSON')
+    listing.set_defaults(run=_list_flags)
     for decision, summary, description in (
         (
             'clear',

@@ -88,6 +88,9 @@ class Source(pydantic.BaseModel):
     end: _Text | None = None
     """From ``drive``, the cursor at the record's window's end."""
 
+    session: _Text | None = None
+    """From ``drive``, the session the window was read from."""
+
 
 class Refused(pydantic.BaseModel):
     """A reply the model's safeguards stopped, as a ``flagged`` record names it."""

@@ -95,8 +95,14 @@ class Flag:
     """Whether the flag holds the session: see :mod:`supercompactor._flagging`."""
 
     transcripts: tuple[str, ...]
-    """The session's transcripts' IDs, so that a reader can leave out their
-    records while the flag holds it."""
+    """The session's transcripts' IDs: a record read from one and written
+    during a hold stays out of view."""
+
+    holds: tuple[_flagging.Hold, ...]
+    """Each stretch over which the flag held the session, oldest first."""
+
+    history: tuple[_record.Record, ...]
+    """The session's ``flagged`` records, oldest first."""
 
 
 @dataclass(frozen=True)
@@ -180,21 +186,12 @@ def is_watching(state_dir: Path) -> bool:
     return host == socket.gethostname() and pid.isdigit() and _is_alive(int(pid))
 
 
-def _list_transcripts(session: str, options: Options) -> list[Path]:
-    """A session's transcripts, or none if it can't be found."""
-    try:
-        found = claude_code.find_session(session, options.sessions_dir)
-        paths = claude_code.list_transcripts(found, options.projects_dir)
-    except LookupError, OSError:
-        paths = []
-    return paths
-
-
 def _to_flag(
     raw_records: Sequence[dict[str, object]],
     record: _record.Record,
     enforce_from: datetime | None,
-    options: Options,
+    sessions_dir: Path | None,
+    projects_dir: Path | None,
 ) -> Flag:
     times = sorted(refused.time for refused in record.refusals)
     history = _flagging.read_history(raw_records, record.session or '')
@@ -206,13 +203,27 @@ def _to_flag(
         count=len(times),
         since=record.time,
         held=_flagging.is_held(history, enforce_from),
+        holds=tuple(_flagging.find_holds(history, enforce_from)),
+        history=tuple(history),
         transcripts=tuple(
             _flagging.list_transcript_ids(
-                record.session or '',
-                raw_records,
-                lambda session: _list_transcripts(session, options),
+                record.session or '', raw_records, sessions_dir, projects_dir
             )
         ),
+    )
+
+
+def read_flags(
+    raw_records: Sequence[dict[str, object]],
+    sessions_dir: Path | None = None,
+    projects_dir: Path | None = None,
+) -> tuple[Flag, ...]:
+    """A subject's flags, latest first, from its records, with the transcripts
+    of its sessions on this machine."""
+    enforce_from = _flagging.find_enforce_from()
+    return tuple(
+        _to_flag(raw_records, record, enforce_from, sessions_dir, projects_dir)
+        for record in _flagging.list_flags(raw_records)
     )
 
 
@@ -226,11 +237,7 @@ async def _read_records(
         raw = []
     stored = (_record.parse_stored(record) for record in raw)
     times = [record.time for record in stored if record is not None]
-    enforce_from = _flagging.find_enforce_from()
-    flags = tuple(
-        _to_flag(raw, record, enforce_from, options)
-        for record in _flagging.list_flags(raw)
-    )
+    flags = read_flags(raw, options.sessions_dir, options.projects_dir)
     return max(times, default=None), flags
 
 
@@ -458,7 +465,8 @@ def _format_time(time: datetime | None) -> str | None:
     return time.strftime(_TIME_FORMAT) if time else None
 
 
-def _flag_to_json(flag: Flag) -> dict[str, object]:
+def flag_to_json(flag: Flag) -> dict[str, object]:
+    """A flag as `status --json` and `flag list --json` show it."""
     return {
         'state': flag.state,
         'session': flag.session,
@@ -468,6 +476,14 @@ def _flag_to_json(flag: Flag) -> dict[str, object]:
         'since': _format_time(flag.since),
         'held': flag.held,
         'transcripts': list(flag.transcripts),
+        'holds': [
+            {'start': _format_time(hold.start), 'end': _format_time(hold.end)}
+            for hold in flag.holds
+        ],
+        'history': [
+            {'time': _format_time(record.time), 'state': record.state, 'by': record.by}
+            for record in flag.history
+        ],
     }
 
 
@@ -500,7 +516,7 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'error': status.error,
             'open_step': status.open_step,
             'waits_on': list(status.waits_on),
-            'flags': [_flag_to_json(flag) for flag in status.flags],
+            'flags': [flag_to_json(flag) for flag in status.flags],
         }
         for status in statuses
     ]

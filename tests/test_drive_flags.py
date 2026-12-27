@@ -15,6 +15,7 @@ from tests._drive import make_fixture
 from tests._drive import make_turn
 from tests._records import make_clear
 from tests._records import make_model_record
+from tests._records import make_record
 
 FLAGGED = [*TURNS, {**refusal('r4'), 'timestamp': at(4)}, *make_turn(5)]
 """Three turns, then a stopped reply, then a turn ending at ``a5``."""
@@ -152,3 +153,35 @@ async def test_Driver__wake__runs_the_on_flag_command_once_per_new_stop(
         'first': at(4),
         'last': at(4),
     }
+
+
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__keeps_what_was_written_during_a_hold_out_after_its_clear(
+    tmp_path: Path,
+) -> None:
+    fixture = await make_fixture(tmp_path, FLAGGED)
+    held = make_record(
+        time='2026-12-01T12:03:30Z', text='Held summary.', source={'transcript': 'b'}
+    )
+    flag = _flagging.make_record(
+        'alpha',
+        'local_1',
+        'flagged',
+        [_record.Refused(message='r4', time=at(4), transcript='b')],
+        'team',
+    ).model_copy(update={'time': datetime(2026, 12, 1, 12, 4, 30, tzinfo=UTC)})
+    await fixture.store.append([held, flag])
+    stored = (await fixture.store.records('alpha'))[-1]
+    await fixture.store.append(
+        [make_clear(stored, datetime(2026, 12, 1, 12, 5, 30, tzinfo=UTC))]
+    )
+    write_transcript(tmp_path / 'projects', 'b', [*FLAGGED, *make_turn(6)])
+    fixture.reply({'output': {'records': [make_model_record(at(6, 1))]}})
+    await fixture.driver.wake(fixture.state)
+    (sent,) = fixture.read_prompts()
+    assert 'Step 6' in sent
+    assert 'Held summary.' not in sent
+    summary = (await fixture.store.records('alpha'))[-1]
+    source = summary['source']
+    assert isinstance(source, dict)
+    assert (source['transcript'], source['session']) == ('b', 'local_1')

@@ -240,6 +240,9 @@ class _Window:
     recent: bool
     """Whether it's the recent past, read without a cursor ``turns`` found."""
 
+    session: str | None = None
+    """The session it was read from."""
+
     @property
     def backfill(self) -> bool:
         return self.turns.more
@@ -401,6 +404,7 @@ def _read_window(
     cursor: str | None,
     max_chars: int,
     since: datetime | None = None,
+    session: str | None = None,
 ) -> _Window:
     """The turns after the cursor, or the recent past without one ``turns``
     finds; from ``since`` on, if it's set."""
@@ -418,6 +422,7 @@ def _read_window(
         ),
         after=cursor,
         recent=turns is None,
+        session=session,
     )
 
 
@@ -490,6 +495,7 @@ def _resolve_record(
         last=last.uuid,
         after=window.after,
         end=window.turns.cursor,
+        session=window.session,
     )
     fields = _drop_needs_only(
         subject, model_record.model_dump(exclude={'last'}, exclude_none=True)
@@ -698,15 +704,6 @@ class Driver:
         (state / CALLING_NAME).unlink()
         return records
 
-    def _list_transcripts(self, session: str) -> list[Path]:
-        """A session's transcripts, or none if it can't be found."""
-        try:
-            found = claude_code.find_session(session, self.options.sessions_dir)
-            paths = claude_code.list_transcripts(found, self.options.projects_dir)
-        except LookupError, OSError:
-            paths = []
-        return paths
-
     async def _report_flag(
         self,
         flag: _record.Record,
@@ -751,7 +748,7 @@ class Driver:
             next(iter(config.audience)),
         )
         window = _read_window(
-            transcripts, cursor, self.options.max_chars, judgement.since
+            transcripts, cursor, self.options.max_chars, judgement.since, session_id
         )
         if window.recent and window.turns.stamps and not (state / 'start').exists():
             _save(state, 'start', window.turns.stamps[0].time)
@@ -760,8 +757,10 @@ class Driver:
                 await self._call(
                     state,
                     config,
-                    _flagging.leave_out_held(
-                        raw_records, judgement.enforce_from, self._list_transcripts
+                    judgement.show(
+                        raw_records,
+                        self.options.sessions_dir,
+                        self.options.projects_dir,
                     ),
                     window,
                 )
