@@ -538,10 +538,10 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
         '--on-flag',
         type=_parse_call,
         metavar='COMMAND',
-        help='a command to run on each new stop that holds a session, split as'
-        ' --call is, given on stdin a JSON object with the subject, session,'
-        ' state, count, and first and last stop times, and none of the'
-        ' session\'s text',
+        help='a command to run on each new stop, held or not, split as --call'
+        ' is, given on stdin a JSON object with the subject, session, state,'
+        ' count, first and last stop times, and whether the flag holds the'
+        ' session, and none of the session\'s text',
     )
     parser.add_argument(
         '--call',
@@ -767,8 +767,7 @@ def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
         '--on-flag',
         type=_parse_call,
         metavar='COMMAND',
-        help='a command to run on a new stop that holds the session, as drive\'s'
-        ' --on-flag runs',
+        help='a command to run on a new stop, as drive\'s --on-flag runs',
     )
     _add_session_dir_arguments(scan)
     scan.set_defaults(run=_scan_flag)

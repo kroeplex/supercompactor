@@ -162,7 +162,23 @@ async def test_Driver__wake__runs_the_on_flag_command_once_per_new_stop(
         'count': 1,
         'first': at(4),
         'last': at(4),
+        'held': True,
     }
+
+
+async def test_Driver__wake__runs_the_on_flag_command_on_a_stop_while_holding_is_off(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / 'on-flag.jsonl'
+    command = (
+        sys.executable,
+        '-c',
+        f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
+    )
+    fixture = await make_fixture(tmp_path, FLAGGED, on_flag=command)
+    await fixture.driver.wake(fixture.state)
+    (line,) = out.read_text().splitlines()
+    assert json.loads(line)['held'] is False
 
 
 @pytest.mark.usefixtures('enforced')

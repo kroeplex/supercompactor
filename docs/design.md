@@ -413,10 +413,12 @@ in a task of its own:
   session, no call is made on it; once cleared, its windows are read from the
   clear on, a cursor a rewind undid included. The flag is judged after the
   window is read, so a stop written as it's read holds it. No call's prompt shows a record written during a hold, nor any
-  `flagged` record. `--on-flag COMMAND` runs once for each new stop that holds a
-  session, given on stdin a JSON object of the subject, the session, the state,
-  the count and the first and last stop times, with none of the session's
-  text; its failure is logged. A flag stays with its session: a subject moved
+  `flagged` record. `--on-flag COMMAND` runs once for each `flagged` record that
+  adds a stop, held or not, given on stdin a JSON object of the subject, the
+  session, the state, the count, the first and last stop times, and `held`,
+  whether the flag holds the session, with none of the session's text; its
+  failure is logged. A session's first scan adds its stops in one record, so it
+  runs once for them all. A flag stays with its session: a subject moved
   to another session is summarized there.
 
 ### The model call
