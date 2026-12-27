@@ -12,7 +12,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | --- | --- |
 | `time` | UTC, to the second, such as `2026-12-01T14:02:10Z`. `append` fills in now. |
 | `subject` | Letters, digits, `_` and `-`, up to 64; it names a directory. |
-| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `flagged` or `holding`. A model writes any but `flagged` and `holding`. |
+| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `contaminated` or `holding`. A model writes any but `contaminated` and `holding`. A record stored as `flagged`, from before reasons, reads as `contaminated` with the reason `refusal`, its state `flagged` as `contaminated` and its `refusals` as `evidence`. |
 | `topic` | A snake_case slug, up to 64. |
 | `title`, `text`, `audience` | Non-empty strings. |
 | `status` | Optional string. |
@@ -25,9 +25,9 @@ A record (`supercompactor.Record`) is one JSON object:
 | `action` | Optional, on a `needs_*` record only: one non-empty line. |
 | `blocking` | Optional, on a `needs_*` record only: `false` when the ask blocks nothing; absent when unknown. |
 | `refused` | Optional, on a `needs_*` record only: one non-empty line, the tool call a permission check refused, which waits on the user's approval. |
-| `session`, `state` | On a `flagged` record, and only there: the session it's about, and `flagged`, `looks_clean` or `cleared`. |
-| `refusals` | Optional, on a `flagged` record only: the session's stops, each a `message` ID, its `time` as the transcript holds it, its `transcript`, and its `kind`: `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
-| `by` | Optional, on a `flagged` record only: the person whose decision it records, a clear or a hold. |
+| `session`, `reason`, `state` | On a `contaminated` record, and only there: the session it's about, the reason it's for, such as `refusal`, and `contaminated`, `looks_clean` or `cleared`. |
+| `evidence` | Optional, on a `contaminated` record only: where its reason noticed what contaminates the session, never what, each a `message` ID, its `time` as the transcript holds it, its `transcript`, and its `kind`, the reason's word: for `refusal`, `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
+| `by` | Optional, on a `contaminated` record only: the person whose decision it records, a clear or a hold. |
 | `enforce_from` | On a `holding` record, and only there: when holding flagged sessions was switched on. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
@@ -127,7 +127,7 @@ A subject's snapshot is built from its records. A topic's latest record, by
 when what it describes happened (`as_of`, or else `time`, with ties going to
 the later append), decides the topic's state: `needs_user`,
 `needs_orchestrator`, `dormant` (from `topic_dormant`), or `open` for any other
-type. A `flagged` topic needs the user while its state is `flagged` or
+type. A `contaminated` topic needs the user while its state is `contaminated` or
 `looks_clean`, and is dormant once it's `cleared`. Topics are ordered the same way, most recent first. Records of an unknown type, or
 that fail validation, are skipped and counted. A list of audience labels limits
 the snapshot to topics whose latest record has one of them, so neither a
@@ -197,11 +197,15 @@ are listed last, apart, with their type, since they may be stale.
   - A read also lists each message it printed with a timestamp: that
     timestamp, its transcript and its ID, for `drive` to resolve a record's
     `last`.
-- **Flags:** a reply the model's safeguards stopped is an `assistant` entry
+- **Contamination:** a session is contaminated when its context holds something
+  its readers shouldn't read, for a reason. Each reason has its own
+  `contaminated` record per session. The one reason so far, `refusal`, is
+  below.
+- **Refusals:** a reply the model's safeguards stopped is an `assistant` entry
   with the stop reason `refusal`, or a `system` entry
   whose subtype starts with `model_refusal`, in the session's transcripts or its
-  subagents'. It's found by those fields alone, never by text. A session's flag
-  is `flagged` while one is in its live context or a subagent's, and
+  subagents'. It's found by those fields alone, never by text. A session's mark
+  is `contaminated` while one is in its live context or a subagent's, and
   `looks_clean` once a rewind undid every one; a compaction or a new
   transcript doesn't change it. Every stop is listed, undone ones included, and
   stays listed when its transcript goes.
@@ -263,7 +267,7 @@ without waiting and releasing it. For each:
   message's first copy on, a replayed one counted once. Each transcript is read
   once, parsing only the lines that could be a turn end or the cursor message.
 - **last record:** when the summarizer last wrote a record.
-- **flags:** each of the subject's sessions' latest `flagged` record, the
+- **flags:** each of the subject's sessions' latest `contaminated` record, the
   latest first, with its state, its session, the times of its first and last
   stop, how many there are, when it was written, whether it holds the session,
   its holds, its history of decisions, and the session's transcripts: a reader
@@ -404,7 +408,7 @@ in a task of its own:
 - **Retirement:** each write, the lock file's included, first checks that the
   directory is still there, and a task whose directory has gone ends.
 - **Flags:** the wait also wakes on a stopped reply. Each window reads the
-  session's flag, and when its state or stops differ from the latest `flagged`
+  session's flag, and when its state or stops differ from the latest `contaminated`
   record on the session's topic, `flagged_` and the session's ID in snake case,
   appends one, its title and text fixed by its state, with no model call, in
   the config's first audience. A clear covers the stops it lists, so a new one
@@ -413,7 +417,7 @@ in a task of its own:
   session, no call is made on it; once cleared, its windows are read from the
   clear on, a cursor a rewind undid included. The flag is judged after the
   window is read, so a stop written as it's read holds it. No call's prompt shows a record written during a hold, nor any
-  `flagged` record. `--on-flag COMMAND` runs once for each `flagged` record that
+  `contaminated` record. `--on-contamination COMMAND` (or `--on-flag`) runs once for each `contaminated` record that
   adds a stop, held or not, given on stdin a JSON object of the subject, the
   session, the state, the count, the first and last stop times, and `held`,
   whether the flag holds the session, with none of the session's text; its
@@ -498,10 +502,11 @@ batch, and nothing is appended.
 | `read [--since CURSOR] [--subject S]…` | Print `{"cursor", "record"}` lines. |
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
-| `flag clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing flag; without `--by`, only from a terminal. With `--since`, only if the flag's `since` is still that, as no stop has landed since. |
-| `flag list [--subject S]… [--json]` | List each session's latest flag from the store alone, as `status` shows flags, with its subject. |
-| `flag scan --subject S --session SESSION [--audience A] [--on-flag COMMAND]` | Record where a session's flag stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. A session not on this machine has nothing to record. |
-| `flag hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
+| `contamination clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing mark; without `--by`, only from a terminal. With `--since`, only if the mark's `since` is still that, as no stop has landed since. |
+| `contamination list [--subject S]… [--json]` | List each session's latest mark from the store alone, with its subject, reason, the reason's `label`, and its `evidence`. |
+| `flag list\|scan\|clear\|hold …` | The `contamination` commands by their earlier name. `flag list` shows only `refusal` marks, as `status` shows them: with the state `flagged` for `contaminated`, and no reason, label or evidence. |
+| `contamination scan --subject S --session SESSION [--audience A] [--on-contamination COMMAND]` | Record where a session's mark stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. A session not on this machine has nothing to record. |
+| `contamination hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing mark, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
 | `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |

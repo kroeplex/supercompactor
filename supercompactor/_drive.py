@@ -17,7 +17,7 @@ holds a ``driver.yaml``, each in a task of its own:
    cursor, as when a window read mid-turn sees the turn end during its call.
 
 A reply the model's safeguards stopped is a flag on the subject's session, found
-by its fields alone. Drive wakes on one, and appends a ``flagged`` record on the
+by its fields alone. Drive wakes on one, and appends a ``contaminated`` record on the
 session's own topic whenever the flag changes, written from the session's
 transcripts with no model call (:mod:`supercompactor._flagging`). While the flag
 holds the session, drive calls the model on nothing of the session's: it moves
@@ -549,10 +549,10 @@ def resolve(
     return records
 
 
-def _describe_call(window: _Window) -> _record.Refused:
+def _describe_call(window: _Window) -> _record.Evidence:
     """A stopped summary call, named by its window's first message."""
     first = window.turns.stamps[0] if window.turns.stamps else None
-    return _record.Refused(
+    return _record.Evidence(
         message=first.uuid if first is not None else window.after or 'start',
         time=datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'),
         transcript=first.transcript if first is not None else 'unknown',

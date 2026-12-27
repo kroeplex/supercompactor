@@ -1,7 +1,7 @@
-"""Flags in the store: each session's ``flagged`` records, and what they hold
+"""Flags in the store: each session's ``contaminated`` records, and what they hold
 back.
 
-A session's flag is its latest ``flagged`` record, on the session's own topic.
+A session's flag is its latest ``contaminated`` record, on the session's own topic.
 ``drive`` appends one when the session's stopped replies or their state change,
 or when the model's safeguards stop a summary call on it, with no model call. A
 person appends one to clear the flag, or to hold a session that predates the
@@ -37,20 +37,30 @@ _LOGGER = logging.getLogger(__name__)
 
 ENFORCE_VARIABLE = 'SUPERCOMPACTOR_ENFORCE_FLAGS_FROM'
 
-_PREFIX = 'flagged'
-"""The start of the topic each session's ``flagged`` records go on."""
+_PREFIX = 'contaminated'
+"""The start of the topic each session's ``contaminated`` records go on."""
 
 _TOPIC_MAX = 64
 
 _TITLE = 'Stopped by the model\'s safeguards'
 
-_TEXTS: dict[_record.FlagState, str] = {
-    'flagged': 'A reply or a summary call on this session was stopped by the model\'s'
+_LABELS = {_record.LEGACY_REASON: _TITLE}
+"""Each reason's label, as a person reads it."""
+
+
+def label(reason: str) -> str:
+    """A reason's label, as a person reads it: the reason itself, if it has
+    none."""
+    return _LABELS.get(reason, reason)
+
+
+_TEXTS: dict[_record.ContaminationState, str] = {
+    'contaminated': 'A reply or a summary call on this session was stopped by the model\'s'
     ' safeguards.',
     'looks_clean': 'A reply on this session was stopped by the model\'s safeguards,'
-    ' and the session has since been rewound to before it. It stays flagged until a'
+    ' and the session has since been rewound to before it. It stays marked until a'
     ' person clears it.',
-    'cleared': 'A person cleared the flag.',
+    'cleared': 'A person cleared the mark.',
 }
 
 
@@ -158,23 +168,25 @@ def record_switch_on(
 
 
 def name_topic(session: str) -> str:
-    """The topic a session's ``flagged`` records go on: ``flagged_`` and the
+    """The topic a session's ``contaminated`` records go on: ``contaminated_`` and the
     session's ID in snake case."""
     words = re.findall(r'[a-z0-9]+', session.lower())
     return '_'.join([_PREFIX, *words])[:_TOPIC_MAX].rstrip('_')
 
 
 def _parse_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
-    """The ``flagged`` records, in the order they happened."""
+    """The ``contaminated`` records, in the order they happened."""
     parsed = (_record.parse_stored(raw) for raw in raw_records)
     flags = [
-        record for record in parsed if record is not None and record.type == 'flagged'
+        record
+        for record in parsed
+        if record is not None and record.type == 'contaminated'
     ]
     return sorted(flags, key=lambda record: record.happened)
 
 
 def list_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
-    """Each session's latest ``flagged`` record, the latest first."""
+    """Each session's latest ``contaminated`` record, the latest first."""
     latest = {flag.session: flag for flag in _parse_flags(raw_records)}
     return sorted(latest.values(), key=lambda record: record.happened, reverse=True)
 
@@ -182,7 +194,7 @@ def list_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]
 def read_history(
     raw_records: Iterable[dict[str, object]], session: str
 ) -> list[_record.Record]:
-    """A session's ``flagged`` records, in the order they happened."""
+    """A session's ``contaminated`` records, in the order they happened."""
     return [flag for flag in _parse_flags(raw_records) if flag.session == session]
 
 
@@ -205,19 +217,19 @@ def is_held(history: Sequence[_record.Record], enforce_from: datetime | None) ->
     latest = history[-1] if history else None
     index = _find_last_clear(history)
     cleared = (
-        {refused.message for refused in history[index].refusals}
+        {refused.message for refused in history[index].evidence}
         if index >= 0
         else set()
     )
     stops = [
         _parse_time(refused.time)
-        for refused in (latest.refusals if latest is not None else ())
+        for refused in (latest.evidence if latest is not None else ())
         if refused.message not in cleared
     ]
     return (
         enforce_from is not None
         and latest is not None
-        and latest.state in _record.STANDING_FLAGS
+        and latest.state in _record.STANDING_STATES
         and (
             any(flag.by is not None for flag in history[index + 1 :])
             or any(stop is None or stop >= enforce_from for stop in stops)
@@ -228,51 +240,52 @@ def is_held(history: Sequence[_record.Record], enforce_from: datetime | None) ->
 def make_record(
     subject: str,
     session: str,
-    state: _record.FlagState,
-    refusals: Sequence[_record.Refused],
+    state: _record.ContaminationState,
+    refusals: Sequence[_record.Evidence],
     audience: str,
     *,
     by: str | None = None,
 ) -> _record.Record:
-    """A ``flagged`` record, its text fixed by its state; ``by`` names the
+    """A ``contaminated`` record, its text fixed by its state; ``by`` names the
     person who wrote it."""
     return _record.Record(
         time=datetime.now(UTC),
         subject=subject,
-        type='flagged',
+        type='contaminated',
         topic=name_topic(session),
         title=_TITLE,
         text=_TEXTS[state],
         audience=audience,
         session=session,
+        reason=_record.LEGACY_REASON,
         state=state,
-        refusals=tuple(refusals),
+        evidence=tuple(refusals),
         by=by,
     )
 
 
-def _to_refused(refusal: claude_code.Refusal) -> _record.Refused:
-    return _record.Refused(
+def _to_refused(refusal: claude_code.Refusal) -> _record.Evidence:
+    return _record.Evidence(
         message=refusal.message, time=refusal.time, transcript=refusal.transcript
     )
 
 
-def _carry_calls(latest: _record.Record | None) -> list[_record.Refused]:
+def _carry_calls(latest: _record.Record | None) -> list[_record.Evidence]:
     """The stopped summary calls a session's latest record lists, which its
     transcripts don't hold."""
     return [
         refused
-        for refused in (latest.refusals if latest else ())
+        for refused in (latest.evidence if latest else ())
         if refused.kind == 'call'
     ]
 
 
 def _merge_refusals(
-    latest: _record.Record | None, found: Sequence[_record.Refused]
-) -> list[_record.Refused]:
+    latest: _record.Record | None, found: Sequence[_record.Evidence]
+) -> list[_record.Evidence]:
     """The stops the latest record lists, then those found that it doesn't: a
     stop stays listed when its transcript goes."""
-    kept = list(latest.refusals) if latest else []
+    kept = list(latest.evidence) if latest else []
     known = {refused.message for refused in kept}
     return [*kept, *(refused for refused in found if refused.message not in known)]
 
@@ -281,14 +294,14 @@ def _get_time_key(time: str) -> datetime:
     return _parse_time(time) or datetime.min.replace(tzinfo=UTC)
 
 
-def sort_stop_times(refusals: Sequence[_record.Refused]) -> list[str]:
+def sort_stop_times(refusals: Sequence[_record.Evidence]) -> list[str]:
     """The stops' times, oldest first, by the time each names."""
     return sorted((refused.time for refused in refusals), key=_get_time_key)
 
 
-def _is_covered(latest: _record.Record, refusals: Sequence[_record.Refused]) -> bool:
+def _is_covered(latest: _record.Record, refusals: Sequence[_record.Evidence]) -> bool:
     """Whether a clear covers every stop: none is new since."""
-    cleared = {refused.message for refused in latest.refusals}
+    cleared = {refused.message for refused in latest.evidence}
     return latest.state == 'cleared' and all(
         refused.message in cleared for refused in refusals
     )
@@ -301,16 +314,16 @@ def update(
     history: Sequence[_record.Record],
     audience: str,
 ) -> _record.Record | None:
-    """The ``flagged`` record to append for a session, if its flag changed: a
+    """The ``contaminated`` record to append for a session, if its flag changed: a
     new state, or a stop its clear doesn't cover. Nothing ends a standing
     flag."""
     latest = history[-1] if history else None
     calls = _carry_calls(latest)
     refusals = _merge_refusals(latest, [*map(_to_refused, flags.refusals)])
-    state: _record.FlagState | None = 'flagged' if calls else flags.state
+    state: _record.ContaminationState | None = 'contaminated' if calls else flags.state
     unchanged = latest is not None and (
         _is_covered(latest, refusals)
-        or (latest.state == state and tuple(refusals) == latest.refusals)
+        or (latest.state == state and tuple(refusals) == latest.evidence)
     )
     return (
         make_record(subject, session, state, refusals, audience)
@@ -324,15 +337,15 @@ def record_stopped_call(
     session: str,
     flags: claude_code.Flags,
     history: Sequence[_record.Record],
-    call: _record.Refused,
+    call: _record.Evidence,
     *,
     audience: str,
 ) -> _record.Record:
-    """The ``flagged`` record for a summary call the model's safeguards stopped
+    """The ``contaminated`` record for a summary call the model's safeguards stopped
     on a session."""
     latest = history[-1] if history else None
     refusals = _merge_refusals(latest, [*map(_to_refused, flags.refusals), call])
-    return make_record(subject, session, 'flagged', refusals, audience)
+    return make_record(subject, session, 'contaminated', refusals, audience)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -346,7 +359,7 @@ class Judgement:
     """The flags its transcripts hold now."""
 
     earlier: list[_record.Record]
-    """Its ``flagged`` records already in the store."""
+    """Its ``contaminated`` records already in the store."""
 
     new_flag: _record.Record | None
     """The record to append for a change its transcripts show, if any."""
@@ -360,7 +373,7 @@ class Judgement:
 
     @property
     def history(self) -> list[_record.Record]:
-        """Its ``flagged`` records, the new one included."""
+        """Its ``contaminated`` records, the new one included."""
         return [*self.earlier, *([self.new_flag] if self.new_flag else [])]
 
     @property
@@ -391,15 +404,19 @@ class Judgement:
         projects_dir: Path | None,
     ) -> list[dict[str, object]]:
         """The records a summary call's prompt may show: none held, and no
-        ``flagged`` record."""
+        ``contaminated`` record."""
         shown = leave_out_held(
             raw_records, self.enforce_from, sessions_dir, projects_dir
         )
-        return [raw for raw in shown if raw.get('type') not in ('flagged', 'holding')]
+        return [
+            raw
+            for raw in shown
+            if raw.get('type') not in ('contaminated', _record.LEGACY_TYPE, 'holding')
+        ]
 
-    def record_stopped_call(self, call: _record.Refused) -> list[_record.Record]:
+    def record_stopped_call(self, call: _record.Evidence) -> list[_record.Record]:
         """The records to append for a summary call stopped on the session: the
-        ``holding`` record, if any, then the ``flagged`` record."""
+        ``holding`` record, if any, then the ``contaminated`` record."""
         stop = record_stopped_call(
             self.subject,
             self.session,
@@ -460,13 +477,13 @@ def _find_first_uncovered(
     cover."""
     index = _find_last_clear(history)
     cleared = (
-        {refused.message for refused in history[index].refusals}
+        {refused.message for refused in history[index].evidence}
         if index >= 0
         else set()
     )
     stops = [
         stop
-        for refused in record.refusals
+        for refused in record.evidence
         if refused.message not in cleared
         and (stop := _parse_time(refused.time)) is not None
     ]
@@ -530,7 +547,7 @@ def list_transcript_ids(
             *(
                 refused.transcript
                 for flag in read_history(raw_records, session)
-                for refused in flag.refusals
+                for refused in flag.evidence
             ),
             *(
                 str(source['transcript'])
@@ -576,7 +593,7 @@ def describe(flag: _record.Record) -> dict[str, object]:
     """What an ``on_flag`` command is given: the subject, the session, the
     state, and how many stops there are and when the first and latest were,
     with none of the session's text."""
-    times = sort_stop_times(flag.refusals)
+    times = sort_stop_times(flag.evidence)
     return {
         'subject': flag.subject,
         'session': flag.session,
@@ -588,10 +605,10 @@ def describe(flag: _record.Record) -> dict[str, object]:
 
 
 def _adds_stop(flag: _record.Record, history: Sequence[_record.Record]) -> bool:
-    """Whether a new ``flagged`` record lists a stop the session's records
+    """Whether a new ``contaminated`` record lists a stop the session's records
     before it don't."""
-    known = {refused.message for record in history for refused in record.refusals}
-    return any(refused.message not in known for refused in flag.refusals)
+    known = {refused.message for record in history for refused in record.evidence}
+    return any(refused.message not in known for refused in flag.evidence)
 
 
 _REPORT_SECONDS = 60

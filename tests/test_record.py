@@ -4,6 +4,7 @@ import pytest
 from datetime import UTC
 from datetime import datetime
 from supercompactor import Record
+from supercompactor import _record
 from tests._records import RECORD_FIELDS
 from tests._records import make_record
 
@@ -148,9 +149,14 @@ def test_Record__rejects_as_of_after_time() -> None:
 def test_Record__a_flag() -> None:
     refused = {'message': 'r1', 'time': '2026-12-01T12:00:00Z', 'transcript': 'a'}
     record = make_record(
-        type='flagged', session='s1', state='cleared', refusals=[refused], by='portal'
+        type='contaminated',
+        session='s1',
+        reason='refusal',
+        state='cleared',
+        evidence=[refused],
+        by='portal',
     )
-    assert record.refusals[0].message == 'r1'
+    assert record.evidence[0].message == 'r1'
     assert json.loads(record.to_json())['by'] == 'portal'
 
 
@@ -158,20 +164,29 @@ def test_Record__a_flag() -> None:
     ('fields', 'match'),
     [
         pytest.param(
-            {'type': 'flagged', 'session': 's1'}, 'session and state', id='no-state'
+            {'type': 'contaminated', 'session': 's1', 'reason': 'refusal'},
+            'session, reason and state',
+            id='no-state',
         ),
         pytest.param(
-            {'type': 'flagged', 'state': 'flagged'},
-            'session and state',
+            {'type': 'contaminated', 'reason': 'refusal', 'state': 'contaminated'},
+            'session, reason and state',
             id='no-session',
         ),
         pytest.param(
-            {'session': 's1', 'state': 'flagged'}, 'session and state', id='off-a-flag'
+            {'type': 'contaminated', 'session': 's1', 'state': 'contaminated'},
+            'session, reason and state',
+            id='no-reason',
         ),
         pytest.param(
-            {'refusals': [{'message': 'r1', 'time': 't', 'transcript': 'a'}]},
-            'refusals go only',
-            id='refusals',
+            {'session': 's1', 'state': 'contaminated'},
+            'session, reason and state',
+            id='off-a-mark',
+        ),
+        pytest.param(
+            {'evidence': [{'message': 'r1', 'time': 't', 'transcript': 'a'}]},
+            'evidence goes only',
+            id='evidence',
         ),
         pytest.param(
             {'by': 'me'},
@@ -190,3 +205,28 @@ def test_Record__rejects_flag_fields_out_of_place(
 ) -> None:
     with pytest.raises(pydantic.ValidationError, match=match):
         make_record(**fields)
+
+
+def test_parse_stored__reads_a_flagged_record_as_contaminated() -> None:
+    record = _record.parse_stored(
+        {
+            'time': '2026-12-01T12:00:00Z',
+            'subject': 'alpha',
+            'type': 'flagged',
+            'topic': 'flagged_local_1',
+            'title': 'Stopped',
+            'text': 'Stopped.',
+            'audience': 'team',
+            'session': 'local_1',
+            'state': 'flagged',
+            'refusals': [{'message': 'r1', 'time': 't', 'transcript': 'a'}],
+        }
+    )
+    assert record is not None
+    assert (
+        record.type,
+        record.reason,
+        record.state,
+        record.topic,
+        [evidence.message for evidence in record.evidence],
+    ) == ('contaminated', 'refusal', 'contaminated', 'contaminated_local_1', ['r1'])

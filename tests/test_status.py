@@ -246,7 +246,9 @@ async def test_check_subject(
 async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> None:
     store = await GitStore.init(tmp_path / 'store')
     refusals = [
-        _record.Refused(message=f'r{n}', time=f'2026-12-01T12:0{n}:00Z', transcript='b')
+        _record.Evidence(
+            message=f'r{n}', time=f'2026-12-01T12:0{n}:00Z', transcript='b'
+        )
         for n in (1, 2)
     ]
     await store.append(

@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-FlagState = Literal['flagged', 'looks_clean']
-"""``flagged`` while a refusal is in the session's live context or a
+FlagState = Literal['contaminated', 'looks_clean']
+"""``contaminated`` while a refusal is in the session's live context or a
 subagent's; ``looks_clean`` once a rewind undid every refusal."""
 
 
@@ -93,6 +93,6 @@ def read_flags(transcripts: Sequence[Path]) -> Flags:
     refusals = (*main, *delegated)
     live = delegated or _count_live(transcripts)
     state: FlagState | None = (
-        None if not refusals else 'flagged' if live else 'looks_clean'
+        None if not refusals else 'contaminated' if live else 'looks_clean'
     )
     return Flags(refusals, state)
