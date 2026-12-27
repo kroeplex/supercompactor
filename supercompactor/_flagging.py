@@ -607,6 +607,9 @@ async def report(
     """Run ``command`` with :func:`describe`'s JSON on stdin, and ``held``,
     whether the flag holds its session, if ``flag`` adds a stop, logging a
     failure rather than raising it."""
+    # FIXME: drive commits the flag before calling this, so a cancellation in
+    # between loses the notice for good, since a restart finds the stop already
+    # recorded. Run it inside the coroutine drive's `_finish` shields.
     if _adds_stop(flag, history):
         held = is_held([*history, flag], enforce_from)
         payload = json.dumps({**describe(flag), 'held': held}).encode()
