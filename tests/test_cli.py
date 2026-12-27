@@ -486,6 +486,19 @@ def test_main__flag_scan(
     assert (flag['subject'], flag['held']) == ('alpha', True)
 
 
+def test_main__flag_scan__of_a_session_not_here(
+    run: Run, tmp_path: Path, store_dir: Path
+) -> None:
+    run('init', str(store_dir))
+    scan = (
+        *('flag', 'scan', '--store', str(store_dir), '--subject', 'alpha'),
+        *('--session', 'local_gone', '--sessions-dir', str(tmp_path)),
+        *('--projects-dir', str(tmp_path)),
+    )
+    assert not run(*scan)
+    assert not run('read', '--store', str(store_dir))
+
+
 def test_main__flag_hold__with_a_bad_switch_on(
     run: Run, store_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

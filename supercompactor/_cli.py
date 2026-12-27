@@ -162,9 +162,17 @@ async def _decide_flag(args: argparse.Namespace) -> None:
 
 async def _scan_flag(args: argparse.Namespace) -> None:
     """Record where a session's flag stands, with no model call, as drive does
-    for a session it summarizes."""
-    session = claude_code.find_session(args.session, args.sessions_dir)
-    transcripts = claude_code.list_transcripts(session, args.projects_dir)
+    for a session it summarizes. A session not on this machine has nothing here
+    to record."""
+    try:
+        session = claude_code.find_session(args.session, args.sessions_dir)
+    except LookupError:
+        logging.getLogger(__name__).info(
+            '%s: session %s isn\'t here', args.subject, args.session
+        )
+        transcripts = []
+    else:
+        transcripts = claude_code.list_transcripts(session, args.projects_dir)
     store = _get_store(args)
     records = await store.records(args.subject)
     judgement = _flagging.judge(
