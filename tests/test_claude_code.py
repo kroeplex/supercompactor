@@ -703,11 +703,22 @@ def test_read_flags__a_refusal_found_by_its_fields(tmp_path: Path) -> None:
     transcript = write_transcript(
         tmp_path,
         'a',
-        [prompt('u1', 'Hi'), refusal('r1'), prompt('u2', 'Again'), lookalike],
+        [
+            prompt('u1', 'Hi'),
+            refusal('r1'),
+            prompt('u2', 'Again'),
+            lookalike,
+            prompt('u3', 'Once more'),
+            refusal('r2', isApiErrorMessage=False),
+        ],
     )
     flags = claude_code.read_flags([transcript])
     assert flags == claude_code.Flags(
-        (claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'a'),), 'flagged'
+        (
+            claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'a'),
+            claude_code.Refusal('r2', '2026-12-01T12:00:01.000Z', 'a'),
+        ),
+        'flagged',
     )
 
 

@@ -197,7 +197,7 @@ are listed last, apart, with their type, since they may be stale.
     timestamp, its transcript and its ID, for `drive` to resolve a record's
     `last`.
 - **Flags:** a reply the model's safeguards stopped is an `assistant` entry
-  with `isApiErrorMessage` and the stop reason `refusal`, or a `system` entry
+  with the stop reason `refusal`, or a `system` entry
   whose subtype starts with `model_refusal`, in the session's transcripts or its
   subagents'. It's found by those fields alone, never by text. A session's flag
   is `flagged` while one is in its live context or a subagent's, and

@@ -299,8 +299,8 @@ another model or not."""
 
 
 def is_refusal(entry: dict[str, object]) -> bool:
-    """Whether an entry records a reply the model's safeguards stopped: an API
-    error whose stop reason is ``refusal``, or a ``system`` entry whose subtype
+    """Whether an entry records a reply the model's safeguards stopped: a reply
+    whose stop reason is ``refusal``, an API error or not, or a ``system`` entry whose subtype
     starts with ``model_refusal``, as when the reply was re-run on another
     model, which leaves the stopped text in the context. A subagent's entry
     counts as the session's."""
@@ -308,7 +308,6 @@ def is_refusal(entry: dict[str, object]) -> bool:
     subtype = entry.get('subtype')
     return (
         entry.get('type') == 'assistant'
-        and entry.get('isApiErrorMessage') is True
         and isinstance(message, dict)
         and message.get('stop_reason') == 'refusal'
     ) or (
