@@ -159,6 +159,50 @@ def test_find_enforce_from(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         _flagging.find_enforce_from()
 
 
+def _switch_on(enforce_from: object) -> dict[str, object]:
+    return {
+        'time': '2026-12-01T12:31:00Z',
+        'subject': 'alpha',
+        'type': 'holding',
+        'topic': 'holding',
+        'title': 'Holding flagged sessions',
+        'text': 'On.',
+        'audience': 'team',
+        'enforce_from': enforce_from,
+    }
+
+
+def test_find_enforce_from__from_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded = _switch_on('2026-12-01T12:30:00Z')
+    assert _flagging.find_enforce_from([recorded]) == SWITCH_ON
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T13:00:00Z')
+    assert _flagging.find_enforce_from([recorded]) == SWITCH_ON
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:00:00Z')
+    assert _flagging.find_enforce_from([recorded]) == datetime(
+        2026, 12, 1, 12, tzinfo=UTC
+    )
+    unreadable = _switch_on('soon')
+    assert _flagging.find_enforce_from([recorded, unreadable]) == (
+        _flagging.UNREADABLE_SWITCH_ON
+    )
+
+
+def test_record_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _flagging.record_switch_on('alpha', [], 'team') is None
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:30:00Z')
+    record = _flagging.record_switch_on('alpha', [], 'team')
+    assert record is not None
+    assert (record.type, record.enforce_from) == ('holding', SWITCH_ON)
+    raw = json.loads(record.to_json())
+    assert _flagging.record_switch_on('alpha', [raw], 'team') is None
+    assert _flagging.record_switch_on('alpha', [_switch_on('soon')], 'team') is None
+
+
+def test_is_held__on_an_unreadable_switch_on() -> None:
+    flag = _flag('flagged', _refused('r1', 10))
+    assert _flagging.is_held([flag], _flagging.UNREADABLE_SWITCH_ON)
+
+
 def test_list_flags_and_read_history() -> None:
     first = _flag('flagged', _refused('r1', 1))
     other = _flagging.make_record('alpha', 'local_2', 'flagged', (), 'team')

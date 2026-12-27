@@ -355,3 +355,11 @@ def test_build__a_backfilled_topic_out_of_view_is_hidden() -> None:
             'record': raw_records[0],
         },
     ]
+
+
+def test_build__leaves_out_the_switch_on() -> None:
+    holding = _raw(topic='holding', type='holding', enforce_from='2026-12-01T12:00:00Z')
+    snapshot = _snapshot.build('alpha', [_raw(topic='notes'), holding])
+    assert snapshot is not None
+    assert [topic.slug for topic in snapshot.topics] == ['notes']
+    assert snapshot.skipped == 0

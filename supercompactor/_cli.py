@@ -137,7 +137,8 @@ async def _decide_flag(args: argparse.Namespace) -> None:
             'a person decides on a flag: run this in a terminal, or say who with --by'
         )
     store = _get_store(args)
-    history = _flagging.read_history(await store.records(args.subject), args.session)
+    records = await store.records(args.subject)
+    history = _flagging.read_history(records, args.session)
     flag = history[-1] if history else None
     if flag is None or flag.state not in _record.STANDING_FLAGS:
         _fail(f'{args.subject} has no standing flag on {args.session}', _FAILURE)
@@ -155,7 +156,26 @@ async def _decide_flag(args: argparse.Namespace) -> None:
         flag.audience,
         by=args.by or 'terminal',
     )
-    print(await store.append([decision]))
+    switch_on = _flagging.record_switch_on(args.subject, records, flag.audience)
+    print(await store.append([*([switch_on] if switch_on else []), decision]))
+
+
+async def _scan_flag(args: argparse.Namespace) -> None:
+    """Record where a session's flag stands, with no model call, as drive does
+    for a session it summarizes."""
+    session = claude_code.find_session(args.session, args.sessions_dir)
+    transcripts = claude_code.list_transcripts(session, args.projects_dir)
+    store = _get_store(args)
+    records = await store.records(args.subject)
+    judgement = _flagging.judge(
+        args.subject, args.session, transcripts, records, args.audience
+    )
+    if judgement.new_records:
+        print(await store.append(judgement.new_records))
+    if judgement.new_flag is not None and args.on_flag is not None:
+        await _flagging.report(
+            args.on_flag, judgement.new_flag, judgement.earlier, judgement.enforce_from
+        )
 
 
 async def _read(args: argparse.Namespace) -> None:
@@ -175,9 +195,8 @@ async def _snapshot_command(args: argparse.Namespace) -> None:
     audiences = frozenset(args.audience) if args.audience else None
     snapshots = []
     for subject in args.subject or await store.subjects():
-        shown = _flagging.leave_out_held(
-            await store.records(subject), _flagging.find_enforce_from()
-        )
+        records = await store.records(subject)
+        shown = _flagging.leave_out_held(records, _flagging.find_enforce_from(records))
         snapshot = _snapshot.build(subject, shown, audiences)
         if snapshot is not None:
             snapshots.append(snapshot)
@@ -234,9 +253,10 @@ def _has_store(args: argparse.Namespace) -> bool:
 
 async def _read_flag_history(
     args: argparse.Namespace, transcripts: Sequence[Path]
-) -> list[_record.Record]:
+) -> tuple[list[_record.Record], datetime | None]:
     """The session's ``flagged`` records, from the subject's records in the
-    store when :func:`_has_store`, brought up to date with its transcripts."""
+    store when :func:`_has_store`, brought up to date with its transcripts, and
+    when holding was switched on."""
     records = await _get_store(args).records(args.subject) if _has_store(args) else []
     history = _flagging.read_history(records, args.session_id)
     update = _flagging.update(
@@ -246,14 +266,16 @@ async def _read_flag_history(
         history,
         'unknown',
     )
-    return [*history, *([update] if update is not None else [])]
+    return [
+        *history,
+        *([update] if update is not None else []),
+    ], _flagging.find_enforce_from(records)
 
 
 async def _turns(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
     transcripts = claude_code.list_transcripts(session, args.projects_dir)
-    enforce_from = _flagging.find_enforce_from()
-    history = await _read_flag_history(args, transcripts)
+    history, enforce_from = await _read_flag_history(args, transcripts)
     cleared = _flagging.find_clear_time(history) if enforce_from is not None else None
     # Without the store, a person's decisions aren't known: any stop holds it.
     if _flagging.is_held(history, enforce_from) or (
@@ -714,6 +736,34 @@ def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
     )
     listing.add_argument('--json', action='store_true', help='print JSON')
     listing.set_defaults(run=_list_flags)
+    scan = flag_commands.add_parser(
+        'scan',
+        help='record a session\'s flag, for one drive doesn\'t summarize',
+        description='Record where a subject\'s session\'s flag stands, and this'
+        ' machine\'s switch-on, from the session\'s transcripts, as drive does for'
+        ' a session it summarizes, with no model call: for one that\'s paused,'
+        ' stopped or not summarized at all. Prints the store\'s cursor if it'
+        ' appended a record.',
+    )
+    _add_store_argument(scan)
+    scan.add_argument('--subject', required=True)
+    scan.add_argument(
+        '--session', required=True, type=_parse_session_id, help='the session\'s ID'
+    )
+    scan.add_argument(
+        '--audience',
+        default='private',
+        help='the audience of the records it appends (default: %(default)s)',
+    )
+    scan.add_argument(
+        '--on-flag',
+        type=_parse_call,
+        metavar='COMMAND',
+        help='a command to run on a new stop that holds the session, as drive\'s'
+        ' --on-flag runs',
+    )
+    _add_session_dir_arguments(scan)
+    scan.set_defaults(run=_scan_flag)
     for decision, summary, description in (
         (
             'clear',

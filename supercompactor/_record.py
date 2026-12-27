@@ -17,6 +17,7 @@ RecordType = Literal[
     'needs_orchestrator',
     'topic_dormant',
     'flagged',
+    'holding',
 ]
 """The curated record types. The set grows by PR; a writer doesn't coin one."""
 
@@ -30,7 +31,8 @@ ModelRecordType = Literal[
     'topic_dormant',
 ]
 """The types a summarizer's model writes: all but ``flagged``, which comes from
-a session's transcripts, never from reading them."""
+a session's transcripts, never from reading them, and ``holding``, which
+records when holding flagged sessions was switched on."""
 
 STANDING_FLAGS: frozenset[str] = frozenset({'flagged', 'looks_clean'})
 """The ``flagged`` record states that only a person ends."""
@@ -204,6 +206,9 @@ class Record(pydantic.BaseModel):
     """On a ``flagged`` record a person wrote, to clear the flag or to hold the
     session, who wrote it."""
 
+    enforce_from: _Time | None = None
+    """On a ``holding`` record, when holding flagged sessions was switched on."""
+
     @pydantic.model_validator(mode='after')
     def _check(self) -> Self:
         if self.proposed_type is not None and self.type != 'summary':
@@ -223,6 +228,8 @@ class Record(pydantic.BaseModel):
             raise ValueError('refusals go only on a flagged record')
         if self.by is not None and not is_flag:
             raise ValueError('by goes only on a flagged record')
+        if (self.type == 'holding') != (self.enforce_from is not None):
+            raise ValueError('enforce_from goes on a holding record, and only there')
         if self.as_of is not None and self.as_of > self.time:
             raise ValueError('as_of is after time, when the record was written')
         return self

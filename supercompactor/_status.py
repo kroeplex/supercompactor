@@ -220,7 +220,7 @@ def read_flags(
 ) -> tuple[Flag, ...]:
     """A subject's flags, latest first, from its records, with the transcripts
     of its sessions on this machine."""
-    enforce_from = _flagging.find_enforce_from()
+    enforce_from = _flagging.find_enforce_from(raw_records)
     return tuple(
         _to_flag(raw_records, record, enforce_from, sessions_dir, projects_dir)
         for record in _flagging.list_flags(raw_records)

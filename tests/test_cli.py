@@ -459,6 +459,33 @@ def test_main__flag_decide(
     assert _read_flags(run, store_dir) == [('looks_clean', None), (state, 'portal')]
 
 
+def test_main__flag_scan(
+    run: Run, tmp_path: Path, store_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions_dir, projects_dir, _, _ = write_history(
+        tmp_path, [prompt('u1', 'Go'), refusal('r1')]
+    )
+    run('init', str(store_dir))
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T00:00:00Z')
+    scan = (
+        *('flag', 'scan', '--store', str(store_dir), '--subject', 'alpha'),
+        *('--session', 'local_1', '--sessions-dir', str(sessions_dir)),
+        *('--projects-dir', str(projects_dir)),
+    )
+    assert run(*scan)
+    assert not run(*scan)
+    records = [
+        json.loads(line)['record']
+        for line in run('read', '--store', str(store_dir)).splitlines()
+    ]
+    assert sorted((record['type'], record['audience']) for record in records) == [
+        ('flagged', 'private'),
+        ('holding', 'private'),
+    ]
+    (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
+    assert (flag['subject'], flag['held']) == ('alpha', True)
+
+
 def test_main__flag_clear__since(run: Run, store_dir: Path) -> None:
     asyncio.run(_flag(store_dir, 'flagged'))
     (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
