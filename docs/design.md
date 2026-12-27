@@ -26,8 +26,8 @@ A record (`supercompactor.Record`) is one JSON object:
 | `blocking` | Optional, on a `needs_*` record only: `false` when the ask blocks nothing; absent when unknown. |
 | `refused` | Optional, on a `needs_*` record only: one non-empty line, the tool call a permission check refused, which waits on the user's approval. |
 | `session`, `state` | On a `flagged` record, and only there: the session it's about, and `flagged`, `looks_clean` or `cleared`. |
-| `refusals` | Optional, on a `flagged` record only: the session's stopped replies, each a `message` ID, its `time` as the transcript holds it, and its `transcript`. |
-| `by` | Optional, on a `cleared` flag only: who cleared it. |
+| `refusals` | Optional, on a `flagged` record only: the session's stops, each a `message` ID, its `time` as the transcript holds it, its `transcript`, and its `kind`: `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
+| `by` | Optional, on a `flagged` record only: the person whose decision it records, a clear or a hold. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
 that aren't set.
@@ -196,17 +196,23 @@ are listed last, apart, with their type, since they may be stale.
   - A read also lists each message it printed with a timestamp: that
     timestamp, its transcript and its ID, for `drive` to resolve a record's
     `last`.
-- **Flags:** a reply the model's safeguards stopped is a main-thread `assistant`
-  entry with `isApiErrorMessage` and the stop reason `refusal`, or a `system`
-  entry whose subtype starts with `model_refusal`, as when Claude Code re-runs
-  the reply on another model. It's found by those fields alone, never by text.
-  A session's flag is `flagged` while one is in its live context, and
-  `looks_clean` once a rewind undid every one, or a compaction summary or a
-  transcript that copies nothing came after the last. Every refusal is listed,
-  undone ones included. While a flag stands, `claude-code turns` prints nothing
-  from the start of the turn three turns before the first refusal's, and says
-  so, unless the subject's records in the store (`--subject`, and `--store` or
-  `$SUPERCOMPACTOR_STORE`) hold a clear of every refusal.
+- **Flags:** a reply the model's safeguards stopped is an `assistant` entry
+  with `isApiErrorMessage` and the stop reason `refusal`, or a `system` entry
+  whose subtype starts with `model_refusal`, in the session's transcripts or its
+  subagents'. It's found by those fields alone, never by text. A session's flag
+  is `flagged` while one is in its live context or a subagent's, and
+  `looks_clean` once a rewind undid every one; a compaction or a new
+  transcript doesn't change it. Every stop is listed, undone ones included.
+- **Holding** is switched on by a time, in `$SUPERCOMPACTOR_ENFORCE_FLAGS_FROM`
+  or else `~/.config/supercompactor/enforce-flags-from` (under
+  `$XDG_CONFIG_HOME` when set), and off without one. A flag holds its session
+  while it stands and either a stop it doesn't cover came at or after that
+  time, or a person held it (`flag hold`) since its last clear. A flag from
+  before the switch-on holds nothing until a person decides. While a flag
+  holds its session, `claude-code turns` prints only when it was first
+  stopped, and once it's cleared, nothing from before the clear. It reads the
+  flag from the subject's records in the store (`--subject`, and `--store` or
+  `$SUPERCOMPACTOR_STORE`), and from the transcripts alone without them.
 - **Context** is how large a session's context was at its latest main-thread
   model request: the `input_tokens`, `cache_creation_input_tokens` and
   `cache_read_input_tokens` in the `usage` of the last main-thread reply that
@@ -243,8 +249,9 @@ without waiting and releasing it. For each:
 - **last record:** when the summarizer last wrote a record.
 - **flags:** each of the subject's sessions' latest `flagged` record, the
   latest first, with its state, its session, the times of its first and last
-  refusal, how many there are, and when it was written. The text output notes
-  each that stands. Neither changes the state.
+  stop, how many there are, when it was written, whether it holds the session,
+  and the session's transcripts, so a reader can leave out their records while
+  it does. The text output notes each that stands. Neither changes the state.
 - **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
   `summarizer`, as the adapter reads it, unless the subject is driven; none,
@@ -380,16 +387,20 @@ in a task of its own:
   window, writing the error to `STATE/driver-error`.
 - **Retirement:** each write, the lock file's included, first checks that the
   directory is still there, and a task whose directory has gone ends.
-- **Flags:** the wait also wakes on a refusal. Each window reads the session's
-  flag, and when its state or refusals differ from the latest `flagged` record
-  on the session's topic, `flagged_` and the session's ID in snake case,
+- **Flags:** the wait also wakes on a stopped reply. Each window reads the
+  session's flag, and when its state or stops differ from the latest `flagged`
+  record on the session's topic, `flagged_` and the session's ID in snake case,
   appends one, its title and text fixed by its state, with no model call, in
-  the config's first audience. A clear covers the refusals it lists, so a new
-  one flags the session again. While the session's flag stands, a window
-  makes no call and the cursor moves past it, so its turns are never
-  summarized, even once it's cleared. A flag stays with its session: a subject
-  moved to another session is summarized there, and the old session's flag
-  stands until a person clears it.
+  the config's first audience. A clear covers the stops it lists, so a new one
+  flags the session again. A summary call the model's safeguards stopped is
+  recorded on the flag as a stop of kind `call`. While the flag holds the
+  session, no call is made on it; once cleared, its windows are read from the
+  clear on. No call's prompt shows a held session's records, nor any `flagged`
+  record. `--on-flag COMMAND` runs once for each new stop that holds a
+  session, given on stdin a JSON object of the subject, the session, the state,
+  the count and the first and last stop times, with none of the session's
+  text; its failure is logged. A flag stays with its session: a subject moved
+  to another session is summarized there.
 
 ### The model call
 
@@ -469,9 +480,10 @@ batch, and nothing is appended.
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `flag clear --subject S --session SESSION [--by WHO]` | Clear a session's standing flag; without `--by`, only from a terminal. |
-| `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short, by a flag or the size limit, says so first. |
+| `flag hold --subject S --session SESSION [--by WHO]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
+| `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
-| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
+| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
 | `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's, and 77 for a call the model's safeguards stopped. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 
