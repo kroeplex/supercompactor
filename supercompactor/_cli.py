@@ -141,6 +141,12 @@ async def _decide_flag(args: argparse.Namespace) -> None:
     flag = history[-1] if history else None
     if flag is None or flag.state not in _record.STANDING_FLAGS:
         _fail(f'{args.subject} has no standing flag on {args.session}', _FAILURE)
+    if args.since is not None and flag.time.replace(microsecond=0) != args.since:
+        _fail(
+            f'the flag on {args.session} has changed since {args.since.isoformat()}:'
+            ' read it again before deciding',
+            _FAILURE,
+        )
     decision = _flagging.make_record(
         args.subject,
         args.session,
@@ -219,18 +225,19 @@ async def _transcript(args: argparse.Namespace) -> None:
         print(path)
 
 
+def _has_store(args: argparse.Namespace) -> bool:
+    """Whether ``--subject`` and a store are given, for a session's flag."""
+    return args.subject is not None and (
+        args.store is not None or bool(os.environ.get(_STORE_VARIABLE))
+    )
+
+
 async def _read_flag_history(
     args: argparse.Namespace, transcripts: Sequence[Path]
 ) -> list[_record.Record]:
     """The session's ``flagged`` records, from the subject's records in the
-    store when ``--subject`` and a store are given, brought up to date with its
-    transcripts."""
-    has_store = args.store is not None or bool(os.environ.get(_STORE_VARIABLE))
-    records = (
-        await _get_store(args).records(args.subject)
-        if args.subject is not None and has_store
-        else []
-    )
+    store when :func:`_has_store`, brought up to date with its transcripts."""
+    records = await _get_store(args).records(args.subject) if _has_store(args) else []
     history = _flagging.read_history(records, args.session_id)
     update = _flagging.update(
         args.subject or 'unknown',
@@ -248,11 +255,15 @@ async def _turns(args: argparse.Namespace) -> None:
     enforce_from = _flagging.find_enforce_from()
     history = await _read_flag_history(args, transcripts)
     cleared = _flagging.find_clear_time(history) if enforce_from is not None else None
-    if _flagging.is_held(history, enforce_from):
-        first = min(refused.time for refused in history[-1].refusals)
+    # Without the store, a person's decisions aren't known: any stop holds it.
+    if _flagging.is_held(history, enforce_from) or (
+        enforce_from is not None and not _has_store(args) and bool(history)
+    ):
+        first = _flagging.find_first_stop(history)
+        stopped = first.isoformat() if first else 'an unknown time'
         print(
-            f'[flagged: stopped at {first}; nothing of this session is printed until'
-            ' a person clears the flag]'
+            f'[flagged: stopped at {stopped};'
+            ' nothing of this session is printed until a person clears the flag]'
         )
     else:
         since = max(
@@ -732,6 +743,13 @@ def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
             '--by',
             help='who is deciding, for a person\'s action from a program, such as a'
             ' button (default: a terminal is required)',
+        )
+        command.add_argument(
+            '--since',
+            type=_parse_time,
+            metavar='TIME',
+            help='refuse unless the flag is still the one `flag list` showed with'
+            ' this `since`, as no stop has landed since',
         )
         command.set_defaults(run=_decide_flag, decision=decision)
 

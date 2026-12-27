@@ -277,3 +277,41 @@ def test_leave_out_held(tmp_path: Path) -> None:
     assert raw[2] in shown
     assert len(shown) == 5
     assert _flagging.leave_out_held(raw, None, tmp_path, tmp_path) == raw
+
+
+def test_leave_out_held__merges_the_holds_of_sessions_sharing_a_transcript(
+    tmp_path: Path,
+) -> None:
+    def flag(session: str, state: _record.FlagState, minute: int) -> dict[str, object]:
+        record = _flagging.make_record(
+            'alpha',
+            session,
+            state,
+            [_refused('r1', 40)],
+            'team',
+            by='karl' if state == 'cleared' else None,
+        )
+        raw: dict[str, object] = json.loads(_at_time(record, minute).to_json())
+        return raw
+
+    raw = [
+        flag('local_1', 'flagged', 41),
+        flag('local_1', 'cleared', 45),
+        flag('local_2', 'flagged', 50),
+        _summary('2026-12-01T12:55:00Z', 'a'),
+    ]
+    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path, tmp_path)
+    assert raw[3] not in shown
+
+
+def test_update__keeps_a_stop_whose_transcript_went() -> None:
+    latest = _flag('flagged', _refused('r1', 40), _refused('r2', 42))
+    flags = claude_code.Flags(
+        refusals=(
+            claude_code.Refusal(
+                message='r2', time=_refused('r2', 42).time, transcript='a'
+            ),
+        ),
+        state='flagged',
+    )
+    assert _flagging.update('alpha', 'local_1', flags, [latest], 'team') is None

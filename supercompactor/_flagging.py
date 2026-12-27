@@ -17,6 +17,7 @@ before the switch-on are recorded and listed, and wait for a person's decision.
 """
 
 import asyncio
+import collections
 import dataclasses
 import json
 import logging
@@ -192,6 +193,25 @@ def _carry_calls(latest: _record.Record | None) -> list[_record.Refused]:
     ]
 
 
+def _merge_refusals(
+    latest: _record.Record | None, found: Sequence[_record.Refused]
+) -> list[_record.Refused]:
+    """The stops the latest record lists, then those found that it doesn't: a
+    stop stays listed when its transcript goes."""
+    kept = list(latest.refusals) if latest else []
+    known = {refused.message for refused in kept}
+    return [*kept, *(refused for refused in found if refused.message not in known)]
+
+
+def _get_time_key(time: str) -> datetime:
+    return _parse_time(time) or datetime.min.replace(tzinfo=UTC)
+
+
+def sort_stop_times(refusals: Sequence[_record.Refused]) -> list[str]:
+    """The stops' times, oldest first, by the time each names."""
+    return sorted((refused.time for refused in refusals), key=_get_time_key)
+
+
 def _is_covered(latest: _record.Record, refusals: Sequence[_record.Refused]) -> bool:
     """Whether a clear covers every stop: none is new since."""
     cleared = {refused.message for refused in latest.refusals}
@@ -212,7 +232,7 @@ def update(
     flag."""
     latest = history[-1] if history else None
     calls = _carry_calls(latest)
-    refusals = [*map(_to_refused, flags.refusals), *calls]
+    refusals = _merge_refusals(latest, [*map(_to_refused, flags.refusals)])
     state: _record.FlagState | None = 'flagged' if calls else flags.state
     unchanged = latest is not None and (
         _is_covered(latest, refusals)
@@ -237,7 +257,7 @@ def record_stopped_call(
     """The ``flagged`` record for a summary call the model's safeguards stopped
     on a session."""
     latest = history[-1] if history else None
-    refusals = [*map(_to_refused, flags.refusals), *_carry_calls(latest), call]
+    refusals = _merge_refusals(latest, [*map(_to_refused, flags.refusals), call])
     return make_record(subject, session, 'flagged', refusals, audience)
 
 
@@ -347,9 +367,11 @@ class Hold:
     end: datetime | None
 
 
-def _start_hold(history: Sequence[_record.Record], record: _record.Record) -> datetime:
-    """When a hold that ``record`` starts begins: :data:`HOLD_LEAD` before its
-    first stop the clears before it don't cover, or before it, with none."""
+def _find_first_uncovered(
+    history: Sequence[_record.Record], record: _record.Record
+) -> datetime | None:
+    """The time of ``record``'s first stop the clears before it don't
+    cover."""
     index = _find_last_clear(history)
     cleared = (
         {refused.message for refused in history[index].refusals}
@@ -362,7 +384,19 @@ def _start_hold(history: Sequence[_record.Record], record: _record.Record) -> da
         if refused.message not in cleared
         and (stop := _parse_time(refused.time)) is not None
     ]
-    return min(stops, default=record.time) - HOLD_LEAD
+    return min(stops, default=None)
+
+
+def find_first_stop(history: Sequence[_record.Record]) -> datetime | None:
+    """The time of the first stop that holds a session whose latest record is
+    ``history``'s last: the first its last clear doesn't cover."""
+    return _find_first_uncovered(history[:-1], history[-1]) if history else None
+
+
+def _start_hold(history: Sequence[_record.Record], record: _record.Record) -> datetime:
+    """When a hold that ``record`` starts begins: :data:`HOLD_LEAD` before its
+    first stop the clears before it don't cover, or before it, with none."""
+    return (_find_first_uncovered(history, record) or record.time) - HOLD_LEAD
 
 
 def find_holds(
@@ -438,18 +472,13 @@ def leave_out_held(
     """The records that may be shown: all but those read from a session's
     transcripts, as :func:`list_transcript_ids` names them, written during one
     of its holds."""
-    held = {
-        transcript: holds
-        for flag in list_flags(raw_records)
-        if (
-            holds := find_holds(
-                read_history(raw_records, str(flag.session)), enforce_from
-            )
-        )
+    held: dict[str, list[Hold]] = collections.defaultdict(list)
+    for flag in list_flags(raw_records):
+        holds = find_holds(read_history(raw_records, str(flag.session)), enforce_from)
         for transcript in list_transcript_ids(
             str(flag.session), raw_records, sessions_dir, projects_dir
-        )
-    }
+        ):
+            held[transcript].extend(holds)
     return [
         raw
         for raw in raw_records
@@ -461,7 +490,7 @@ def describe(flag: _record.Record) -> dict[str, object]:
     """What an ``on_flag`` command is given: the subject, the session, the
     state, and how many stops there are and when the first and latest were,
     with none of the session's text."""
-    times = sorted(refused.time for refused in flag.refusals)
+    times = sort_stop_times(flag.refusals)
     return {
         'subject': flag.subject,
         'session': flag.session,

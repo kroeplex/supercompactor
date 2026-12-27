@@ -193,7 +193,7 @@ def _to_flag(
     sessions_dir: Path | None,
     projects_dir: Path | None,
 ) -> Flag:
-    times = sorted(refused.time for refused in record.refusals)
+    times = _flagging.sort_stop_times(record.refusals)
     history = _flagging.read_history(raw_records, record.session or '')
     return Flag(
         state=record.state or 'flagged',

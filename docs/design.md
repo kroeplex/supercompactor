@@ -202,7 +202,8 @@ are listed last, apart, with their type, since they may be stale.
   subagents'. It's found by those fields alone, never by text. A session's flag
   is `flagged` while one is in its live context or a subagent's, and
   `looks_clean` once a rewind undid every one; a compaction or a new
-  transcript doesn't change it. Every stop is listed, undone ones included.
+  transcript doesn't change it. Every stop is listed, undone ones included, and
+  stays listed when its transcript goes.
 - **Holding** is switched on by a time, in `$SUPERCOMPACTOR_ENFORCE_FLAGS_FROM`
   or else `~/.config/supercompactor/enforce-flags-from` (under
   `$XDG_CONFIG_HOME` when set), and off without one. A flag holds its session
@@ -218,7 +219,8 @@ are listed last, apart, with their type, since they may be stale.
   when it was first stopped, and once it's cleared, nothing from before the
   clear. It reads the
   flag from the subject's records in the store (`--subject`, and `--store` or
-  `$SUPERCOMPACTOR_STORE`), and from the transcripts alone without them.
+  `$SUPERCOMPACTOR_STORE`). Without them, while holding is on, any stop holds
+  the session, since a person's decisions aren't known.
 - **Context** is how large a session's context was at its latest main-thread
   model request: the `input_tokens`, `cache_creation_input_tokens` and
   `cache_read_input_tokens` in the `usage` of the last main-thread reply that
@@ -401,7 +403,8 @@ in a task of its own:
   flags the session again. A summary call the model's safeguards stopped is
   recorded on the flag as a stop of kind `call`. While the flag holds the
   session, no call is made on it; once cleared, its windows are read from the
-  clear on. No call's prompt shows a record written during a hold, nor any
+  clear on, a cursor a rewind undid included. The flag is judged after the
+  window is read, so a stop written as it's read holds it. No call's prompt shows a record written during a hold, nor any
   `flagged` record. `--on-flag COMMAND` runs once for each new stop that holds a
   session, given on stdin a JSON object of the subject, the session, the state,
   the count and the first and last stop times, with none of the session's
@@ -485,9 +488,9 @@ batch, and nothing is appended.
 | `read [--since CURSOR] [--subject S]…` | Print `{"cursor", "record"}` lines. |
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
-| `flag clear --subject S --session SESSION [--by WHO]` | Clear a session's standing flag; without `--by`, only from a terminal. |
+| `flag clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing flag; without `--by`, only from a terminal. With `--since`, only if the flag's `since` is still that, as no stop has landed since. |
 | `flag list [--subject S]… [--json]` | List each session's latest flag from the store alone, as `status` shows flags, with its subject. |
-| `flag hold --subject S --session SESSION [--by WHO]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
+| `flag hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
 | `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |

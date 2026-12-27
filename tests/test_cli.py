@@ -459,12 +459,26 @@ def test_main__flag_decide(
     assert _read_flags(run, store_dir) == [('looks_clean', None), (state, 'portal')]
 
 
+def test_main__flag_clear__since(run: Run, store_dir: Path) -> None:
+    asyncio.run(_flag(store_dir, 'flagged'))
+    (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
+    command = ('flag', 'clear', '--store', str(store_dir), '--subject', 'alpha')
+    run(*command, '--session', 'local_1', '--by', 'portal', '--since', flag['since'])
+    assert _read_flags(run, store_dir) == [('flagged', None), ('cleared', 'portal')]
+
+
 @pytest.mark.parametrize(
     ('state', 'args', 'code', 'message'),
     [
         ('flagged', (), 2, 'run this in a terminal'),
         ('cleared', ('--by', 'portal'), 1, 'no standing flag'),
         ('flagged', ('--by', 'portal', '--session', 'local_2'), 1, 'no standing flag'),
+        (
+            'flagged',
+            ('--by', 'portal', '--since', '2026-01-01T00:00:00Z'),
+            1,
+            'has changed since',
+        ),
     ],
 )
 def test_main__flag_clear__refuses(
@@ -521,7 +535,7 @@ def test_main__claude_code__turns__holds_a_flagged_session(
     assert 'Step 6' in run('claude-code', 'turns', 'local_1', *since, *dirs)
     monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:00:00Z')
     assert run('claude-code', 'turns', 'local_1', *since, *dirs) == (
-        '[flagged: stopped at 2026-12-01T12:11:00.000Z; nothing of this session is'
+        '[flagged: stopped at 2026-12-01T12:11:00+00:00; nothing of this session is'
         ' printed until a person clears the flag]\n'
     )
     asyncio.run(_flag(store_dir, 'flagged'))

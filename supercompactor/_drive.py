@@ -42,6 +42,7 @@ that the directory is still there, so a retired subject is never recreated.
 import asyncio
 import contextlib
 import fcntl
+import functools
 import json
 import logging
 import os
@@ -407,18 +408,20 @@ def _read_window(
     session: str | None = None,
 ) -> _Window:
     """The turns after the cursor, or the recent past without one ``turns``
-    finds; from ``since`` on, if it's set."""
+    finds; from ``since`` on, if it's set, with or without the cursor."""
     turns = None
-    if cursor is not None or since is not None:
+    if cursor is not None:
         with contextlib.suppress(LookupError):
             turns = claude_code.read_turns(
                 transcripts, cursor, since=since, max_chars=max_chars
             )
+    if turns is None and since is not None:
+        turns = claude_code.read_turns(
+            transcripts, None, since=since, max_chars=max_chars
+        )
     return _Window(
         turns=(
-            turns
-            if turns is not None
-            else claude_code.read_recent(transcripts, max_chars)
+            claude_code.read_recent(transcripts, max_chars) if turns is None else turns
         ),
         after=cursor,
         recent=turns is None,
@@ -740,7 +743,8 @@ class Driver:
         session_id = _read_session(state)
         session = claude_code.find_session(session_id, self.options.sessions_dir)
         transcripts = claude_code.list_transcripts(session, self.options.projects_dir)
-        judgement = _flagging.judge(
+        judge = functools.partial(
+            _flagging.judge,
             state.name,
             session_id,
             transcripts,
@@ -748,8 +752,9 @@ class Driver:
             next(iter(config.audience)),
         )
         window = _read_window(
-            transcripts, cursor, self.options.max_chars, judgement.since, session_id
+            transcripts, cursor, self.options.max_chars, judge().since, session_id
         )
+        judgement = judge()  # after the read, so a stop the window holds holds it
         if window.recent and window.turns.stamps and not (state / 'start').exists():
             _save(state, 'start', window.turns.stamps[0].time)
         try:

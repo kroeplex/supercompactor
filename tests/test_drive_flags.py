@@ -7,7 +7,9 @@ from datetime import datetime
 from pathlib import Path
 from supercompactor import _flagging
 from supercompactor import _record
+from supercompactor import claude_code
 from tests._claude_code import refusal
+from tests._claude_code import write_session
 from tests._claude_code import write_transcript
 from tests._drive import TURNS
 from tests._drive import at
@@ -185,3 +187,54 @@ async def test_Driver__wake__keeps_what_was_written_during_a_hold_out_after_its_
     source = summary['source']
     assert isinstance(source, dict)
     assert (source['transcript'], source['session']) == ('b', 'local_1')
+
+
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__reads_a_rewound_session_from_its_clear(
+    tmp_path: Path,
+) -> None:
+    fixture = await make_fixture(tmp_path, FLAGGED)
+    await fixture.driver.wake(fixture.state)
+    (flag,) = await fixture.store.records('alpha')
+    write_session(
+        tmp_path / 'sessions',
+        'account',
+        sessionId='local_1',
+        cliSessionId='c',
+        priorCliSessionIds=['a', 'b'],
+    )
+    write_transcript(tmp_path / 'projects', 'c', [*TURNS, *make_turn(6)])
+    await fixture.store.append(
+        [make_clear(flag, datetime(2026, 12, 1, 12, 5, 30, tzinfo=UTC))]
+    )
+    fixture.reply({'output': {'records': [make_model_record(at(6, 1))]}})
+    await fixture.driver.wake(fixture.state)
+    (prompt,) = fixture.read_prompts()
+    assert 'Step 6' in prompt
+    assert 'Step 1' not in prompt
+
+
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__makes_no_call_on_a_stop_written_as_it_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = await make_fixture(tmp_path, [*TURNS, *make_turn(4)])
+    read_flags = claude_code.read_flags
+
+    def read_flags_then_stop(transcripts: Sequence[Path]) -> claude_code.Flags:
+        flags = read_flags(transcripts)
+        write_transcript(
+            tmp_path / 'projects',
+            'b',
+            [
+                *TURNS,
+                *make_turn(4),
+                {**refusal('r5'), 'timestamp': at(5)},
+                *make_turn(6),
+            ],
+        )
+        return flags
+
+    monkeypatch.setattr(claude_code, 'read_flags', read_flags_then_stop)
+    await fixture.driver.wake(fixture.state)
+    assert not fixture.read_prompts()
