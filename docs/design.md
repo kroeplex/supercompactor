@@ -498,7 +498,7 @@ batch, and nothing is appended.
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `flag clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing flag; without `--by`, only from a terminal. With `--since`, only if the flag's `since` is still that, as no stop has landed since. |
 | `flag list [--subject S]… [--json]` | List each session's latest flag from the store alone, as `status` shows flags, with its subject. |
-| `flag scan --subject S --session SESSION [--audience A] [--on-flag COMMAND]` | Record where a session's flag stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. |
+| `flag scan --subject S --session SESSION [--audience A] [--on-flag COMMAND]` | Record where a session's flag stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. A session not on this machine has nothing to record. |
 | `flag hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
