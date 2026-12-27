@@ -156,7 +156,8 @@ def test_find_enforce_from(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     assert _flagging.find_enforce_from() == datetime(2026, 12, 1, 13, tzinfo=UTC)
     monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, 'soon')
     with pytest.raises(ValueError, match='not a time'):
-        _flagging.find_enforce_from()
+        _flagging.find_local_enforce_from()
+    assert _flagging.find_enforce_from() == _flagging.UNREADABLE_SWITCH_ON
 
 
 def _switch_on(enforce_from: object) -> dict[str, object]:
@@ -196,6 +197,11 @@ def test_record_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
     raw = json.loads(record.to_json())
     assert _flagging.record_switch_on('alpha', [raw], 'team') is None
     assert _flagging.record_switch_on('alpha', [_switch_on('soon')], 'team') is None
+    later = _switch_on('2026-12-01T13:00:00Z')
+    earlier = _flagging.record_switch_on('alpha', [later], 'team')
+    assert earlier is not None and earlier.enforce_from == SWITCH_ON
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, 'soon')
+    assert _flagging.record_switch_on('alpha', [], 'team') is None
 
 
 def test_is_held__on_an_unreadable_switch_on() -> None:

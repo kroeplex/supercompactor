@@ -228,8 +228,8 @@ class Record(pydantic.BaseModel):
             raise ValueError('refusals go only on a flagged record')
         if self.by is not None and not is_flag:
             raise ValueError('by goes only on a flagged record')
-        if (self.type == 'holding') != (self.enforce_from is not None):
-            raise ValueError('enforce_from goes on a holding record, and only there')
+        if self.type == 'holding' and self.enforce_from is None:
+            raise ValueError('a holding record needs enforce_from')
         if self.as_of is not None and self.as_of > self.time:
             raise ValueError('as_of is after time, when the record was written')
         return self

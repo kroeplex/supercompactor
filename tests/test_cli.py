@@ -486,6 +486,16 @@ def test_main__flag_scan(
     assert (flag['subject'], flag['held']) == ('alpha', True)
 
 
+def test_main__flag_hold__with_a_bad_switch_on(
+    run: Run, store_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asyncio.run(_flag(store_dir, 'flagged'))
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, 'soon')
+    command = ('flag', 'hold', '--store', str(store_dir), '--subject', 'alpha')
+    run(*command, '--session', 'local_1', '--by', 'portal')
+    assert _read_flags(run, store_dir) == [('flagged', None), ('flagged', 'portal')]
+
+
 def test_main__flag_clear__since(run: Run, store_dir: Path) -> None:
     asyncio.run(_flag(store_dir, 'flagged'))
     (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))

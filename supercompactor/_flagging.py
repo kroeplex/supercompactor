@@ -104,17 +104,25 @@ def _read_switch_ons(raw_records: Iterable[dict[str, object]]) -> list[datetime]
     ]
 
 
+def _read_local_switch_on() -> datetime | None:
+    """This machine's switch-on, or :data:`UNREADABLE_SWITCH_ON` for a
+    setting that isn't a time."""
+    try:
+        local = find_local_enforce_from()
+    except ValueError as error:
+        _LOGGER.warning('holding every flag: %s', error)
+        local = UNREADABLE_SWITCH_ON
+    return local
+
+
 def find_enforce_from(
     raw_records: Iterable[dict[str, object]] = (),
 ) -> datetime | None:
     """When holding flagged sessions was switched on for a subject: the
     earliest its ``holding`` records or this machine's setting name, so a
     machine with the records has the switch-on; None while neither names one.
-
-    Raises:
-        ValueError: This machine's setting isn't a time.
-    """
-    local = find_local_enforce_from()
+    A setting that isn't a time holds every flag."""
+    local = _read_local_switch_on()
     return min(
         [*_read_switch_ons(raw_records), *([local] if local is not None else [])],
         default=None,
@@ -129,8 +137,9 @@ def record_switch_on(
     subject: str, raw_records: Iterable[dict[str, object]], audience: str
 ) -> _record.Record | None:
     """The ``holding`` record to append for this machine's switch-on, if it's
-    set and the subject's records don't name one."""
-    local = find_local_enforce_from()
+    set to a time and earlier than every one the subject's records name."""
+    local = _read_local_switch_on()
+    recorded = _read_switch_ons(raw_records)
     return (
         _record.Record(
             time=datetime.now(UTC),
@@ -142,7 +151,8 @@ def record_switch_on(
             audience=audience,
             enforce_from=local,
         )
-        if local is not None and not _read_switch_ons(raw_records)
+        if local not in (None, UNREADABLE_SWITCH_ON)
+        and all(local < time for time in recorded)
         else None
     )
 
@@ -387,9 +397,10 @@ class Judgement:
         )
         return [raw for raw in shown if raw.get('type') not in ('flagged', 'holding')]
 
-    def record_stopped_call(self, call: _record.Refused) -> _record.Record:
-        """The ``flagged`` record for a summary call stopped on the session."""
-        return record_stopped_call(
+    def record_stopped_call(self, call: _record.Refused) -> list[_record.Record]:
+        """The records to append for a summary call stopped on the session: the
+        ``holding`` record, if any, then the ``flagged`` record."""
+        stop = record_stopped_call(
             self.subject,
             self.session,
             self.flags,
@@ -397,6 +408,7 @@ class Judgement:
             call,
             audience=self.audience,
         )
+        return [*([self.new_switch_on] if self.new_switch_on else []), stop]
 
 
 def judge(

@@ -179,13 +179,8 @@ def test_Record__a_flag() -> None:
             id='by',
         ),
         pytest.param(
-            {'enforce_from': '2026-12-01T12:00:00Z'},
-            'enforce_from goes on a holding record',
-            id='enforce_from',
-        ),
-        pytest.param(
             {'type': 'holding'},
-            'enforce_from goes on a holding record',
+            'a holding record needs enforce_from',
             id='holding',
         ),
     ],

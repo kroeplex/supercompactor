@@ -210,8 +210,10 @@ are listed last, apart, with their type, since they may be stale.
   `$XDG_CONFIG_HOME` when set), and off without one. drive and `flag scan`,
   `clear` and `hold` record it in a subject's records as a `holding` record, on
   topic `holding`, so a machine with the records has it. A subject's switch-on
-  is the earliest its `holding` records and this machine's setting name. One
-  that can't be read holds every flag. `snapshot` and prompts leave `holding`
+  is the earliest its `holding` records and this machine's setting name, and a
+  setting earlier than every recorded one is recorded too. A record or a
+  setting that can't be read holds every flag; a setting that can't be read is
+  never recorded. `snapshot` and prompts leave `holding`
   records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
