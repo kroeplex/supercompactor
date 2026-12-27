@@ -92,7 +92,9 @@ def build(
     Returns:
         None if no topic is shown.
     """
-    parsed = [_record.parse_stored(raw) for raw in raw_records]
+    parsed = [
+        _record.parse_stored(raw) for raw in raw_records if raw.get('type') != 'holding'
+    ]
     latest = _record.find_latest(record for record in parsed if record is not None)
     skipped = parsed.count(None)
     topics = tuple(

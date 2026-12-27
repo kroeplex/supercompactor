@@ -12,7 +12,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | --- | --- |
 | `time` | UTC, to the second, such as `2026-12-01T14:02:10Z`. `append` fills in now. |
 | `subject` | Letters, digits, `_` and `-`, up to 64; it names a directory. |
-| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant` or `flagged`. A model writes any but `flagged`. |
+| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `flagged` or `holding`. A model writes any but `flagged` and `holding`. |
 | `topic` | A snake_case slug, up to 64. |
 | `title`, `text`, `audience` | Non-empty strings. |
 | `status` | Optional string. |
@@ -28,6 +28,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | `session`, `state` | On a `flagged` record, and only there: the session it's about, and `flagged`, `looks_clean` or `cleared`. |
 | `refusals` | Optional, on a `flagged` record only: the session's stops, each a `message` ID, its `time` as the transcript holds it, its `transcript`, and its `kind`: `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
 | `by` | Optional, on a `flagged` record only: the person whose decision it records, a clear or a hold. |
+| `enforce_from` | On a `holding` record, and only there: when holding flagged sessions was switched on. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
 that aren't set.
@@ -206,7 +207,14 @@ are listed last, apart, with their type, since they may be stale.
   stays listed when its transcript goes.
 - **Holding** is switched on by a time, in `$SUPERCOMPACTOR_ENFORCE_FLAGS_FROM`
   or else `~/.config/supercompactor/enforce-flags-from` (under
-  `$XDG_CONFIG_HOME` when set), and off without one. A flag holds its session
+  `$XDG_CONFIG_HOME` when set), and off without one. drive and `flag scan`,
+  `clear` and `hold` record it in a subject's records as a `holding` record, on
+  topic `holding`, so a machine with the records has it. A subject's switch-on
+  is the earliest its `holding` records and this machine's setting name, and a
+  setting earlier than every recorded one is recorded too. A record or a
+  setting that can't be read holds every flag; a setting that can't be read is
+  never recorded. `snapshot` and prompts leave `holding`
+  records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
   before the switch-on holds nothing until a person decides. Each hold runs
@@ -490,6 +498,7 @@ batch, and nothing is appended.
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
 | `flag clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing flag; without `--by`, only from a terminal. With `--since`, only if the flag's `since` is still that, as no stop has landed since. |
 | `flag list [--subject S]… [--json]` | List each session's latest flag from the store alone, as `status` shows flags, with its subject. |
+| `flag scan --subject S --session SESSION [--audience A] [--on-flag COMMAND]` | Record where a session's flag stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. |
 | `flag hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing flag, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |

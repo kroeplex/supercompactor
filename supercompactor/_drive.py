@@ -774,9 +774,9 @@ class Driver:
             )
         except _call.CallError as error:
             if error.stopped:
-                stop = judgement.record_stopped_call(_describe_call(window))
-                await _finish(state.name, self._commit(state, [stop], None))
-                await self._report_flag(stop, judgement.history, judgement)
+                records = judgement.record_stopped_call(_describe_call(window))
+                await _finish(state.name, self._commit(state, records, None))
+                await self._report_flag(records[-1], judgement.history, judgement)
             raise
         end = window.turns.cursor if window.turns.cursor != cursor else None
         await _finish(

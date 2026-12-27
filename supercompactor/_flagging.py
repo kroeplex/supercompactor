@@ -67,8 +67,9 @@ def _parse_time(text: str) -> datetime | None:
     return time.replace(tzinfo=time.tzinfo or UTC) if time is not None else None
 
 
-def find_enforce_from() -> datetime | None:
-    """When holding flagged sessions was switched on; None while it's off.
+def find_local_enforce_from() -> datetime | None:
+    """When holding flagged sessions was switched on, as set on this machine;
+    None without a setting.
 
     Raises:
         ValueError: The time set isn't one.
@@ -81,6 +82,79 @@ def find_enforce_from() -> datetime | None:
     if text.strip() and time is None:
         raise ValueError(f'not a time: {text.strip()!r} ({ENFORCE_VARIABLE} or {path})')
     return time
+
+
+UNREADABLE_SWITCH_ON = datetime.min.replace(tzinfo=UTC)
+"""The switch-on a ``holding`` record that can't be read stands for: before
+every stop, so every flag holds."""
+
+
+def _read_switch_ons(raw_records: Iterable[dict[str, object]]) -> list[datetime]:
+    """The switch-on each ``holding`` record names, or
+    :data:`UNREADABLE_SWITCH_ON` for one that can't be read."""
+    return [
+        (
+            record.enforce_from
+            if (record := _record.parse_stored(raw)) is not None
+            and record.enforce_from is not None
+            else UNREADABLE_SWITCH_ON
+        )
+        for raw in raw_records
+        if raw.get('type') == 'holding'
+    ]
+
+
+def _read_local_switch_on() -> datetime | None:
+    """This machine's switch-on, or :data:`UNREADABLE_SWITCH_ON` for a
+    setting that isn't a time."""
+    try:
+        local = find_local_enforce_from()
+    except ValueError as error:
+        _LOGGER.warning('holding every flag: %s', error)
+        local = UNREADABLE_SWITCH_ON
+    return local
+
+
+def find_enforce_from(
+    raw_records: Iterable[dict[str, object]] = (),
+) -> datetime | None:
+    """When holding flagged sessions was switched on for a subject: the
+    earliest its ``holding`` records or this machine's setting name, so a
+    machine with the records has the switch-on; None while neither names one.
+    A setting that isn't a time holds every flag."""
+    local = _read_local_switch_on()
+    return min(
+        [*_read_switch_ons(raw_records), *([local] if local is not None else [])],
+        default=None,
+    )
+
+
+HOLDING_TOPIC = 'holding'
+"""The topic a subject's ``holding`` records go on."""
+
+
+def record_switch_on(
+    subject: str, raw_records: Iterable[dict[str, object]], audience: str
+) -> _record.Record | None:
+    """The ``holding`` record to append for this machine's switch-on, if it's
+    set to a time and earlier than every one the subject's records name."""
+    local = _read_local_switch_on()
+    recorded = _read_switch_ons(raw_records)
+    return (
+        _record.Record(
+            time=datetime.now(UTC),
+            subject=subject,
+            type='holding',
+            topic=HOLDING_TOPIC,
+            title='Holding flagged sessions',
+            text=f'Flagged sessions are held from {local.isoformat()} on.',
+            audience=audience,
+            enforce_from=local,
+        )
+        if local not in (None, UNREADABLE_SWITCH_ON)
+        and all(local < time for time in recorded)
+        else None
+    )
 
 
 def name_topic(session: str) -> str:
@@ -277,18 +351,27 @@ class Judgement:
     new_flag: _record.Record | None
     """The record to append for a change its transcripts show, if any."""
 
+    new_switch_on: _record.Record | None
+    """The ``holding`` record to append for this machine's switch-on, if the
+    subject's records don't name it."""
+
     enforce_from: datetime | None
     """When holding was switched on, if it is."""
 
     @property
     def history(self) -> list[_record.Record]:
         """Its ``flagged`` records, the new one included."""
-        return [*self.earlier, *self.new_records]
+        return [*self.earlier, *([self.new_flag] if self.new_flag else [])]
 
     @property
     def new_records(self) -> list[_record.Record]:
-        """The record to append for the flag, if any."""
-        return [self.new_flag] if self.new_flag is not None else []
+        """The records to append: for the switch-on and for the flag, if
+        any."""
+        return [
+            record
+            for record in (self.new_switch_on, self.new_flag)
+            if record is not None
+        ]
 
     @property
     def held(self) -> bool:
@@ -312,11 +395,12 @@ class Judgement:
         shown = leave_out_held(
             raw_records, self.enforce_from, sessions_dir, projects_dir
         )
-        return [raw for raw in shown if raw.get('type') != 'flagged']
+        return [raw for raw in shown if raw.get('type') not in ('flagged', 'holding')]
 
-    def record_stopped_call(self, call: _record.Refused) -> _record.Record:
-        """The ``flagged`` record for a summary call stopped on the session."""
-        return record_stopped_call(
+    def record_stopped_call(self, call: _record.Refused) -> list[_record.Record]:
+        """The records to append for a summary call stopped on the session: the
+        ``holding`` record, if any, then the ``flagged`` record."""
+        stop = record_stopped_call(
             self.subject,
             self.session,
             self.flags,
@@ -324,6 +408,7 @@ class Judgement:
             call,
             audience=self.audience,
         )
+        return [*([self.new_switch_on] if self.new_switch_on else []), stop]
 
 
 def judge(
@@ -344,7 +429,8 @@ def judge(
         flags=flags,
         earlier=earlier,
         new_flag=update(subject, session, flags, earlier, audience),
-        enforce_from=find_enforce_from(),
+        new_switch_on=record_switch_on(subject, raw_records, audience),
+        enforce_from=find_enforce_from(raw_records),
     )
 
 

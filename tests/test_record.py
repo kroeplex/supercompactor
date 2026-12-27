@@ -178,6 +178,11 @@ def test_Record__a_flag() -> None:
             'by goes only',
             id='by',
         ),
+        pytest.param(
+            {'type': 'holding'},
+            'a holding record needs enforce_from',
+            id='holding',
+        ),
     ],
 )
 def test_Record__rejects_flag_fields_out_of_place(

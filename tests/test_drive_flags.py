@@ -12,6 +12,7 @@ from tests._claude_code import refusal
 from tests._claude_code import write_session
 from tests._claude_code import write_transcript
 from tests._drive import TURNS
+from tests._drive import Fixture
 from tests._drive import at
 from tests._drive import make_fixture
 from tests._drive import make_turn
@@ -27,6 +28,12 @@ FLAGGED = [*TURNS, {**refusal('r4'), 'timestamp': at(4)}, *make_turn(5)]
 def fixture_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
     """Holding switched on from before every stop in these tests."""
     monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:00:00Z')
+
+
+async def _read_flagged(fixture: Fixture) -> list[dict[str, object]]:
+    """The subject's ``flagged`` records."""
+    records = await fixture.store.records('alpha')
+    return [record for record in records if record['type'] == 'flagged']
 
 
 def _list_flags(records: Sequence[dict[str, object]]) -> list[tuple[object, object]]:
@@ -59,7 +66,8 @@ async def test_Driver__wake__records_a_flag_and_summarizes_nothing_while_it_hold
     await fixture.driver.wake(fixture.state)
     records = await fixture.store.records('alpha')
     assert _list_flags(records) == [('flagged', ['r4'])]
-    (record,) = records
+    record, holding = sorted(records, key=lambda record: str(record['type']))
+    assert holding['enforce_from'] == '2026-12-01T12:00:00Z'
     assert (record['topic'], record['session'], record['audience']) == (
         'flagged_local_1',
         'local_1',
@@ -75,7 +83,7 @@ async def test_Driver__wake__summarizes_only_what_follows_a_clear(
 ) -> None:
     fixture = await make_fixture(tmp_path, FLAGGED)
     await fixture.driver.wake(fixture.state)
-    (flag,) = await fixture.store.records('alpha')
+    (flag,) = await _read_flagged(fixture)
     await fixture.store.append(
         [make_clear(flag, datetime(2026, 12, 1, 12, 5, 30, tzinfo=UTC))]
     )
@@ -96,7 +104,7 @@ async def test_Driver__wake__a_new_refusal_after_a_clear_holds_again(
 ) -> None:
     fixture = await make_fixture(tmp_path, FLAGGED, cursor='a5')
     await fixture.driver.wake(fixture.state)
-    (flag,) = await fixture.store.records('alpha')
+    (flag,) = await _read_flagged(fixture)
     await fixture.store.append(
         [make_clear(flag, datetime(2026, 12, 1, 12, 5, 30, tzinfo=UTC))]
     )
@@ -129,7 +137,7 @@ async def test_Driver__wake__summarizes_a_new_session_while_the_old_one_is_held(
     fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
     await fixture.driver.wake(fixture.state)
     records = await fixture.store.records('alpha')
-    assert [record['type'] for record in records] == ['flagged', 'summary']
+    assert [record['type'] for record in records] == ['flagged', 'holding', 'summary']
     assert _list_flags(records) == [('flagged', ['r0'])]
 
 
@@ -195,7 +203,7 @@ async def test_Driver__wake__reads_a_rewound_session_from_its_clear(
 ) -> None:
     fixture = await make_fixture(tmp_path, FLAGGED)
     await fixture.driver.wake(fixture.state)
-    (flag,) = await fixture.store.records('alpha')
+    (flag,) = await _read_flagged(fixture)
     write_session(
         tmp_path / 'sessions',
         'account',
