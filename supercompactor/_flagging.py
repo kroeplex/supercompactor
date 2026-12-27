@@ -604,10 +604,12 @@ async def report(
     history: Sequence[_record.Record],
     enforce_from: datetime | None,
 ) -> None:
-    """Run ``command`` with :func:`describe`'s JSON on stdin, if ``flag`` adds
-    a stop that holds its session, logging a failure rather than raising it."""
-    if _adds_stop(flag, history) and is_held([*history, flag], enforce_from):
-        payload = json.dumps(describe(flag)).encode()
+    """Run ``command`` with :func:`describe`'s JSON on stdin, and ``held``,
+    whether the flag holds its session, if ``flag`` adds a stop, logging a
+    failure rather than raising it."""
+    if _adds_stop(flag, history):
+        held = is_held([*history, flag], enforce_from)
+        payload = json.dumps({**describe(flag), 'held': held}).encode()
         try:
             async with asyncio.timeout(_REPORT_SECONDS):
                 status, _, stderr = await _process.communicate(command, payload)
