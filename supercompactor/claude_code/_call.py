@@ -15,7 +15,9 @@ its environment, so a ``drive`` started from a Claude Code session, or a key
 meant for something else, doesn't change how it runs or authenticates.
 
 A call the model's safeguards stopped is reported as such, with none of its
-text, so ``drive`` never sends it again.
+text, so ``drive`` never sends it again. No error carries the result's text
+unless it's one of Claude Code's own temporary errors, since anything else in it
+may be the model's output.
 """
 
 import json
@@ -37,16 +39,17 @@ CONFIG_DIR_VARIABLE = 'SUPERCOMPACTOR_CLAUDE_CONFIG_DIR'
 """The variable naming the call's config directory, if not the default."""
 
 _ACCOUNT_PATTERN = re.compile(
-    r'rate.?limit|usage limit|quota|credit balance|overloaded|authenticat'
-    r'|unauthori[sz]ed|api key|/login|oauth|API Error: (401|403|429|50[0234]|529)\b'
-    r'|connection error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN'
-    r'|socket hang up|fetch failed',
-    re.IGNORECASE,
+    r'^\s*(?:API Error: (?:401|403|429|502|503|529)\b'
+    r'|API Error: (?:Connection error|.*\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND'
+    r'|EAI_AGAIN|socket hang up)\b)'
+    r'|Not logged in|Invalid API key|Credit balance is too low'
+    r'|Claude AI usage limit reached|OAuth token (?:has expired|revoked))',
+    re.MULTILINE,
 )
-"""What Claude Code's own error says when the failure is the account's or the
-service's, or a dropped connection: temporary, so every subject backs off
-together and retries. Only its error result, and its stderr when it printed
-nothing, are matched, never the model's output."""
+"""How Claude Code's own error starts, on one of its lines, when the failure is
+the account's or the service's, or a connection dropped: temporary, so every
+subject backs off together and retries. Anything else, such as a 500, a timeout
+or an unfamiliar message, isn't known to be temporary."""
 
 _DROPPED_VARIABLES = re.compile(r'CLAUDECODE|CLAUDE_CODE_.*|ANTHROPIC_.*')
 """Variables left out of Claude Code's environment."""
@@ -123,7 +126,7 @@ class _Envelope(pydantic.BaseModel):
     is_error: bool = False
     subtype: str | None = None
     stop_reason: str | None = None
-    safety_stops: int = 0
+    safety_stops: int | None = None
     result: str | None = None
     structured_output: dict[str, object] | None = None
     usage: _Usage | None = None
@@ -168,9 +171,7 @@ def _parse_output(envelope: _Envelope) -> dict[str, object]:
         try:
             parsed = json.loads(envelope.result)
         except ValueError as error:
-            raise ClaudeError(
-                f'the reply isn\'t JSON: {envelope.result[-_ERROR_CHARS:]}'
-            ) from error
+            raise ClaudeError('the reply isn\'t JSON') from error
         output = parsed if isinstance(parsed, dict) else None
     if output is None:
         raise ClaudeError('the reply holds no JSON object')
@@ -188,15 +189,18 @@ def to_reply(stdout: bytes) -> dict[str, object]:
     try:
         envelope = _Envelope.model_validate_json(stdout)
     except pydantic.ValidationError as error:
-        raise ClaudeError(f'claude printed no result: {_shorten(stdout)}') from error
-    if envelope.safety_stops > 0 or envelope.stop_reason == 'refusal':
+        raise ClaudeError(
+            f'claude printed no result ({len(stdout)} bytes of output)'
+        ) from error
+    if (envelope.safety_stops or 0) > 0 or envelope.stop_reason == 'refusal':
         raise ClaudeError(STOPPED_MESSAGE, stopped=True)
     if envelope.is_error:
         result = (envelope.result or '').strip()
+        account = _is_account(result)
         raise ClaudeError(
             f'claude failed ({envelope.subtype or 'error'})'
-            + (f': {result[-_ERROR_CHARS:]}' if result else ''),
-            account=_is_account(result),
+            + (f': {result[-_ERROR_CHARS:]}' if account else ''),
+            account=account,
         )
     usage = envelope.usage
     return {

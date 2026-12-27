@@ -277,10 +277,12 @@ class _Watch:
 
 def _read_driver_error(state_dir: Path) -> str | None:
     """Why drive stopped driving the subject, or else its last failure."""
-    stop = _wait.read_value(state_dir / _drive.STOP_NAME)
+    path = state_dir / _drive.STOP_NAME
+    stop = _wait.read_value(path)
     return (
-        f'stopped {stop}; remove {state_dir / _drive.STOP_NAME} to resume'
-        if stop is not None
+        f'stopped{f' {stop}' if stop else ''}; remove {path} to resume after its'
+        ' window'
+        if path.exists()
         else _wait.read_value(state_dir / _drive.ERROR_NAME)
     )
 

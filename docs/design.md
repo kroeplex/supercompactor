@@ -339,12 +339,21 @@ in a task of its own:
   ones included, by the same doubling, until a call succeeds; failures during
   a pause don't lengthen it.
 - **A call is retried only after a failure that's the account's,** which is
-  temporary. One the model's safeguards stopped, or that failed for any other
-  reason, is never sent again, since a stop could be hiding in it: the task
-  writes why and when to `STATE/driver-stopped`, with none of the window's
-  text, logs an error and ends, leaving the cursor where it was. No task drives
-  the directory until a person removes the file. `status` shows the file in
-  place of the error.
+  temporary: Claude Code's own error for a login, quota, rate limit,
+  overload, 502 or 503, or a connection that failed. A call the model's
+  safeguards stopped, one cut off before it finished, or one that failed for
+  any other reason, is never sent again, since a stop could be hiding in it.
+  `STATE/driver-calling` holds the end of the window a call is on, from before
+  the call until its batch is resolved, so a task that finds it after a crash
+  or a stop knows a call was cut off. The task writes why and when to
+  `STATE/driver-stopped`, moves the cursor past the window, logs an error and
+  ends. No task drives the directory until a person removes the file, and
+  none restarts it in that process even when the file couldn't be written.
+  `status` shows the file in place of the error. No error drive writes or logs
+  holds the call's output, which may be the model's.
+- **An invalid batch:** a call that completed with a batch that isn't valid,
+  such as a `last` outside the window or an unknown audience, skips its
+  window, writing the error to `STATE/driver-error`.
 - **Retirement:** each write, the lock file's included, first checks that the
   directory is still there, and a task whose directory has gone ends.
 

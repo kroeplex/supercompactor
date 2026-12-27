@@ -44,7 +44,12 @@ class CallError(Exception):
     """A call failed, or returned what isn't a valid batch."""
 
     def __init__(
-        self, message: str, *, account: bool = False, stopped: bool = False
+        self,
+        message: str,
+        *,
+        account: bool = False,
+        stopped: bool = False,
+        invalid: bool = False,
     ) -> None:
         super().__init__(message)
         self.account = account
@@ -53,6 +58,8 @@ class CallError(Exception):
         self.stopped = stopped
         """Whether the model's safeguards stopped the call, so it's never sent
         again."""
+        self.invalid = invalid
+        """Whether the call completed and returned a batch that isn't valid."""
 
 
 class ModelRecord(pydantic.BaseModel):
@@ -152,9 +159,10 @@ def make_command(template: Sequence[str], files: Files) -> list[str]:
     ]
 
 
-def _describe_failure(status: int, stdout: bytes, stderr: bytes) -> str:
-    output = (stderr.strip() or stdout.strip()).decode('utf-8', errors='replace')
-    tail = output[-_ERROR_CHARS:].strip()
+def _describe_failure(status: int, stderr: bytes) -> str:
+    """A failed call's error: its exit status and the end of its stderr, never
+    its stdout, which may hold the model's output."""
+    tail = stderr.decode('utf-8', errors='replace')[-_ERROR_CHARS:].strip()
     return f'the call exited {status}' + (f': {tail}' if tail else '')
 
 
@@ -192,7 +200,7 @@ async def call(command: Sequence[str], prompt: str, timeout: float) -> Reply:
         raise CallError('the model\'s safeguards stopped the call', stopped=True)
     if status != 0:
         raise CallError(
-            _describe_failure(status, stdout, stderr),
+            _describe_failure(status, stderr),
             account=status == ACCOUNT_STATUS,
         )
     return _parse_reply(stdout)

@@ -332,7 +332,7 @@ async def test_check_subject__driven_and_stopped(
     assert (status.state, status.error) == (
         'stopped',
         f'stopped 2026-12-01T12:00:00Z the call failed; remove'
-        f' {state_dir / 'driver-stopped'} to resume',
+        f' {state_dir / 'driver-stopped'} to resume after its window',
     )
 
 
