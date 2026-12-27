@@ -7,11 +7,15 @@ call's contract: ``{"records": [...], "usage": {...}}`` on stdout.
 
 It runs under a config directory of its own (``CLAUDE_CONFIG_DIR``), logged in
 once, so the user's instructions, settings, skills and connectors don't reach
-the call, and in an empty working directory, so no instruction file is found
-from it. Claude Code's and the Anthropic API's variables (``CLAUDECODE``,
-``CLAUDE_CODE_*``, ``ANTHROPIC_*``) are left out of its environment, so a
-``drive`` started from a Claude Code session, or a key meant for something
-else, doesn't change how it runs or authenticates.
+the call, with ``switchModelsOnFlag`` off, so a reply the model's safeguards
+stop isn't run again on another model, and in an empty working directory, so
+no instruction file is found from it. Claude Code's and the Anthropic API's
+variables (``CLAUDECODE``, ``CLAUDE_CODE_*``, ``ANTHROPIC_*``) are left out of
+its environment, so a ``drive`` started from a Claude Code session, or a key
+meant for something else, doesn't change how it runs or authenticates.
+
+A call the model's safeguards stopped is reported as such, with none of its
+text, so ``drive`` never sends it again.
 """
 
 import json
@@ -34,12 +38,15 @@ CONFIG_DIR_VARIABLE = 'SUPERCOMPACTOR_CLAUDE_CONFIG_DIR'
 
 _ACCOUNT_PATTERN = re.compile(
     r'rate.?limit|usage limit|quota|credit balance|overloaded|authenticat'
-    r'|unauthori[sz]ed|api key|/login|oauth|API Error: (401|403|429|529)\b',
+    r'|unauthori[sz]ed|api key|/login|oauth|API Error: (401|403|429|50[0234]|529)\b'
+    r'|connection error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN'
+    r'|socket hang up|fetch failed',
     re.IGNORECASE,
 )
-"""What Claude Code's own error says when the failure is the account's, or the
-service's, so every subject backs off together. Only its error result, and its
-stderr when it printed nothing, are matched, never the model's output."""
+"""What Claude Code's own error says when the failure is the account's or the
+service's, or a dropped connection: temporary, so every subject backs off
+together and retries. Only its error result, and its stderr when it printed
+nothing, are matched, never the model's output."""
 
 _DROPPED_VARIABLES = re.compile(r'CLAUDECODE|CLAUDE_CODE_.*|ANTHROPIC_.*')
 """Variables left out of Claude Code's environment."""
@@ -48,14 +55,24 @@ _ERROR_CHARS = 500
 """How much of a failure's output its error keeps, from the end."""
 
 
+_SETTINGS = json.dumps({'switchModelsOnFlag': False})
+"""Settings every call runs with, over its config directory's."""
+
+STOPPED_MESSAGE = 'the model\'s safeguards stopped the call'
+
+
 class ClaudeError(Exception):
     """Claude Code's call failed."""
 
-    def __init__(self, message: str, *, account: bool = False) -> None:
+    def __init__(
+        self, message: str, *, account: bool = False, stopped: bool = False
+    ) -> None:
         super().__init__(message)
         self.account = account
         """Whether the failure is the account's, such as authentication, quota
         or a rate limit."""
+        self.stopped = stopped
+        """Whether the model's safeguards stopped the call."""
 
 
 def _is_account(text: str) -> bool:
@@ -105,6 +122,8 @@ class _Envelope(pydantic.BaseModel):
 
     is_error: bool = False
     subtype: str | None = None
+    stop_reason: str | None = None
+    safety_stops: int = 0
     result: str | None = None
     structured_output: dict[str, object] | None = None
     usage: _Usage | None = None
@@ -128,6 +147,8 @@ def make_claude_command(options: ClaudeOptions, schema: str) -> list[str]:
         '--output-format',
         'json',
         '--no-session-persistence',
+        '--settings',
+        _SETTINGS,
     ]
 
 
@@ -161,12 +182,15 @@ def to_reply(stdout: bytes) -> dict[str, object]:
     the usage under the contract's names.
 
     Raises:
-        ClaudeError: The envelope is an error, or holds no output.
+        ClaudeError: The model's safeguards stopped the call, with none of its
+            text; or the envelope is an error, or holds no output.
     """
     try:
         envelope = _Envelope.model_validate_json(stdout)
     except pydantic.ValidationError as error:
         raise ClaudeError(f'claude printed no result: {_shorten(stdout)}') from error
+    if envelope.safety_stops > 0 or envelope.stop_reason == 'refusal':
+        raise ClaudeError(STOPPED_MESSAGE, stopped=True)
     if envelope.is_error:
         result = (envelope.result or '').strip()
         raise ClaudeError(

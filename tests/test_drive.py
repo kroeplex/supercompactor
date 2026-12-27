@@ -625,7 +625,7 @@ async def test_Driver__drive_subject__clears_the_error_once_it_succeeds(
     mocker: pytest_mock.MockerFixture, fixture: _Fixture
 ) -> None:
     fixture.reply(
-        {'status': 1, 'stderr': 'boom'},
+        {'status': _call.ACCOUNT_STATUS, 'stderr': 'overloaded'},
         {'output': {'records': [make_model_record(_at(3, 1))]}},
     )
     patch_botwatch(mocker, FakeRun(status=143))
@@ -644,17 +644,52 @@ async def test_Driver__drive_subject__reports_a_failure(tmp_path: Path) -> None:
     fixture = await _make_fixture(
         tmp_path, TURNS, backoff_seconds=3600, max_backoff_seconds=3600
     )
-    fixture.reply({'status': 1, 'stderr': 'boom\nfrom the model'})
+    fixture.reply({'status': _call.ACCOUNT_STATUS, 'stderr': 'boom\nrate limit'})
     task = asyncio.create_task(fixture.driver.drive_subject(fixture.state))
     await _wait_for(fixture.state / 'driver-error')
     error = (fixture.state / 'driver-error').read_text()
-    assert error.endswith(' the call exited 1: boom from the model\n')
+    assert error.endswith(' the call exited 75: boom rate limit\n')
     assert _drive.is_driving(fixture.state)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not _drive.is_driving(fixture.state)
     assert fixture.read_cursor() == 'a1'
+
+
+@pytest.mark.parametrize(
+    ('failure', 'reason'),
+    [
+        pytest.param(
+            {'status': _call.STOPPED_STATUS},
+            'the model\'s safeguards stopped the call on the window after a1',
+            id='stopped',
+        ),
+        pytest.param(
+            {'status': 1, 'stderr': 'boom'},
+            'the call on the window after a1 failed',
+            id='unknown',
+        ),
+    ],
+)
+async def test_Driver__drive_subject__stops_after_a_call_that_isn_t_temporary(
+    caplog: pytest.LogCaptureFixture,
+    mocker: pytest_mock.MockerFixture,
+    fixture: _Fixture,
+    failure: dict[str, object],
+    reason: str,
+) -> None:
+    fixture.reply(failure, {'output': {'records': [make_model_record(_at(3, 1))]}})
+    patch_botwatch(mocker, FakeRun(status=143))
+    await fixture.driver.drive_subject(fixture.state)
+    assert len(fixture.read_prompts()) == 1
+    assert fixture.read_cursor() == 'a1'
+    assert (fixture.state / _drive.STOP_NAME).read_text().endswith(f' {reason}\n')
+    assert (fixture.state / _drive.ERROR_NAME).exists()
+    assert not _drive.is_driving(fixture.state)
+    assert f'alpha: stopped: {reason}; remove ' in caplog.text
+    fixture.driver.rescan()
+    assert 'alpha: skipped: stopped: remove ' in caplog.text
 
 
 async def test_Driver__drive_subject__backs_off_every_subject_for_the_account(
@@ -811,7 +846,7 @@ async def test_Driver__drive_subject__logs_a_window_that_keeps_failing(
     mocker: pytest_mock.MockerFixture,
     fixture: _Fixture,
 ) -> None:
-    fixture.reply(*[{'status': 1, 'stderr': 'boom'}] * 5)
+    fixture.reply(*[{'status': _call.ACCOUNT_STATUS, 'stderr': 'overloaded'}] * 5)
     patch_botwatch(mocker, FakeRun(status=143))
     await fixture.driver.drive_subject(fixture.state)
     assert 'the window after a1 has failed 5 times in a row' in caplog.text

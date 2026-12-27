@@ -30,6 +30,9 @@ ACCOUNT_STATUS = 75
 """The exit status of a call that failed for the account's reasons, such as
 authentication, quota or a rate limit: ``EX_TEMPFAIL``."""
 
+STOPPED_STATUS = 77
+"""The exit status of a call the model's safeguards stopped: ``EX_NOPERM``."""
+
 INSTRUCTIONS = 'instructions.md'
 """The packaged instructions, holding the brief's Records and Rules."""
 
@@ -40,10 +43,16 @@ _ERROR_CHARS = 500
 class CallError(Exception):
     """A call failed, or returned what isn't a valid batch."""
 
-    def __init__(self, message: str, *, account: bool = False) -> None:
+    def __init__(
+        self, message: str, *, account: bool = False, stopped: bool = False
+    ) -> None:
         super().__init__(message)
         self.account = account
-        """Whether the failure is the account's, so every subject backs off."""
+        """Whether the failure is the account's or the service's, or a dropped
+        connection: temporary, so every subject backs off and retries."""
+        self.stopped = stopped
+        """Whether the model's safeguards stopped the call, so it's never sent
+        again."""
 
 
 class ModelRecord(pydantic.BaseModel):
@@ -179,6 +188,8 @@ async def call(command: Sequence[str], prompt: str, timeout: float) -> Reply:
             )
     except TimeoutError as error:
         raise CallError(f'the call timed out after {timeout:g}s') from error
+    if status == STOPPED_STATUS:
+        raise CallError('the model\'s safeguards stopped the call', stopped=True)
     if status != 0:
         raise CallError(
             _describe_failure(status, stdout, stderr),

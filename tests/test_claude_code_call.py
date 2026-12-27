@@ -94,6 +94,7 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         f' --system-prompt-file {options.instructions}'
         ' --json-schema \'{"type": "object"}\''
         ' --output-format json --no-session-persistence'
+        ' --settings \'{"switchModelsOnFlag": false}\''
     )
     assert not Path(run.pop('cwd')).exists()
     del run['pid']
@@ -194,6 +195,22 @@ async def test_run_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         pytest.param(
             _envelope(result='[]'), 0, '', 'no JSON object', False, id='array'
         ),
+        pytest.param(
+            '',
+            1,
+            'API Error: Connection error. ECONNRESET',
+            'Connection error',
+            True,
+            id='dropped-connection',
+        ),
+        pytest.param(
+            _envelope(is_error=True, result='API Error: 503 unavailable'),
+            1,
+            '',
+            'API Error: 503',
+            True,
+            id='unavailable',
+        ),
     ],
 )
 async def test_run_claude__fails(
@@ -236,6 +253,25 @@ async def test_main__call_stops_on_sigterm(tmp_path: Path) -> None:
     with pytest.raises(ProcessLookupError):
         os.kill(run['pid'], 0)
     assert not Path(run['cwd']).exists()
+
+
+@pytest.mark.parametrize(
+    'fields',
+    [
+        pytest.param({'safety_stops': 1}, id='safety-stops'),
+        pytest.param({'stop_reason': 'refusal'}, id='stop-reason'),
+        pytest.param({'safety_stops': 2, 'is_error': True}, id='error'),
+    ],
+)
+async def test_run_claude__stopped(tmp_path: Path, fields: dict[str, object]) -> None:
+    stdout = _envelope(result='The stopped text', structured_output=RECORDS, **fields)
+    claude = _write_claude(tmp_path, stdout)
+    with pytest.raises(claude_code.ClaudeError) as excinfo:
+        await claude_code.run_claude(_make_options(tmp_path, claude), b'The prompt')
+    assert (str(excinfo.value), excinfo.value.stopped) == (
+        'the model\'s safeguards stopped the call',
+        True,
+    )
 
 
 def test_to_reply__reads_the_result_text() -> None:
@@ -305,3 +341,16 @@ def test_main__call_fails(
         _run_call_command(mocker, tmp_path, claude)
     assert excinfo.value.code == status
     assert result in capsys.readouterr().err
+
+
+def test_main__call_stopped(
+    capsys: pytest.CaptureFixture[str],
+    mocker: pytest_mock.MockerFixture,
+    tmp_path: Path,
+) -> None:
+    stdout = _envelope(stop_reason='refusal', result='The stopped text')
+    claude = _write_claude(tmp_path, stdout)
+    with pytest.raises(SystemExit) as excinfo:
+        _run_call_command(mocker, tmp_path, claude)
+    assert excinfo.value.code == 77
+    assert 'The stopped text' not in capsys.readouterr().err

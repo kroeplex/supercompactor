@@ -338,6 +338,13 @@ in a task of its own:
   call that's the account's also pauses every call not yet started, queued
   ones included, by the same doubling, until a call succeeds; failures during
   a pause don't lengthen it.
+- **A call is retried only after a failure that's the account's,** which is
+  temporary. One the model's safeguards stopped, or that failed for any other
+  reason, is never sent again, since a stop could be hiding in it: the task
+  writes why and when to `STATE/driver-stopped`, with none of the window's
+  text, logs an error and ends, leaving the cursor where it was. No task drives
+  the directory until a person removes the file. `status` shows the file in
+  place of the error.
 - **Retirement:** each write, the lock file's included, first checks that the
   directory is still there, and a task whose directory has gone ends.
 
@@ -351,8 +358,9 @@ removed when it returns, so a command reads them during the call. It gets the
 prompt on stdin and prints `{"records": [...]}`, optionally with `usage`, of
 `input`, `cache_read`, `cache_write` and `output` tokens; other keys, there or
 in `usage`, are ignored. An exit other than 0, output that isn't that, or a
-run past `--call-timeout` (10 minutes by default) is a failure, and an exit of
-75 says it's the account's. The call runs in a process group of its own; one
+run past `--call-timeout` (10 minutes by default) is a failure, an exit of 75
+says it's the account's, and an exit of 77 that the model's safeguards stopped
+it. The call runs in a process group of its own; one
 that's ended, on a timeout or the driver's stop, gets `SIGTERM` with its group,
 then `SIGKILL` 5 seconds on, so its children end with it. At most
 `--concurrency` calls (4 by default) run at once, taken in the order tasks
@@ -365,12 +373,16 @@ system prompt and the schema's text as `--json-schema`, in an empty temporary
 working directory, under `CLAUDE_CONFIG_DIR` set to `--config-dir`, or
 `$SUPERCOMPACTOR_CLAUDE_CONFIG_DIR`, or `supercompactor/claude` in the user's
 config directory, without `CLAUDECODE`, `CLAUDE_CODE_*` or `ANTHROPIC_*` in
-its environment. It takes the output from the result envelope's
+its environment, and with `switchModelsOnFlag` off in `--settings`, so a
+stopped reply isn't run again on another model. A result envelope whose
+`safety_stops` is above 0, or whose `stop_reason` is `refusal`, exits 77
+with none of its text. Otherwise it takes the output from the result envelope's
 `structured_output`, or else its result text as JSON, and maps the envelope's
 usage onto the contract's. Any exit other than 0 is a failure. An error result,
 or the stderr of a failure that printed nothing, that names authentication,
 OAuth, a login, an API key, a quota, a usage or rate limit, a credit balance
-or an overload, or `API Error:` 401, 403, 429 or 529, exits 75; the model's
+or an overload, a dropped connection, or `API Error:` 401, 403, 429, 500, 502,
+503, 504 or 529, exits 75; the model's
 output is never matched. `SIGTERM` or `SIGINT` ends `claude` and removes the
 working directory before it exits.
 
@@ -416,7 +428,7 @@ batch, and nothing is appended.
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N]` | Print the condensed turns, then `next: --after ID`; a read cut short says so first. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
 | `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
-| `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's. |
+| `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's, and 77 for a call the model's safeguards stopped. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 
 The store comes from `--store` or `$SUPERCOMPACTOR_STORE`, and the states

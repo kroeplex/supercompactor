@@ -19,7 +19,11 @@ holds a ``driver.yaml``, each in a task of its own:
 A task holds an ``flock`` on ``STATE/driver`` while it runs, so one directory
 has one writer. A failure moves no cursor: the task writes it to
 ``STATE/driver-error`` and retries with exponential backoff, and a failure
-that's the account's backs off every task together. Every write checks first
+that's the account's backs off every task together. A call is retried only
+after such a temporary failure: one the model's safeguards stopped, or that
+failed for any other reason, is never sent again, since a stop could be hiding
+in it. The task writes ``STATE/driver-stopped`` and ends, and no task drives the
+directory until a person removes the file. Every write checks first
 that the directory is still there, so a retired subject is never recreated.
 """
 
@@ -58,6 +62,9 @@ LOCK_NAME = 'driver'
 
 ERROR_NAME = 'driver-error'
 """The last failure and its time, while the subject is failing."""
+
+STOP_NAME = 'driver-stopped'
+"""Why and when drive stopped driving the subject, until a person removes it."""
 
 USAGE_NAME = 'usage.jsonl'
 """A line per model call: its window, its records and its usage."""
@@ -282,6 +289,21 @@ def _write_error(state: Path, error: Exception) -> None:
     now = datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
     message = ' '.join(str(error).split()) or type(error).__name__
     _save(state, ERROR_NAME, f'{now} {message}')
+
+
+class _Stopped(Exception):
+    """Drive stopped driving a subject, until a person removes its stop file."""
+
+
+def _stop(state: Path, reason: str) -> None:
+    """Stop driving a subject, for ``reason``, which holds no window's text.
+
+    Raises:
+        _Stopped: Always.
+    """
+    now = datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+    _save(state, STOP_NAME, f'{now} {reason}')
+    raise _Stopped(reason)
 
 
 def _clear_error(state: Path) -> None:
@@ -676,7 +698,12 @@ class Driver:
 
     async def _wake_until_done(self, state: Path) -> None:
         """Wake until a wake succeeds, logging an error each time the same
-        window has failed another :data:`_REPEATED_FAILURES` times in a row."""
+        window has failed another :data:`_REPEATED_FAILURES` times in a row.
+
+        Raises:
+            _Stopped: A call failed for a reason not known to be temporary,
+                such as the model's safeguards stopping it.
+        """
         backoff = self._make_backoff()
         failures = 0
         failed_after: str | None = None
@@ -687,13 +714,24 @@ class Driver:
                 done = True
             except _FAILURES as error:
                 cursor = _wait.read_value(state / 'cursor')
+                window = f'the window after {cursor or 'no cursor'}'
+                if isinstance(error, _call.CallError) and not error.account:
+                    _write_error(state, error)
+                    _stop(
+                        state,
+                        (
+                            f'the model\'s safeguards stopped the call on {window}'
+                            if error.stopped
+                            else f'the call on {window} failed'
+                        ),
+                    )
                 failures = failures + 1 if failures and cursor == failed_after else 1
                 failed_after = cursor
                 if failures % _REPEATED_FAILURES == 0:
                     _LOGGER.error(
-                        '%s: the window after %s has failed %d times in a row',
+                        '%s: %s has failed %d times in a row',
                         state.name,
-                        cursor or 'no cursor',
+                        window,
                         failures,
                     )
                 await self._fail(state, error, backoff)
@@ -763,6 +801,13 @@ class Driver:
                     self._skip(state.name, f'its lock, {state / LOCK_NAME}, is held')
         except _Retired:
             _LOGGER.info('%s: stopped: its state directory is gone', state.name)
+        except _Stopped as stopped:
+            _LOGGER.error(
+                '%s: stopped: %s; remove %s to resume',
+                state.name,
+                stopped,
+                state / STOP_NAME,
+            )
 
     def _report_end(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and task.exception() is not None:
@@ -784,6 +829,8 @@ class Driver:
                 pass
             elif (state / SUMMARIZER_NAME).exists():
                 self._skip(subject, f'a session drives it ({state / SUMMARIZER_NAME})')
+            elif (state / STOP_NAME).exists():
+                self._skip(subject, f'stopped: remove {state / STOP_NAME} to resume')
             elif task is None or task.done():
                 task = asyncio.create_task(self.drive_subject(state), name=subject)
                 task.add_done_callback(self._report_end)
