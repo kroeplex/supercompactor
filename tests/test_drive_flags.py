@@ -69,7 +69,7 @@ async def test_Driver__wake__records_a_flag_and_summarizes_nothing_while_it_hold
     record, holding = sorted(records, key=lambda record: str(record['type']))
     assert holding['enforce_from'] == '2026-12-01T12:00:00Z'
     assert (record['topic'], record['session'], record['audience']) == (
-        'contaminated_local_1',
+        'contaminated_refusal_local_1',
         'local_1',
         'team',
     )
@@ -155,17 +155,41 @@ async def test_Driver__wake__runs_the_on_flag_command_once_per_new_stop(
         '-c',
         f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
     )
-    fixture = await make_fixture(tmp_path, FLAGGED, on_flag=command)
+    fixture = await make_fixture(
+        tmp_path, FLAGGED, hooks=_flagging.Hooks(on_flag=command)
+    )
     await fixture.driver.wake(fixture.state)
     await fixture.driver.wake(fixture.state)
     (line,) = out.read_text().splitlines()
     assert json.loads(line) == {
         'subject': 'alpha',
         'session': 'local_1',
-        'state': 'contaminated',
+        'state': 'flagged',
         'count': 1,
         'first': at(4),
         'last': at(4),
+        'held': True,
+    }
+
+
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__runs_the_on_contamination_command_with_the_reason(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / 'on-contamination.jsonl'
+    command = (
+        sys.executable,
+        '-c',
+        f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
+    )
+    fixture = await make_fixture(
+        tmp_path, FLAGGED, hooks=_flagging.Hooks(on_contamination=command)
+    )
+    await fixture.driver.wake(fixture.state)
+    (line,) = out.read_text().splitlines()
+    assert {key: json.loads(line)[key] for key in ('reason', 'state', 'held')} == {
+        'reason': 'refusal',
+        'state': 'contaminated',
         'held': True,
     }
 
@@ -179,7 +203,9 @@ async def test_Driver__wake__runs_the_on_flag_command_on_a_stop_while_holding_is
         '-c',
         f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
     )
-    fixture = await make_fixture(tmp_path, FLAGGED, on_flag=command)
+    fixture = await make_fixture(
+        tmp_path, FLAGGED, hooks=_flagging.Hooks(on_flag=command)
+    )
     await fixture.driver.wake(fixture.state)
     (line,) = out.read_text().splitlines()
     assert json.loads(line)['held'] is False

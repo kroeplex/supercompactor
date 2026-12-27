@@ -188,9 +188,8 @@ class Options:
     poll_seconds: float = 60
     """How often a wait checks that its config watches the current transcript."""
 
-    on_flag: tuple[str, ...] | None = None
-    """A command run on each new stop that holds a session, given the flag as
-    JSON on stdin: see :func:`supercompactor._flagging.describe`."""
+    hooks: _flagging.Hooks = _flagging.Hooks()
+    """Commands run on each new stop: see :class:`supercompactor._flagging.Hooks`."""
 
 
 @dataclass
@@ -713,10 +712,9 @@ class Driver:
         history: Sequence[_record.Record],
         judgement: _flagging.Judgement,
     ) -> None:
-        if self.options.on_flag is not None:
-            await _flagging.report(
-                self.options.on_flag, flag, history, judgement.enforce_from
-            )
+        await _flagging.report(
+            flag, history, judgement.enforce_from, self.options.hooks
+        )
 
     async def _commit(
         self, state: Path, records: Sequence[_record.Record], cursor: str | None

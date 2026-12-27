@@ -12,7 +12,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | --- | --- |
 | `time` | UTC, to the second, such as `2026-12-01T14:02:10Z`. `append` fills in now. |
 | `subject` | Letters, digits, `_` and `-`, up to 64; it names a directory. |
-| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `contaminated` or `holding`. A model writes any but `contaminated` and `holding`. A record stored as `flagged`, from before reasons, reads as `contaminated` with the reason `refusal`, its state `flagged` as `contaminated` and its `refusals` as `evidence`. |
+| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `contaminated` or `holding`. A model writes any but `contaminated` and `holding`. A record stored as `flagged`, from before reasons, reads as `contaminated` with the reason `refusal`, its state `flagged` as `contaminated`, its `refusals` as `evidence`, and its topic as the reason's. A version from before reasons skips a `contaminated` record, and so holds nothing back for it, so every reader of a store runs a version that knows them before any writer does. |
 | `topic` | A snake_case slug, up to 64. |
 | `title`, `text`, `audience` | Non-empty strings. |
 | `status` | Optional string. |
@@ -409,7 +409,7 @@ in a task of its own:
   directory is still there, and a task whose directory has gone ends.
 - **Flags:** the wait also wakes on a stopped reply. Each window reads the
   session's flag, and when its state or stops differ from the latest `contaminated`
-  record on the session's topic, `flagged_` and the session's ID in snake case,
+  record on the session's topic, `contaminated_`, the reason and the session's ID in snake case,
   appends one, its title and text fixed by its state, with no model call, in
   the config's first audience. A clear covers the stops it lists, so a new one
   flags the session again. A summary call the model's safeguards stopped is
@@ -417,11 +417,12 @@ in a task of its own:
   session, no call is made on it; once cleared, its windows are read from the
   clear on, a cursor a rewind undid included. The flag is judged after the
   window is read, so a stop written as it's read holds it. No call's prompt shows a record written during a hold, nor any
-  `contaminated` record. `--on-contamination COMMAND` (or `--on-flag`) runs once for each `contaminated` record that
+  `contaminated` record. `--on-contamination COMMAND` runs once for each `contaminated` record that
   adds a stop, held or not, given on stdin a JSON object of the subject, the
-  session, the state, the count, the first and last stop times, and `held`,
-  whether the flag holds the session, with none of the session's text; its
-  failure is logged. A session's first scan adds its stops in one record, so it
+  session, the reason, the state, the count, the first and last stop times, and `held`,
+  whether the mark holds the session, with none of the session's text; its
+  failure is logged. `--on-flag COMMAND` runs as it does, given the mark as
+  before reasons: no reason, and the state `flagged` for `contaminated`. A session's first scan adds its stops in one record, so it
   runs once for them all. A flag stays with its session: a subject moved
   to another session is summarized there.
 
@@ -505,11 +506,11 @@ batch, and nothing is appended.
 | `contamination clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing mark; without `--by`, only from a terminal. With `--since`, only if the mark's `since` is still that, as no stop has landed since. |
 | `contamination list [--subject S]… [--json]` | List each session's latest mark from the store alone, with its subject, reason, the reason's `label`, and its `evidence`. |
 | `flag list\|scan\|clear\|hold …` | The `contamination` commands by their earlier name. `flag list` shows only `refusal` marks, as `status` shows them: with the state `flagged` for `contaminated`, and no reason, label or evidence. |
-| `contamination scan --subject S --session SESSION [--audience A] [--on-contamination COMMAND]` | Record where a session's mark stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. A session not on this machine has nothing to record. |
+| `contamination scan --subject S --session SESSION [--audience A] [--on-contamination COMMAND] [--on-flag COMMAND]` | Record where a session's mark stands, and the switch-on, as drive does, with no model call: for a session that's paused, stopped or not summarized. A session not on this machine has nothing to record. |
 | `contamination hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing mark, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
-| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
+| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-contamination COMMAND] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
 | `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's, and 77 for a call the model's safeguards stopped. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 

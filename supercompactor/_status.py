@@ -200,7 +200,7 @@ def _to_flag(
     return Flag(
         state=record.state or 'contaminated',
         session=record.session or '',
-        reason=record.reason or _record.LEGACY_REASON,
+        reason=record.reason or _record.REFUSAL,
         evidence=record.evidence,
         first=times[0] if times else None,
         last=times[-1] if times else None,
@@ -469,15 +469,32 @@ def _format_time(time: datetime | None) -> str | None:
     return time.strftime(_TIME_FORMAT) if time else None
 
 
-def _to_legacy_state(state: str | None) -> str | None:
+def _name_legacy_state(state: str | None) -> str | None:
+    """A mark's state by its name from before reasons: ``flagged`` for
+    ``contaminated``."""
     return _record.LEGACY_TYPE if state == 'contaminated' else state
 
 
-def flag_to_json(flag: Flag) -> dict[str, object]:
-    """A mark as `status --json` and `flag list --json` show it, by the names
-    from before reasons: ``flagged`` for the ``contaminated`` state."""
+def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
+    """A mark as `contamination list --json` shows it, with its reason, the
+    reason's label and the evidence; or, ``legacy``, as `status --json` and `flag
+    list --json` show it, by the names from before reasons: no reason, label or
+    evidence, and ``flagged`` for the ``contaminated`` state."""
+
+    def name_state(state: str | None) -> str | None:
+        return _name_legacy_state(state) if legacy else state
+
+    named: dict[str, object] = (
+        {}
+        if legacy
+        else {
+            'reason': flag.reason,
+            'label': _flagging.name_reason(flag.reason),
+            'evidence': [evidence.model_dump() for evidence in flag.evidence],
+        }
+    )
     return {
-        'state': _to_legacy_state(flag.state),
+        'state': name_state(flag.state),
         'session': flag.session,
         'first': flag.first,
         'last': flag.last,
@@ -492,38 +509,20 @@ def flag_to_json(flag: Flag) -> dict[str, object]:
         'history': [
             {
                 'time': _format_time(record.time),
-                'state': _to_legacy_state(record.state),
+                'state': name_state(record.state),
                 'by': record.by,
             }
             for record in flag.history
         ],
-    }
-
-
-def contamination_to_json(flag: Flag) -> dict[str, object]:
-    """A mark as `contamination list --json` shows it: as :func:`flag_to_json`,
-    with the ``contaminated`` state, and the reason, its label and the
-    evidence."""
-    legacy = flag_to_json(flag)
-    history = legacy['history']
-    assert isinstance(history, list)
-    return {
-        **legacy,
-        'state': flag.state,
-        'history': [
-            {**entry, 'state': record.state}
-            for entry, record in zip(history, flag.history, strict=True)
-        ],
-        'reason': flag.reason,
-        'label': _flagging.label(flag.reason),
-        'evidence': [evidence.model_dump() for evidence in flag.evidence],
+        **named,
     }
 
 
 def _describe_flags(status: SubjectStatus) -> list[str]:
     """A note on each flag that stands."""
     return [
-        f'flagged ({flag.state}{', held' if flag.held else ''}): session'
+        f'flagged ({_name_legacy_state(flag.state)}{', held' if flag.held else ''}):'
+        ' session'
         f' {flag.session}, {flag.count} stopped, the first at {flag.first}'
         for flag in status.flags
         if flag.state in _record.STANDING_STATES
@@ -549,7 +548,7 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'error': status.error,
             'open_step': status.open_step,
             'waits_on': list(status.waits_on),
-            'flags': [flag_to_json(flag) for flag in status.flags],
+            'flags': [mark_to_json(flag, legacy=True) for flag in status.flags],
         }
         for status in statuses
     ]

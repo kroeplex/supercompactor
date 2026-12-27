@@ -22,7 +22,6 @@ import dataclasses
 import json
 import logging
 import os
-import re
 from . import _process
 from . import _record
 from . import claude_code
@@ -37,18 +36,13 @@ _LOGGER = logging.getLogger(__name__)
 
 ENFORCE_VARIABLE = 'SUPERCOMPACTOR_ENFORCE_FLAGS_FROM'
 
-_PREFIX = 'contaminated'
-"""The start of the topic each session's ``contaminated`` records go on."""
-
-_TOPIC_MAX = 64
-
 _TITLE = 'Stopped by the model\'s safeguards'
 
-_LABELS = {_record.LEGACY_REASON: _TITLE}
+_LABELS = {_record.REFUSAL: _TITLE}
 """Each reason's label, as a person reads it."""
 
 
-def label(reason: str) -> str:
+def name_reason(reason: str) -> str:
     """A reason's label, as a person reads it: the reason itself, if it has
     none."""
     return _LABELS.get(reason, reason)
@@ -167,13 +161,6 @@ def record_switch_on(
     )
 
 
-def name_topic(session: str) -> str:
-    """The topic a session's ``contaminated`` records go on: ``contaminated_`` and the
-    session's ID in snake case."""
-    words = re.findall(r'[a-z0-9]+', session.lower())
-    return '_'.join([_PREFIX, *words])[:_TOPIC_MAX].rstrip('_')
-
-
 def _parse_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
     """The ``contaminated`` records, in the order they happened."""
     parsed = (_record.parse_stored(raw) for raw in raw_records)
@@ -195,6 +182,9 @@ def read_history(
     raw_records: Iterable[dict[str, object]], session: str
 ) -> list[_record.Record]:
     """A session's ``contaminated`` records, in the order they happened."""
+    # FIXME: every record is of ``refusal`` so far, so a session's are one mark's.
+    # Once another reason writes records, key a mark's history, and everything
+    # that reads one, by session and reason.
     return [flag for flag in _parse_flags(raw_records) if flag.session == session]
 
 
@@ -252,12 +242,12 @@ def make_record(
         time=datetime.now(UTC),
         subject=subject,
         type='contaminated',
-        topic=name_topic(session),
+        topic=_record.name_topic(session, _record.REFUSAL),
         title=_TITLE,
         text=_TEXTS[state],
         audience=audience,
         session=session,
-        reason=_record.LEGACY_REASON,
+        reason=_record.REFUSAL,
         state=state,
         evidence=tuple(refusals),
         by=by,
@@ -589,15 +579,23 @@ def leave_out_held(
     ]
 
 
-def describe(flag: _record.Record) -> dict[str, object]:
-    """What an ``on_flag`` command is given: the subject, the session, the
-    state, and how many stops there are and when the first and latest were,
-    with none of the session's text."""
+def describe(flag: _record.Record, *, legacy: bool = False) -> dict[str, object]:
+    """What an ``on_contamination`` command is given: the subject, the session,
+    the reason, the state, and how many stops there are and when the first and
+    latest were, with none of the session's text. For an ``on_flag`` command,
+    ``legacy``, it's as before reasons: no reason, and ``flagged`` for the
+    ``contaminated`` state."""
     times = sort_stop_times(flag.evidence)
+    state: str | None = flag.state
+    named: dict[str, object] = {'reason': flag.reason}
+    if legacy:
+        state = _record.LEGACY_TYPE if state == 'contaminated' else state
+        named = {}
     return {
         'subject': flag.subject,
         'session': flag.session,
-        'state': flag.state,
+        **named,
+        'state': state,
         'count': len(times),
         'first': times[0] if times else None,
         'last': times[-1] if times else None,
@@ -612,33 +610,52 @@ def _adds_stop(flag: _record.Record, history: Sequence[_record.Record]) -> bool:
 
 
 _REPORT_SECONDS = 60
-"""How long an ``on_flag`` command can run."""
+"""How long an ``on_flag`` or ``on_contamination`` command can run."""
+
+
+async def _run_report(command: Sequence[str], subject: str, payload: bytes) -> None:
+    """Run ``command`` with ``payload`` on stdin, logging a failure rather than
+    raising it."""
+    try:
+        async with asyncio.timeout(_REPORT_SECONDS):
+            status, _, stderr = await _process.communicate(command, payload)
+        if status != 0:
+            _LOGGER.error(
+                '%s: the on-contamination command exited %d: %s',
+                subject,
+                status,
+                stderr.decode('utf-8', errors='replace').strip()[-300:],
+            )
+    except (OSError, TimeoutError) as error:
+        _LOGGER.error('%s: the on-contamination command failed: %s', subject, error)
+
+
+@dataclasses.dataclass(frozen=True)
+class Hooks:
+    """The commands :func:`report` runs on a new stop."""
+
+    on_contamination: tuple[str, ...] | None = None
+    """Given :func:`describe`'s JSON on stdin."""
+
+    on_flag: tuple[str, ...] | None = None
+    """Given it as before reasons."""
 
 
 async def report(
-    command: Sequence[str],
     flag: _record.Record,
     history: Sequence[_record.Record],
     enforce_from: datetime | None,
+    hooks: Hooks,
 ) -> None:
-    """Run ``command`` with :func:`describe`'s JSON on stdin, and ``held``,
-    whether the flag holds its session, if ``flag`` adds a stop, logging a
-    failure rather than raising it."""
+    """Run each of ``hooks`` with :func:`describe`'s JSON on stdin, as before
+    reasons for ``on_flag``, and ``held``, whether the mark holds its session, if
+    ``flag`` adds a stop, logging a failure rather than raising it."""
     # FIXME: drive commits the flag before calling this, so a cancellation in
     # between loses the notice for good, since a restart finds the stop already
     # recorded. Run it inside the coroutine drive's `_finish` shields.
     if _adds_stop(flag, history):
         held = is_held([*history, flag], enforce_from)
-        payload = json.dumps({**describe(flag), 'held': held}).encode()
-        try:
-            async with asyncio.timeout(_REPORT_SECONDS):
-                status, _, stderr = await _process.communicate(command, payload)
-            if status != 0:
-                _LOGGER.error(
-                    '%s: the on-flag command exited %d: %s',
-                    flag.subject,
-                    status,
-                    stderr.decode('utf-8', errors='replace').strip()[-300:],
-                )
-        except (OSError, TimeoutError) as error:
-            _LOGGER.error('%s: the on-flag command failed: %s', flag.subject, error)
+        for command, legacy in ((hooks.on_contamination, False), (hooks.on_flag, True)):
+            if command is not None:
+                payload = {**describe(flag, legacy=legacy), 'held': held}
+                await _run_report(command, flag.subject, json.dumps(payload).encode())

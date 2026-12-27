@@ -2,6 +2,7 @@
 
 import pydantic
 import pydantic_core
+import re
 import typing
 from collections.abc import Iterable
 from datetime import UTC
@@ -36,11 +37,13 @@ records when holding contaminated sessions was switched on."""
 
 LEGACY_TYPE = 'flagged'
 """The type ``contaminated`` records had before reasons, which
-:func:`parse_stored` reads as a ``contaminated`` record of ``LEGACY_REASON``."""
+:func:`parse_stored` reads as a ``contaminated`` record of ``REFUSAL``."""
 
-LEGACY_REASON = 'refusal'
-"""The reason of a record stored as ``flagged``: replies the model's safeguards
-stopped."""
+REFUSAL = 'refusal'
+"""The reason for replies the model's safeguards stopped, and of a record stored
+as ``flagged``."""
+
+_TOPIC_MAX = 64
 
 STANDING_STATES: frozenset[str] = frozenset({'contaminated', 'looks_clean'})
 """The ``contaminated`` record states that only a person ends."""
@@ -212,7 +215,7 @@ class Record(pydantic.BaseModel):
     """On a ``contaminated`` record, the session it's about."""
 
     reason: _Slug | None = None
-    """On a ``contaminated`` record, the configured reason it's for."""
+    """On a ``contaminated`` record, the reason it's for, such as ``refusal``."""
 
     state: ContaminationState | None = None
     """On a ``contaminated`` record, the mark's state."""
@@ -269,6 +272,13 @@ class Record(pydantic.BaseModel):
         return self.model_dump_json(exclude_defaults=True)
 
 
+def name_topic(session: str, reason: str) -> str:
+    """The topic a session's ``contaminated`` records of ``reason`` go on:
+    ``contaminated_``, the reason, and the session's ID, in snake case."""
+    words = re.findall(r'[a-z0-9]+', f'{reason} {session}'.lower())
+    return '_'.join(['contaminated', *words])[:_TOPIC_MAX].rstrip('_')
+
+
 def _describe_error(detail: pydantic_core.ErrorDetails) -> str:
     location = '.'.join(str(part) for part in detail['loc']) or 'record'
     return f'{location}: {detail['msg']}'
@@ -284,27 +294,18 @@ def describe_errors(error: pydantic.ValidationError) -> str:
 
 def _read_legacy(raw: dict[str, object]) -> dict[str, object]:
     """A record stored as ``flagged``, as the ``contaminated`` record of
-    ``LEGACY_REASON`` it is; any other record as it is."""
-    legacy = raw.get('type') == LEGACY_TYPE
-    topic = raw.get('topic')
-    return (
-        {
-            **{key: value for key, value in raw.items() if key != 'refusals'},
-            'type': 'contaminated',
-            'reason': LEGACY_REASON,
-            'state': (
-                'contaminated' if raw.get('state') == LEGACY_TYPE else raw.get('state')
-            ),
-            'evidence': raw.get('refusals', ()),
-            'topic': (
-                f'contaminated_{topic.removeprefix(f'{LEGACY_TYPE}_')}'[:64].rstrip('_')
-                if isinstance(topic, str)
-                else topic
-            ),
-        }
-        if legacy
-        else raw
-    )
+    ``REFUSAL`` it is, on its topic; any other record as it is."""
+    read = raw
+    if raw.get('type') == LEGACY_TYPE:
+        read = {key: value for key, value in raw.items() if key != 'refusals'}
+        read['type'] = 'contaminated'
+        read['reason'] = REFUSAL
+        read['evidence'] = raw.get('refusals', ())
+        if raw.get('state') == LEGACY_TYPE:
+            read['state'] = 'contaminated'
+        if isinstance(session := raw.get('session'), str):
+            read['topic'] = name_topic(session, REFUSAL)
+    return read
 
 
 def parse_stored(raw: dict[str, object]) -> Record | None:

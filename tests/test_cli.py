@@ -450,6 +450,79 @@ def test_main__flag_list(run: Run, store_dir: Path) -> None:
     )
 
 
+def test_main__flag_list__keeps_its_fields(run: Run, store_dir: Path) -> None:
+    asyncio.run(_flag(store_dir, 'contaminated'))
+    (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
+    assert list(flag) == [
+        'subject',
+        'state',
+        'session',
+        'first',
+        'last',
+        'count',
+        'since',
+        'held',
+        'transcripts',
+        'holds',
+        'history',
+    ]
+    assert list(flag['history'][0]) == ['time', 'state', 'by']
+
+
+_LEGACY_FLAG = {
+    'time': '2026-12-01T12:00:00Z',
+    'subject': 'alpha',
+    'type': 'flagged',
+    'topic': 'flagged_local_1',
+    'title': 'Stopped by the model\'s safeguards',
+    'text': 'A reply was stopped.',
+    'audience': 'team',
+    'session': 'local_1',
+    'state': 'flagged',
+    'refusals': [{'message': 'r1', 'time': '2026-12-01T12:00:00Z', 'transcript': 'a'}],
+}
+
+
+def test_main__flag_clear__clears_a_mark_stored_as_flagged(
+    run: Run, store_dir: Path
+) -> None:
+    asyncio.run(GitStore.init(store_dir))
+    (store_dir / 'alpha').mkdir()
+    (store_dir / 'alpha' / 'log.jsonl').write_text(f'{json.dumps(_LEGACY_FLAG)}\n')
+    for args in (
+        ('add', '-f', 'alpha'),
+        ('-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'),
+    ):
+        subprocess.run(['git', '-C', str(store_dir), *args], check=True)
+    run(
+        'flag',
+        'clear',
+        '--store',
+        str(store_dir),
+        '--subject',
+        'alpha',
+        '--session',
+        'local_1',
+        '--by',
+        'karl',
+    )
+    (mark,) = json.loads(
+        run('contamination', 'list', '--store', str(store_dir), '--json')
+    )
+    assert (mark['state'], [entry['state'] for entry in mark['history']]) == (
+        'cleared',
+        ['contaminated', 'cleared'],
+    )
+    stored = [
+        json.loads(line)
+        for line in (store_dir / 'alpha' / 'log.jsonl').read_text().splitlines()
+    ]
+    assert [(record['type'], record['topic']) for record in stored] == [
+        ('flagged', 'flagged_local_1'),
+        ('contaminated', 'contaminated_refusal_local_1'),
+    ]
+
+
 def test_main__contamination_list(run: Run, store_dir: Path) -> None:
     asyncio.run(_flag(store_dir, 'contaminated'))
     (mark,) = json.loads(

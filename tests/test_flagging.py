@@ -28,8 +28,11 @@ def _flag(
 
 
 def test_name_topic() -> None:
-    assert _flagging.name_topic('local_9cB-1') == 'contaminated_local_9cb_1'
-    assert len(_flagging.name_topic('x' * 100)) == 64
+    assert (
+        _record.name_topic('local_9cB-1', 'refusal')
+        == 'contaminated_refusal_local_9cb_1'
+    )
+    assert len(_record.name_topic('x' * 100, 'refusal')) == 64
 
 
 _LOOKS_CLEAN = claude_code.Flags(

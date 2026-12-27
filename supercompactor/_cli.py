@@ -116,12 +116,11 @@ async def _list_flags(args: argparse.Namespace) -> None:
     """List each session's latest mark: under ``flag``, the earlier name, only
     those of the reason from before reasons, as they were shown then."""
     store = _get_store(args)
-    to_json = _status.flag_to_json if args.legacy else _status.contamination_to_json
     listed = [
-        {'subject': subject, **to_json(flag)}
+        {'subject': subject, **_status.mark_to_json(flag, legacy=args.legacy)}
         for subject in args.subject or await store.subjects()
         for flag in _status.read_flags(await store.records(subject))
-        if not args.legacy or flag.reason == _record.LEGACY_REASON
+        if not args.legacy or flag.reason == _record.REFUSAL
     ]
     if args.json:
         print(json.dumps(listed, indent=2))
@@ -164,6 +163,15 @@ async def _decide_flag(args: argparse.Namespace) -> None:
     print(await store.append([*([switch_on] if switch_on else []), decision]))
 
 
+def _to_hooks(args: argparse.Namespace) -> _flagging.Hooks:
+    return _flagging.Hooks(
+        on_contamination=(
+            tuple(args.on_contamination) if args.on_contamination is not None else None
+        ),
+        on_flag=tuple(args.on_flag) if args.on_flag is not None else None,
+    )
+
+
 async def _scan_flag(args: argparse.Namespace) -> None:
     """Record where a session's flag stands, with no model call, as drive does
     for a session it summarizes. A session not on this machine has nothing here
@@ -184,9 +192,12 @@ async def _scan_flag(args: argparse.Namespace) -> None:
     )
     if judgement.new_records:
         print(await store.append(judgement.new_records))
-    if judgement.new_flag is not None and args.on_flag is not None:
+    if judgement.new_flag is not None:
         await _flagging.report(
-            args.on_flag, judgement.new_flag, judgement.earlier, judgement.enforce_from
+            judgement.new_flag,
+            judgement.earlier,
+            judgement.enforce_from,
+            _to_hooks(args),
         )
 
 
@@ -366,7 +377,7 @@ async def _drive_command(args: argparse.Namespace) -> None:
         call_timeout=args.call_timeout.total_seconds(),
         rescan_seconds=args.rescan.total_seconds(),
         botwatch=args.botwatch,
-        on_flag=tuple(args.on_flag) if args.on_flag is not None else None,
+        hooks=_to_hooks(args),
         sessions_dir=args.sessions_dir,
         projects_dir=args.projects_dir,
     )
@@ -540,14 +551,19 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
     _add_states_argument(parser)
     parser.add_argument(
         '--on-contamination',
-        '--on-flag',
-        dest='on_flag',
         type=_parse_call,
         metavar='COMMAND',
         help='a command to run on each new stop, held or not, split as --call'
-        ' is, given on stdin a JSON object with the subject, session, state,'
-        ' count, first and last stop times, and whether the flag holds the'
-        ' session, and none of the session\'s text',
+        ' is, given on stdin a JSON object with the subject, session, reason,'
+        ' state, count, first and last stop times, and whether the mark holds'
+        ' the session, and none of the session\'s text',
+    )
+    parser.add_argument(
+        '--on-flag',
+        type=_parse_call,
+        metavar='COMMAND',
+        help='as --on-contamination, given the mark as before reasons: no reason,'
+        ' and the state `flagged` for `contaminated`',
     )
     parser.add_argument(
         '--call',
@@ -772,8 +788,12 @@ def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
     )
     scan.add_argument(
         '--on-contamination',
+        type=_parse_call,
+        metavar='COMMAND',
+        help='a command to run on a new stop, as drive\'s --on-contamination runs',
+    )
+    scan.add_argument(
         '--on-flag',
-        dest='on_flag',
         type=_parse_call,
         metavar='COMMAND',
         help='a command to run on a new stop, as drive\'s --on-flag runs',

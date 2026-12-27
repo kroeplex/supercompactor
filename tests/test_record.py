@@ -229,4 +229,10 @@ def test_parse_stored__reads_a_flagged_record_as_contaminated() -> None:
         record.state,
         record.topic,
         [evidence.message for evidence in record.evidence],
-    ) == ('contaminated', 'refusal', 'contaminated', 'contaminated_local_1', ['r1'])
+    ) == (
+        'contaminated',
+        'refusal',
+        'contaminated',
+        'contaminated_refusal_local_1',
+        ['r1'],
+    )
