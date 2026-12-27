@@ -68,6 +68,7 @@ async def test_Driver__wake(fixture: Fixture) -> None:
             'last': 'a3',
             'after': 'a1',
             'end': 'a3',
+            'session': 'local_1',
         },
     }
     assert fixture.read_cursor() == 'a3'
@@ -139,6 +140,7 @@ async def test_Driver__wake__reads_the_recent_past_without_a_cursor_it_finds(
         'last': 'a1',
         **({'after': cursor} if cursor else {}),
         'end': 'a3',
+        'session': 'local_1',
     }
     assert fixture.read_cursor() == 'a3'
     assert (fixture.state / 'start').read_text() == f'{at(1)}\n'
@@ -175,6 +177,7 @@ async def test_Driver__wake__catches_up_a_window_at_a_time(tmp_path: Path) -> No
         'last': 'a2',
         'after': 'a1',
         'end': 'a2',
+        'session': 'local_1',
     }
     assert 'backfill' not in live and 'as_of' not in live
     assert fixture.read_cursor() == 'a4'
@@ -433,6 +436,7 @@ async def test_Driver__handle_window__sources_a_record_from_its_own_transcript(
         'last': 'a1',
         'after': 'p1',
         'end': 'a3',
+        'session': 'local_1',
     }
     source = second['source']
     assert isinstance(source, dict) and source['first'] == 'p2'
@@ -805,6 +809,14 @@ def test_make_watch_config() -> None:
         '/t/b.jsonl',
         '2s',
     )
-    turn_end = {'type': 'assistant', 'message.stop_reason': 'end_turn'}
-    assert source['include'] == [{**turn_end, 'isSidechain': False}]
+    assert source['include'] == [
+        *(
+            {'type': 'assistant', 'message.stop_reason': reason, 'isSidechain': False}
+            for reason in ('end_turn', 'refusal')
+        ),
+        *(
+            {'type': 'system', 'subtype': subtype, 'isSidechain': False}
+            for subtype in ('model_refusal_fallback', 'model_refusal_no_fallback')
+        ),
+    ]
     assert source['fields'] == ['uuid', 'timestamp']

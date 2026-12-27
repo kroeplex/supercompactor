@@ -9,6 +9,11 @@ shows as a prompt; other attachments are dropped. It also tells whether what
 follows a message is routine, for a summarizer's wait to sleep through, and
 how large a session's context has grown. The format isn't a documented
 contract, so what this reads is kept to a few fields.
+
+Rewinding a session starts a new transcript, a copy of the old one up to the
+point rewound to, and keeps the old one as a prior transcript. The messages of
+a transcript after the last one a later transcript copies were undone, so
+every read here skips them.
 """
 
 import json
@@ -182,17 +187,62 @@ def parse_line(raw: str) -> dict[str, object]:
     return entry if isinstance(entry, dict) else {}
 
 
-def _read_entries(transcript: Path) -> Iterator[dict[str, object]]:
-    with open(transcript, encoding='utf-8', errors='replace') as file:
-        for raw in file:
-            yield parse_line(raw)
+def _list_line_uuids(lines: Sequence[str]) -> list[str | None]:
+    """Each transcript line's message ID, or None for a line without one."""
+    uuids = (parse_line(line).get('uuid') for line in lines)
+    return [uuid if isinstance(uuid, str) else None for uuid in uuids]
 
 
-def _read_all(transcripts: Sequence[Path]) -> Iterator[tuple[str, dict[str, object]]]:
-    """Each transcript's ID with each of its entries, in order."""
-    for transcript in transcripts:
-        for entry in _read_entries(transcript):
-            yield transcript.stem, entry
+def find_live_ends(uuids: Sequence[Sequence[str | None]]) -> list[str | None]:
+    """For each transcript's message IDs, oldest transcript first, the last
+    message that a later transcript copies, after which a rewind undid the
+    rest; None if no later transcript copies any, so none were undone."""
+    later: set[str] = set()
+    ends: list[str | None] = []
+    for transcript in reversed(uuids):
+        copied = (uuid for uuid in reversed(transcript) if uuid in later)
+        ends.append(next(copied, None))
+        later.update(uuid for uuid in transcript if uuid is not None)
+    return ends[::-1]
+
+
+def _cut_undone(
+    lines: list[str], uuids: list[str | None], end: str | None
+) -> list[str]:
+    """A transcript's lines up to and including message ``end``'s, or all of
+    them if it's None."""
+    return lines[: uuids.index(end) + 1] if end is not None else lines
+
+
+def _split_live(texts: Sequence[str]) -> list[list[str]]:
+    """Each transcript text's lines that no rewind undid. A single transcript
+    has nothing to be undone by, and isn't parsed."""
+    lines = [text.split('\n') for text in texts]
+    uuids = [_list_line_uuids(each) for each in lines] if len(lines) > 1 else []
+    ends = find_live_ends(uuids) if uuids else [None] * len(lines)
+    return [
+        _cut_undone(each, uuids[i] if uuids else [], end)
+        for i, (each, end) in enumerate(zip(lines, ends, strict=True))
+    ]
+
+
+def _read_texts(transcripts: Sequence[Path]) -> list[str]:
+    return [
+        transcript.read_text(encoding='utf-8', errors='replace')
+        for transcript in transcripts
+    ]
+
+
+def read_live_entries(
+    transcripts: Sequence[Path],
+) -> Iterator[tuple[str, dict[str, object]]]:
+    """Each transcript's ID with each of its entries that no rewind undid, in
+    order."""
+    for transcript, lines in zip(
+        transcripts, _split_live(_read_texts(transcripts)), strict=True
+    ):
+        for line in lines:
+            yield transcript.stem, parse_line(line)
 
 
 def _read_after(
@@ -209,7 +259,7 @@ def _read_after(
     """
     seen: set[str] = set()
     started = after is None
-    for transcript, entry in _read_all(transcripts):
+    for transcript, entry in read_live_entries(transcripts):
         uuid = entry.get('uuid')
         first_copy = isinstance(uuid, str) and uuid not in seen
         yield transcript, entry, first_copy and started
@@ -240,6 +290,30 @@ def _is_in_range(
     timestamp = _parse_timestamp(entry.get('timestamp'))
     return timestamp is None or (
         (since is None or timestamp >= since) and (until is None or timestamp < until)
+    )
+
+
+REFUSAL_SUBTYPES = ('model_refusal_fallback', 'model_refusal_no_fallback')
+"""The ``system`` entries Claude Code writes for a stopped reply, re-run on
+another model or not."""
+
+
+def is_refusal(entry: dict[str, object]) -> bool:
+    """Whether an entry records a reply the model's safeguards stopped: a reply
+    whose stop reason is ``refusal``, an API error or not, or a ``system`` entry whose subtype
+    starts with ``model_refusal``, as when the reply was re-run on another
+    model, which leaves the stopped text in the context. A subagent's entry
+    counts as the session's."""
+    message = entry.get('message')
+    subtype = entry.get('subtype')
+    return (
+        entry.get('type') == 'assistant'
+        and isinstance(message, dict)
+        and message.get('stop_reason') == 'refusal'
+    ) or (
+        entry.get('type') == 'system'
+        and isinstance(subtype, str)
+        and subtype.startswith('model_refusal')
     )
 
 
@@ -545,9 +619,8 @@ def read_times(transcripts: Sequence[Path], after: str | None = None) -> Times:
     parsing only the lines that could be a turn end or the message.
     """
     turn_ends = _TurnEnds(after)
-    for transcript in transcripts:
-        text = transcript.read_text(encoding='utf-8', errors='replace')
-        for line in text.split('\n'):
+    for lines in _split_live(_read_texts(transcripts)):
+        for line in lines:
             is_after = after is not None and not turn_ends.found and after in line
             if 'end_turn' in line or is_after:
                 turn_ends.add(parse_line(line))

@@ -4,7 +4,8 @@ The latest record on a topic wins, by when what it describes happened (its
 ``as_of``, or else its ``time``), so a backfilled record about the past doesn't
 override a newer one. A topic whose latest record is ``needs_user`` needs the
 user until a later record on it says otherwise, and one whose latest record is
-``topic_dormant`` is parked until another arrives. A topic whose latest record
+``topic_dormant`` is parked until another arrives. A ``flagged`` topic needs
+the user while its flag stands, and is dormant once it ends. A topic whose latest record
 is backfilled is history: it's listed apart, not as current.
 
 A view limited to some audiences shows a topic only while its latest record is
@@ -28,6 +29,19 @@ _STATES: dict[str, TopicState] = {
     'topic_dormant': 'dormant',
 }
 """A topic's state by its latest record's type; any other type leaves it open."""
+
+
+def _judge_topic(record: _record.Record) -> TopicState:
+    """A topic's state by its latest record: a standing flag needs the user,
+    and an ended one is dormant."""
+    if record.type == 'flagged':
+        state: TopicState = (
+            'needs_user' if record.state in _record.STANDING_FLAGS else 'dormant'
+        )
+    else:
+        state = _STATES.get(record.type, 'open')
+    return state
+
 
 _HEADINGS: dict[TopicState, str] = {
     'needs_user': 'Needs the user',
@@ -82,7 +96,7 @@ def build(
     latest = _record.find_latest(record for record in parsed if record is not None)
     skipped = parsed.count(None)
     topics = tuple(
-        Topic(slug=slug, state=_STATES.get(record.type, 'open'), latest=record)
+        Topic(slug=slug, state=_judge_topic(record), latest=record)
         for slug, record in sorted(
             reversed(latest.items()),
             key=lambda item: item[1].happened,

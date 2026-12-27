@@ -11,6 +11,7 @@ from supercompactor.claude_code import _turns
 from tests._claude_code import metered_reply
 from tests._claude_code import prompt
 from tests._claude_code import queued
+from tests._claude_code import refusal
 from tests._claude_code import reply
 from tests._claude_code import tool_result
 from tests._claude_code import write_history
@@ -440,6 +441,29 @@ def test_read_turns__a_replayed_span_is_read_once(tmp_path: Path) -> None:
     assert cursors == ['a1', 'a2']
 
 
+def test_read_turns__skips_what_a_rewind_undid(tmp_path: Path) -> None:
+    kept = [prompt('u1', 'Question'), reply('a1', {'type': 'text', 'text': 'Answer'})]
+    undone = [prompt('u2', 'Undone'), reply('a2', {'type': 'text', 'text': 'Gone'})]
+    redone = [prompt('u3', 'Instead'), reply('a3', {'type': 'text', 'text': 'Kept'})]
+    old = write_transcript(tmp_path, 'a', [*kept, *undone])
+    new = write_transcript(tmp_path, 'b', [*kept, *redone])
+    turns = claude_code.read_turns([old, new], 'a1')
+    assert [line for line in turns.lines if 'transcript' not in line] == [
+        '[2026-12-01T12:00:00.000Z] user: Instead',
+        '[2026-12-01T12:00:01.000Z] assistant: Kept',
+    ]
+
+
+def test_read_turns__keeps_a_transcript_that_copies_nothing(tmp_path: Path) -> None:
+    old = write_transcript(tmp_path, 'a', [prompt('u1', 'Before'), reply('a1')])
+    new = write_transcript(tmp_path, 'b', [prompt('u2', 'After'), reply('a2')])
+    turns = claude_code.read_turns([old, new], since=datetime(2026, 1, 1, tzinfo=UTC))
+    assert [line for line in turns.lines if 'user:' in line] == [
+        '[2026-12-01T12:00:00.000Z] user: Before',
+        '[2026-12-01T12:00:00.000Z] user: After',
+    ]
+
+
 def test_read_turns__the_first_message_that_prints_always_fits(tmp_path: Path) -> None:
     transcript = write_transcript(
         tmp_path,
@@ -578,7 +602,7 @@ def test_read_times__the_oldest_unread_main_thread_turn_end(tmp_path: Path) -> N
     assert times.last_turn_end == datetime(2026, 12, 1, 12, 55, tzinfo=UTC)
 
 
-def test_read_times__from_the_cursor_s_first_copy_counting_a_replay_once(
+def test_read_times__from_the_cursor_s_first_copy_skipping_what_a_rewind_undid(
     tmp_path: Path,
 ) -> None:
     earlier = write_transcript(
@@ -601,7 +625,7 @@ def test_read_times__from_the_cursor_s_first_copy_counting_a_replay_once(
     )
     times = claude_code.read_times([earlier, replaying], 'c1')
     assert times.message == datetime(2026, 12, 1, 10, tzinfo=UTC)
-    assert times.oldest_unread == datetime(2026, 12, 1, 10, 30, tzinfo=UTC)
+    assert times.oldest_unread == datetime(2026, 12, 1, 11, 30, tzinfo=UTC)
 
 
 @pytest.mark.parametrize('after', [None, 'missing'])
@@ -667,3 +691,120 @@ def test_read_context__the_current_transcript_only(tmp_path: Path) -> None:
     assert claude_code.read_context([earlier, current]) is None
     assert claude_code.read_context([current, earlier]) == 6
     assert claude_code.read_context([]) is None
+
+
+def test_read_flags__none(tmp_path: Path) -> None:
+    transcript = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
+    assert claude_code.read_flags([transcript]) == claude_code.Flags((), None)
+
+
+def test_read_flags__a_refusal_found_by_its_fields(tmp_path: Path) -> None:
+    lookalike = reply('a2', {'type': 'text', 'text': 'refusal'}, isApiErrorMessage=True)
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            prompt('u1', 'Hi'),
+            refusal('r1'),
+            prompt('u2', 'Again'),
+            lookalike,
+            prompt('u3', 'Once more'),
+            refusal('r2', isApiErrorMessage=False),
+        ],
+    )
+    flags = claude_code.read_flags([transcript])
+    assert flags == claude_code.Flags(
+        (
+            claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'a'),
+            claude_code.Refusal('r2', '2026-12-01T12:00:01.000Z', 'a'),
+        ),
+        'flagged',
+    )
+
+
+def test_read_flags__still_flagged_after_normal_replies(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            refusal('r1'),
+            prompt('u1', 'Go on'),
+            reply('a1'),
+            prompt('u2', 'More'),
+            reply('a2'),
+        ],
+    )
+    assert claude_code.read_flags([transcript]).state == 'flagged'
+
+
+@pytest.mark.parametrize(
+    'later',
+    [
+        [prompt('c1', 'Summary', isCompactSummary=True), reply('a2')],
+        [refusal('r2'), prompt('c1', 'Summary', isCompactSummary=True)],
+    ],
+)
+def test_read_flags__still_flagged_once_compacted(
+    tmp_path: Path, later: list[dict[str, object]]
+) -> None:
+    transcript = write_transcript(tmp_path, 'a', [refusal('r1'), reply('a1'), *later])
+    assert claude_code.read_flags([transcript]).state == 'flagged'
+
+
+def test_read_flags__looks_clean_rewound_to_before_the_first(tmp_path: Path) -> None:
+    kept = [prompt('u1', 'Hi'), reply('a1')]
+    old = write_transcript(tmp_path, 'a', [*kept, prompt('u2', 'Then'), refusal('r1')])
+    new = write_transcript(tmp_path, 'b', [*kept, prompt('u3', 'Instead'), reply('a3')])
+    flags = claude_code.read_flags([old, new])
+    assert ([refused.message for refused in flags.refusals], flags.state) == (
+        ['r1'],
+        'looks_clean',
+    )
+
+
+def test_read_flags__flagged_rewound_to_between_two(tmp_path: Path) -> None:
+    kept = [refusal('r1'), prompt('u1', 'Hi'), reply('a1')]
+    old = write_transcript(tmp_path, 'a', [*kept, refusal('r2')])
+    new = write_transcript(tmp_path, 'b', [*kept, reply('a2')])
+    assert claude_code.read_flags([old, new]).state == 'flagged'
+
+
+def test_read_flags__still_flagged_in_a_transcript_that_copies_nothing(
+    tmp_path: Path,
+) -> None:
+    old = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), refusal('r1')])
+    new = write_transcript(tmp_path, 'b', [prompt('u2', 'Fresh'), reply('a2')])
+    assert claude_code.read_flags([old, new]).state == 'flagged'
+
+
+def test_read_flags__a_subagent_s_refusal(tmp_path: Path) -> None:
+    kept = [prompt('u1', 'Hi'), reply('a1')]
+    old = write_transcript(tmp_path, 'a', [*kept, prompt('u2', 'Delegate')])
+    new = write_transcript(tmp_path, 'b', kept)
+    write_transcript(
+        tmp_path, 'a/subagents/agent-x', [{**refusal('r1'), 'isSidechain': True}]
+    )
+    flags = claude_code.read_flags([old, new])
+    assert flags == claude_code.Flags(
+        (claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'agent-x'),),
+        'flagged',
+    )
+
+
+@pytest.mark.parametrize(
+    'subtype', ['model_refusal_fallback', 'model_refusal_no_fallback']
+)
+def test_read_flags__a_reply_re_run_on_another_model(
+    tmp_path: Path, subtype: str
+) -> None:
+    entry = {
+        'type': 'system',
+        'subtype': subtype,
+        'uuid': 's1',
+        'timestamp': '2026-12-01T12:00:02.000Z',
+        'isSidechain': False,
+    }
+    transcript = write_transcript(
+        tmp_path, 'a', [prompt('u1', 'Hi'), entry, reply('a1')]
+    )
+    assert claude_code.read_flags([transcript]).state == 'flagged'

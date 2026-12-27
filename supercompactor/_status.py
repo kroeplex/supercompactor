@@ -22,6 +22,10 @@ driver's; ``failing`` when the driver's last attempt failed; ``behind`` when a
 turn that ended more than a threshold ago is unread; ``unknown`` when the files
 or the transcripts to tell are missing; and ``ok``.
 
+A subject's flags are each session's latest ``flagged`` record, which ``drive``
+writes when a reply the model's safeguards stopped is in the session, and a
+person ends with ``flag clear``.
+
 Apart from its state, a subject's latest turn can leave a task-list step in
 progress, with what it waits on to wake it: a step left in progress with
 nothing else to wake it is a subject that may have stalled.
@@ -35,6 +39,7 @@ import asyncio
 import os
 import socket
 from . import _drive
+from . import _flagging
 from . import _git_store
 from . import _record
 from . import _store
@@ -66,6 +71,38 @@ class Options:
     now: datetime
     sessions_dir: Path | None = None
     projects_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class Flag:
+    """A session's latest ``flagged`` record, as status shows it."""
+
+    state: _record.FlagState
+    session: str
+    first: str | None
+    """When the first stopped reply was written."""
+
+    last: str | None
+    """When the latest was."""
+
+    count: int
+    """How many replies were stopped."""
+
+    since: datetime
+    """When the record was written."""
+
+    held: bool
+    """Whether the flag holds the session: see :mod:`supercompactor._flagging`."""
+
+    transcripts: tuple[str, ...]
+    """The session's transcripts' IDs: a record read from one and written
+    during a hold stays out of view."""
+
+    holds: tuple[_flagging.Hold, ...]
+    """Each stretch over which the flag held the session, oldest first."""
+
+    history: tuple[_record.Record, ...]
+    """The session's ``flagged`` records, oldest first."""
 
 
 @dataclass(frozen=True)
@@ -116,6 +153,10 @@ class SubjectStatus:
     """The background tasks and scheduled prompts the subject started and
     hasn't heard back from."""
 
+    flags: tuple[Flag, ...] = ()
+    """Each of the subject's sessions' latest ``flagged`` record, the latest
+    first."""
+
 
 def _is_alive(pid: int) -> bool:
     """Whether process ``pid`` exists, even if it's another user's."""
@@ -145,15 +186,59 @@ def is_watching(state_dir: Path) -> bool:
     return host == socket.gethostname() and pid.isdigit() and _is_alive(int(pid))
 
 
-async def _find_last_record(
-    store: _git_store.GitStore, subject: str
-) -> datetime | None:
+def _to_flag(
+    raw_records: Sequence[dict[str, object]],
+    record: _record.Record,
+    enforce_from: datetime | None,
+    sessions_dir: Path | None,
+    projects_dir: Path | None,
+) -> Flag:
+    times = _flagging.sort_stop_times(record.refusals)
+    history = _flagging.read_history(raw_records, record.session or '')
+    return Flag(
+        state=record.state or 'flagged',
+        session=record.session or '',
+        first=times[0] if times else None,
+        last=times[-1] if times else None,
+        count=len(times),
+        since=record.time,
+        held=_flagging.is_held(history, enforce_from),
+        holds=tuple(_flagging.find_holds(history, enforce_from)),
+        history=tuple(history),
+        transcripts=tuple(
+            _flagging.list_transcript_ids(
+                record.session or '', raw_records, sessions_dir, projects_dir
+            )
+        ),
+    )
+
+
+def read_flags(
+    raw_records: Sequence[dict[str, object]],
+    sessions_dir: Path | None = None,
+    projects_dir: Path | None = None,
+) -> tuple[Flag, ...]:
+    """A subject's flags, latest first, from its records, with the transcripts
+    of its sessions on this machine."""
+    enforce_from = _flagging.find_enforce_from()
+    return tuple(
+        _to_flag(raw_records, record, enforce_from, sessions_dir, projects_dir)
+        for record in _flagging.list_flags(raw_records)
+    )
+
+
+async def _read_records(
+    store: _git_store.GitStore, subject: str, options: Options
+) -> tuple[datetime | None, tuple[Flag, ...]]:
+    """When the summarizer last wrote a record, and the subject's flags."""
     try:
-        stored = map(_record.parse_stored, await store.records(subject))
-        times = [record.time for record in stored if record is not None]
+        raw = await store.records(subject)
     except _store.StoreError:
-        times = []
-    return max(times, default=None)
+        raw = []
+    stored = (_record.parse_stored(record) for record in raw)
+    times = [record.time for record in stored if record is not None]
+    flags = read_flags(raw, options.sessions_dir, options.projects_dir)
+    return max(times, default=None), flags
 
 
 def _describe_times(cursor: str | None, times: claude_code.Times) -> list[str]:
@@ -318,6 +403,7 @@ async def check_subject(
     summarizer = _wait.read_value(state_dir / 'summarizer')
     cursor = _wait.read_value(state_dir / 'cursor')
     watch = _check_watch(state_dir) if has_state else _Watch(None)
+    records = await _read_records(store, subject, options)
     times, work, notes = _read_session(session, cursor, has_state, options)
     context, context_notes = (
         _read_context(summarizer, options)
@@ -333,7 +419,7 @@ async def check_subject(
         last_turn_end=times.last_turn_end if times else None,
         cursor_at=times.message if times else None,
         oldest_unread=times.oldest_unread if times else None,
-        last_record=await _find_last_record(store, subject),
+        last_record=records[0],
         context=context,
         roll=context is not None and context >= options.roll_at,
         note='; '.join([*notes, *context_notes]) or None,
@@ -341,6 +427,7 @@ async def check_subject(
         error=watch.error,
         open_step=work.step,
         waits_on=work.waits_on,
+        flags=records[1],
     )
 
 
@@ -378,6 +465,38 @@ def _format_time(time: datetime | None) -> str | None:
     return time.strftime(_TIME_FORMAT) if time else None
 
 
+def flag_to_json(flag: Flag) -> dict[str, object]:
+    """A flag as `status --json` and `flag list --json` show it."""
+    return {
+        'state': flag.state,
+        'session': flag.session,
+        'first': flag.first,
+        'last': flag.last,
+        'count': flag.count,
+        'since': _format_time(flag.since),
+        'held': flag.held,
+        'transcripts': list(flag.transcripts),
+        'holds': [
+            {'start': _format_time(hold.start), 'end': _format_time(hold.end)}
+            for hold in flag.holds
+        ],
+        'history': [
+            {'time': _format_time(record.time), 'state': record.state, 'by': record.by}
+            for record in flag.history
+        ],
+    }
+
+
+def _describe_flags(status: SubjectStatus) -> list[str]:
+    """A note on each flag that stands."""
+    return [
+        f'flagged ({flag.state}{', held' if flag.held else ''}): session'
+        f' {flag.session}, {flag.count} stopped, the first at {flag.first}'
+        for flag in status.flags
+        if flag.state in _record.STANDING_FLAGS
+    ]
+
+
 def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
     return [
         {
@@ -397,6 +516,7 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'error': status.error,
             'open_step': status.open_step,
             'waits_on': list(status.waits_on),
+            'flags': [flag_to_json(flag) for flag in status.flags],
         }
         for status in statuses
     ]
@@ -460,7 +580,12 @@ def render_text(statuses: Sequence[SubjectStatus]) -> str:
     notes = [
         f'{status.subject}: {note}'
         for status in statuses
-        for note in (status.error, status.note, _describe_open_step(status))
+        for note in (
+            *_describe_flags(status),
+            status.error,
+            status.note,
+            _describe_open_step(status),
+        )
         if note
     ]
     return '\n'.join([*lines, *([''] if notes else []), *notes]) + '\n'

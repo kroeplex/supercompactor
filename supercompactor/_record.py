@@ -16,10 +16,24 @@ RecordType = Literal[
     'needs_user',
     'needs_orchestrator',
     'topic_dormant',
+    'flagged',
 ]
 """The curated record types. The set grows by PR; a writer doesn't coin one."""
 
 RECORD_TYPES: frozenset[str] = frozenset(typing.get_args(RecordType))
+
+ModelRecordType = Literal[
+    'summary',
+    'decision',
+    'needs_user',
+    'needs_orchestrator',
+    'topic_dormant',
+]
+"""The types a summarizer's model writes: all but ``flagged``, which comes from
+a session's transcripts, never from reading them."""
+
+STANDING_FLAGS: frozenset[str] = frozenset({'flagged', 'looks_clean'})
+"""The ``flagged`` record states that only a person ends."""
 
 SubjectId = Annotated[
     str,
@@ -45,6 +59,13 @@ def _check_one_line(value: str) -> str:
 _Line = Annotated[_Text, pydantic.AfterValidator(_check_one_line)]
 """Text on one line."""
 
+FlagState = Literal['flagged', 'looks_clean', 'cleared']
+"""A ``flagged`` record's state: ``flagged`` while a reply the model's
+safeguards stopped is in the session's live context; ``looks_clean`` once a
+rewind undid it or a fresh context put it behind; and ``cleared`` once a person
+cleared it. Only a person clears ``flagged`` or ``looks_clean``, and a flag
+stays with its session, whatever session its subject moves to."""
+
 
 class Source(pydantic.BaseModel):
     """Where in a transcript a record comes from, for a reader to verify it."""
@@ -66,6 +87,29 @@ class Source(pydantic.BaseModel):
 
     end: _Text | None = None
     """From ``drive``, the cursor at the record's window's end."""
+
+    session: _Text | None = None
+    """From ``drive``, the session the window was read from."""
+
+
+class Refused(pydantic.BaseModel):
+    """A reply the model's safeguards stopped, as a ``flagged`` record names it."""
+
+    model_config = pydantic.ConfigDict(extra='forbid', frozen=True)
+
+    message: _Text
+    """The reply's message ID."""
+
+    time: _Text
+    """Its timestamp, as the transcript holds it."""
+
+    transcript: _Text
+    """The ID of the transcript holding it."""
+
+    kind: Literal['reply', 'call'] = 'reply'
+    """``reply`` for a reply in the session's transcripts; ``call`` for a
+    summary call on the session's window, whose ``message`` is the window's
+    first message and ``transcript`` its transcript."""
 
 
 def _to_utc(value: datetime) -> datetime:
@@ -147,6 +191,19 @@ class Record(pydantic.BaseModel):
     subject waits for its user to approve, verbatim on one line. It's transcript
     text: a reader shows it and never runs it."""
 
+    session: _Text | None = None
+    """On a ``flagged`` record, the session it's about."""
+
+    state: FlagState | None = None
+    """On a ``flagged`` record, the flag's state."""
+
+    refusals: tuple[Refused, ...] = ()
+    """On a ``flagged`` record, the session's stopped replies, in order."""
+
+    by: _Line | None = None
+    """On a ``flagged`` record a person wrote, to clear the flag or to hold the
+    session, who wrote it."""
+
     @pydantic.model_validator(mode='after')
     def _check(self) -> Self:
         if self.proposed_type is not None and self.type != 'summary':
@@ -159,6 +216,13 @@ class Record(pydantic.BaseModel):
             raise ValueError('blocking goes only on a needs_* record')
         if self.refused is not None and not self.type.startswith('needs_'):
             raise ValueError('refused goes only on a needs_* record')
+        is_flag = self.type == 'flagged'
+        if is_flag != (self.state is not None) or is_flag != (self.session is not None):
+            raise ValueError('session and state go on a flagged record, and only there')
+        if self.refusals and not is_flag:
+            raise ValueError('refusals go only on a flagged record')
+        if self.by is not None and not is_flag:
+            raise ValueError('by goes only on a flagged record')
         if self.as_of is not None and self.as_of > self.time:
             raise ValueError('as_of is after time, when the record was written')
         return self

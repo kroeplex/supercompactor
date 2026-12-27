@@ -14,6 +14,8 @@ from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from supercompactor import GitStore
+from supercompactor import _flagging
+from supercompactor import _record
 from supercompactor import _status
 from supercompactor import claude_code
 from tests._claude_code import metered_reply
@@ -239,6 +241,50 @@ async def test_check_subject(
     assert (status.context, status.roll) == (_CONTEXT, True)
     assert status.note is None
     assert (status.open_step, status.waits_on) == (None, ())
+
+
+async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> None:
+    store = await GitStore.init(tmp_path / 'store')
+    refusals = [
+        _record.Refused(message=f'r{n}', time=f'2026-12-01T12:0{n}:00Z', transcript='b')
+        for n in (1, 2)
+    ]
+    await store.append(
+        [_flagging.make_record('alpha', 'local_1', 'looks_clean', refusals, 'team')]
+    )
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    (flag,) = status.flags
+    assert (flag.state, flag.first, flag.last, flag.count) == (
+        'looks_clean',
+        '2026-12-01T12:01:00Z',
+        '2026-12-01T12:02:00Z',
+        2,
+    )
+    assert (
+        '\nalpha: flagged (looks_clean): session local_1, 2 stopped, the first at'
+        ' 2026-12-01T12:01:00Z\n' in _status.render_text([status])
+    )
+    (shown,) = _status.to_json([status])
+    flags = shown['flags']
+    assert isinstance(flags, list)
+    assert [{**flag, 'since': None, 'history': None} for flag in flags] == [
+        {
+            'state': 'looks_clean',
+            'session': 'local_1',
+            'first': '2026-12-01T12:01:00Z',
+            'last': '2026-12-01T12:02:00Z',
+            'count': 2,
+            'since': None,
+            'held': False,
+            'transcripts': ['b', 'local_1-0'],
+            'holds': [],
+            'history': None,
+        }
+    ]
+    assert [(entry['state'], entry['by']) for entry in flags[0]['history']] == [
+        ('looks_clean', None)
+    ]
 
 
 async def test_check_subject__open_step(
@@ -562,6 +608,7 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'error': None,
             'open_step': None,
             'waits_on': [],
+            'flags': [],
         },
         {
             'subject': 'beta',
@@ -580,6 +627,7 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'error': None,
             'open_step': None,
             'waits_on': [],
+            'flags': [],
         },
         {
             'subject': 'gamma',
@@ -598,6 +646,7 @@ def test_to_json(statuses: list[_status.SubjectStatus]) -> None:
             'error': _ERROR,
             'open_step': None,
             'waits_on': [],
+            'flags': [],
         },
     ]
 

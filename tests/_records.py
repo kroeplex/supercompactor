@@ -1,4 +1,7 @@
+from datetime import datetime
 from supercompactor import Record
+from supercompactor import _flagging
+from supercompactor import _record
 
 RECORD_FIELDS: dict[str, object] = {
     'time': '2026-12-01T12:00:00Z',
@@ -29,3 +32,17 @@ def make_model_record(last: str, **fields: object) -> dict[str, object]:
         'last': last,
         **fields,
     }
+
+
+def make_clear(flag: dict[str, object], time: datetime) -> _record.Record:
+    """Karl's clear of a stored ``flagged`` record of ``alpha``'s ``local_1``,
+    made at ``time``."""
+    cleared = _flagging.make_record(
+        'alpha',
+        'local_1',
+        'cleared',
+        _record.Record.model_validate(flag).refusals,
+        'team',
+        by='karl',
+    )
+    return cleared.model_copy(update={'time': time})
