@@ -49,8 +49,8 @@ def name_reason(reason: str) -> str:
 
 
 _TEXTS: dict[_record.ContaminationState, str] = {
-    'contaminated': 'A reply or a summary call on this session was stopped by the model\'s'
-    ' safeguards.',
+    'contaminated': 'A reply or a summary call on this session was stopped by the'
+    ' model\'s safeguards.',
     'looks_clean': 'A reply on this session was stopped by the model\'s safeguards,'
     ' and the session has since been rewound to before it. It stays marked until a'
     ' person clears it.',

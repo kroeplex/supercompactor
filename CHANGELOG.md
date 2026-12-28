@@ -18,10 +18,11 @@ this one skips, holding nothing back for it. So upgrade every install that reads
 a store, such as another machine's, before any that writes to it, such as
 `drive`, starts writing new marks.
 
-Update anything else that reads a store's logs and matches `flagged`, a topic
-starting `flagged_`, or `refusals`: new marks are `contaminated` records, on
-topics starting `contaminated_`, with `evidence`. Records already stored keep
-their old form. `flag list` and `--on-flag` keep their output.
+Update anything else that reads a store and matches `flagged`, a topic starting
+`flagged_`, or `refusals`. New marks are `contaminated` records, on topics
+starting `contaminated_`, with `evidence`. A store's logs and `read` keep records
+already stored in their old form, but `snapshot --json` shows every mark in the
+new form. `status`, `flag list` and `--on-flag` keep their output.
 
 #### Move each store's asks to its branch's chain
 

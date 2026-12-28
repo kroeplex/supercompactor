@@ -515,8 +515,8 @@ def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
 def _describe_flags(status: SubjectStatus) -> list[str]:
     """A note on each flag that stands."""
     return [
-        f'flagged ({_record.name_legacy_state(flag.state)}{', held' if flag.held else ''}):'
-        ' session'
+        f'flagged ({_record.name_legacy_state(flag.state)}'
+        f'{', held' if flag.held else ''}): session'
         f' {flag.session}, {flag.count} stopped, the first at {flag.first}'
         for flag in status.flags
         if flag.state in _record.STANDING_STATES
