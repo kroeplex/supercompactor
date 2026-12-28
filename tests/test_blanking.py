@@ -79,6 +79,14 @@ def test_shorten__blanks_before_cutting() -> None:
             'redis://:' + 'hunter2' + '@cache:6379',
             'redis://:[redacted url_password]@cache:6379',
         ),
+        (
+            'https://me@example.com:' + 'hunter2' + '@host/x',
+            'https://me@example.com:[redacted url_password]@host/x',
+        ),
+        (
+            'https://host:443?to=me@example.com',
+            'https://host:443?to=me@example.com',
+        ),
     ],
 )
 def test_blank__keeps_labels(text: str, blanked: str) -> None:
@@ -110,3 +118,14 @@ def test_blank__leaves_lookalikes(text: str) -> None:
 def test_blank__a_url_password_stays_in_its_string() -> None:
     record = json.dumps({'a': 'see http://host:80', 'b': '@ops'}, separators=(',', ':'))
     assert _blanking.blank(record) == record
+
+
+@pytest.mark.parametrize(('kind', 'token'), TOKENS.items())
+@pytest.mark.parametrize('separator', ['\n', '\r', '\t'])
+def test_blank__finds_a_value_after_a_json_escape(
+    kind: str, token: str, separator: str
+) -> None:
+    encoded = json.dumps(f'see{separator}{token}{separator}here')
+    assert json.loads(_blanking.blank(encoded)) == (
+        f'see{separator}[redacted {kind}]{separator}here'
+    )

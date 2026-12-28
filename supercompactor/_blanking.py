@@ -15,36 +15,41 @@ out of scope: nothing could tell them from other text.
 
 import re
 
+_START = r'(?:(?<=\\[nrt])|\b)'
+"""Where a value can start: at a word boundary, or after a newline, return or
+tab written as a JSON escape, whose letter would hide the boundary."""
+
 _FORMATS: dict[str, str] = {
     'private_key': (
         r'-----BEGIN[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----'
         r'(?:[A-Za-z0-9+/=\s:,]|\\+[nr]|-(?!----))*'
         r'(?:-----END[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----)?'
     ),
-    'encoded_private_key': r'\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]+',
-    'github_token': r'\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})',
-    'gitlab_token': r'\bglpat-[A-Za-z0-9_-]{20,}',
+    'encoded_private_key': _START + r'LS0tLS1CRUdJTi[A-Za-z0-9+/=]+',
+    'github_token': _START
+    + r'(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})',
+    'gitlab_token': _START + r'glpat-[A-Za-z0-9_-]{20,}',
     'slack_token': (
-        r'\bxox[abeposr]-[A-Za-z0-9-]{10,}'
-        r'|\bxapp-[A-Za-z0-9-]{10,}'
+        _START + r'xox[abeposr]-[A-Za-z0-9-]{10,}'
+        r'|' + _START + r'xapp-[A-Za-z0-9-]{10,}'
         r'|https://hooks\.slack\.com/services/[A-Za-z0-9/]+'
     ),
-    'aws_key': r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b',
+    'aws_key': _START + r'(?:AKIA|ASIA)[0-9A-Z]{16}\b',
     'aws_secret': (
         r'(?P<aws_secret_label>'
         r'(?i:aws_secret_access_key|aws_session_token|SecretAccessKey|SessionToken)'
         r'\\?["\']?\s*[=:]\s*\\?["\']?)'
         r'[A-Za-z0-9/+=]{40,}'
     ),
-    'google_api_key': r'\bAIza[0-9A-Za-z_-]{35}',
-    'anthropic_key': r'\bsk-ant-[A-Za-z0-9_-]{20,}',
-    'openai_key': r'\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}',
-    'stripe_key': r'\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}',
-    'npm_token': r'\bnpm_[A-Za-z0-9]{36}\b',
-    'pypi_token': r'\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}',
-    'huggingface_token': r'\bhf_[A-Za-z]{34}\b',
-    'jwt': r'\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+',
-    'url_password': r'(?<=://)(?P<url_password_label>[^/\s:@"\\]*:)[^/\s"\\]+(?=@)',
+    'google_api_key': _START + r'AIza[0-9A-Za-z_-]{35}',
+    'anthropic_key': _START + r'sk-ant-[A-Za-z0-9_-]{20,}',
+    'openai_key': _START + r'sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}',
+    'stripe_key': _START + r'(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}',
+    'npm_token': _START + r'npm_[A-Za-z0-9]{36}\b',
+    'pypi_token': _START + r'pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}',
+    'huggingface_token': _START + r'hf_[A-Za-z]{34}\b',
+    'jwt': _START + r'eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+',
+    'url_password': r'(?<=://)(?P<url_password_label>[^/?#\s:"\\]*:)[^/?#\s"\\]+(?=@)',
 }
 """Each kind's pattern. A group named ``<kind>_label`` is kept."""
 
