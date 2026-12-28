@@ -11,6 +11,7 @@ import shlex
 import signal
 import sys
 from . import __version__
+from . import _blanking
 from . import _call
 from . import _drive
 from . import _flagging
@@ -201,11 +202,17 @@ async def _scan_flag(args: argparse.Namespace) -> None:
         )
 
 
+async def _blank(args: argparse.Namespace) -> None:
+    del args
+    sys.stdout.write(_blanking.blank(sys.stdin.read()))
+
+
 async def _read(args: argparse.Namespace) -> None:
     subjects = set(args.subject or ())
     for entry in await _get_store(args).read(args.since, args.branch):
         if not subjects or entry.record.get('subject') in subjects:
-            print(json.dumps({'cursor': entry.cursor, 'record': entry.record}))
+            record = json.dumps({'cursor': entry.cursor, 'record': entry.record})
+            print(_blanking.blank(record))
 
 
 async def _list_needs_refs(args: argparse.Namespace) -> None:
@@ -224,9 +231,11 @@ async def _snapshot_command(args: argparse.Namespace) -> None:
         if snapshot is not None:
             snapshots.append(snapshot)
     if args.json:
-        print(json.dumps(_snapshot.to_json(snapshots), indent=2))
-    elif snapshots:
-        print('\n'.join(_snapshot.render_markdown(snapshot) for snapshot in snapshots))
+        rendered = json.dumps(_snapshot.to_json(snapshots), indent=2)
+    else:
+        rendered = '\n'.join(map(_snapshot.render_markdown, snapshots))
+    if args.json or snapshots:
+        print(_blanking.blank(rendered))
 
 
 def _get_states(args: argparse.Namespace) -> Path:
@@ -907,6 +916,14 @@ def _make_parser() -> argparse.ArgumentParser:
         ),
         legacy=True,
     )
+
+    blank = commands.add_parser(
+        'blank',
+        help='copy stdin to stdout with each password blanked',
+        description='Copy stdin to stdout, each password in it replaced by'
+        ' [redacted <kind>]. The kinds: ' + ', '.join(_blanking.KINDS) + '.',
+    )
+    blank.set_defaults(run=_blank)
 
     snapshot = commands.add_parser('snapshot', help='render subjects\' current state')
     _add_store_argument(snapshot)

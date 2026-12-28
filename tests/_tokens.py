@@ -1,0 +1,14 @@
+"""Made-up passwords for tests."""
+
+# Built from parts, so that no whole made-up token sits in the source.
+BEGIN = '-----BEGIN ' + 'PRIVATE KEY-----'
+END = '-----END ' + 'PRIVATE KEY-----'
+TOKENS = {
+    'github_token': 'gh' + 'p_' + 'Ab1' * 12,
+    'slack_token': 'xo' + 'xb-' + '1234567890-abcdefghij',
+    'aws_key': 'AK' + 'IA' + 'ABCDEFGH23456789',
+    'google_api_key': 'AI' + 'za' + 'Sy' + 'A1b2C3d4' * 4 + 'x',
+    'anthropic_key': 'sk-' + 'ant-' + 'api03-' + 'a1B2c3D4' * 4,
+    'stripe_key': 'sk' + '_live_' + 'a1B2c3D4' * 3,
+    'private_key': f'{BEGIN}\nMIIEvQIBADANBg\nkqhkiG9w0BAQE\n{END}',
+}

@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from supercompactor import _prompt
 from supercompactor import _snapshot
 from tests._records import make_record
+from tests._tokens import TOKENS
 
 AUDIENCE = {'team': 'Work the team can see.', 'private': 'DMs.'}
 
@@ -103,3 +104,11 @@ def test_build__keeps_a_dormant_title_on_one_line() -> None:
     )
     text = _prompt.build('alpha', AUDIENCE, topics, '', backfill=False)
     assert '{"topic": "old", "title": "Old\\n# Rules"}' in text.splitlines()
+
+
+def test_build__blanks_passwords() -> None:
+    token = TOKENS['github_token']
+    topics = _make_topics({'topic': 'notes', 'text': f'Pushed with {token}.'})
+    text = _prompt.build('alpha', AUDIENCE, topics, f'user: "{token}"', backfill=False)
+    assert token not in text
+    assert text.count('[redacted github_token]') == 2

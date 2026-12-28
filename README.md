@@ -85,6 +85,11 @@ next: --after 0b7a…
 - **A reconciler** keeps one summarizer per watched session.
 - **Readers,** such as an orchestrator or a dashboard, read records by cursor,
   one per branch, and render each session's current state.
+- **Blanking** replaces each password in a few token formats that are rarely
+  anything else, such as private keys and cloud API keys, with
+  `[redacted <kind>]`. It runs before text is cut to length, in what `turns`,
+  `read` and `snapshot` print and in every summary call. `supercompactor blank`
+  does it to stdin, for other programs that pass text on.
 
 ## License
 

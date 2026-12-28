@@ -24,6 +24,7 @@ from tests._claude_code import reply
 from tests._claude_code import write_history
 from tests._records import make_clear
 from tests._records import make_record
+from tests._tokens import TOKENS
 
 Run = Callable[..., str]
 """Runs the command with ``argv`` and an optional ``stdin``, returning stdout."""
@@ -83,6 +84,26 @@ def test_main__append_read_and_snapshot(
     snapshots = json.loads(run('snapshot', '--json'))
     assert [snapshot['subject'] for snapshot in snapshots] == ['alpha', 'beta']
     assert run('snapshot', '--audience', 'private') == ''
+
+
+def test_main__blank(run: Run) -> None:
+    token = TOKENS['slack_token']
+    assert run('blank', stdin=f'a {token}\nb\n') == 'a [redacted slack_token]\nb\n'
+
+
+def test_main__read_and_snapshot__blank_passwords(
+    run: Run,
+    monkeypatch: pytest.MonkeyPatch,
+    store_dir: Path,
+) -> None:
+    run('init', str(store_dir))
+    monkeypatch.setenv('SUPERCOMPACTOR_STORE', str(store_dir))
+    token = TOKENS['aws_key']
+    record = make_record(subject='alpha', text=f'Used {token} to test.')
+    run('append', stdin=record.to_json() + '\n')
+    outputs = [run('read'), run('snapshot'), run('snapshot', '--json')]
+    assert all(token not in output for output in outputs)
+    assert all('[redacted aws_key]' in output for output in outputs)
 
 
 def test_main__snapshot__every_branch(run: Run, tmp_path: Path) -> None:
