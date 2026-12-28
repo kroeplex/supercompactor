@@ -15,9 +15,9 @@ out of scope: nothing could tell them from other text.
 
 import re
 
-_START = r'(?:(?<=\\[nrt])|\b)'
-"""Where a value can start: at a word boundary, or after a newline, return or
-tab written as a JSON escape, whose letter would hide the boundary."""
+_START = r'(?:(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})|\b)'
+"""Where a value can start: at a word boundary, or after a JSON escape, whose
+last letter or digit would hide the boundary."""
 
 _FORMATS: dict[str, str] = {
     'private_key': (

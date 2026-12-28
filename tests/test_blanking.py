@@ -121,11 +121,13 @@ def test_blank__a_url_password_stays_in_its_string() -> None:
 
 
 @pytest.mark.parametrize(('kind', 'token'), TOKENS.items())
-@pytest.mark.parametrize('separator', ['\n', '\r', '\t'])
+@pytest.mark.parametrize('separator', ['\n', '\r', '\t', '\b', '\f', '\u201c', '<'])
 def test_blank__finds_a_value_after_a_json_escape(
     kind: str, token: str, separator: str
 ) -> None:
-    encoded = json.dumps(f'see{separator}{token}{separator}here')
+    encoded = json.dumps(f'see{separator}{token}{separator}here').replace(
+        '<', '\\u003c'
+    )
     assert json.loads(_blanking.blank(encoded)) == (
         f'see{separator}[redacted {kind}]{separator}here'
     )
