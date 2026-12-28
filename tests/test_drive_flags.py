@@ -31,7 +31,7 @@ def fixture_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _read_flagged(fixture: Fixture) -> list[dict[str, object]]:
-    """The subject's ``flagged`` records."""
+    """The subject's ``contaminated`` records."""
     records = await fixture.store.records('alpha')
     return [record for record in records if record['type'] == 'contaminated']
 

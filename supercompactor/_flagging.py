@@ -589,7 +589,7 @@ def describe(flag: _record.Record, *, legacy: bool = False) -> dict[str, object]
     state: str | None = flag.state
     named: dict[str, object] = {'reason': flag.reason}
     if legacy:
-        state = _record.LEGACY_TYPE if state == 'contaminated' else state
+        state = _record.name_legacy_state(state)
         named = {}
     return {
         'subject': flag.subject,
@@ -613,21 +613,24 @@ _REPORT_SECONDS = 60
 """How long an ``on_flag`` or ``on_contamination`` command can run."""
 
 
-async def _run_report(command: Sequence[str], subject: str, payload: bytes) -> None:
-    """Run ``command`` with ``payload`` on stdin, logging a failure rather than
-    raising it."""
+async def _run_report(
+    option: str, command: Sequence[str], subject: str, payload: bytes
+) -> None:
+    """Run ``command``, given as ``option``, with ``payload`` on stdin, logging a
+    failure rather than raising it."""
     try:
         async with asyncio.timeout(_REPORT_SECONDS):
             status, _, stderr = await _process.communicate(command, payload)
         if status != 0:
             _LOGGER.error(
-                '%s: the on-contamination command exited %d: %s',
+                '%s: the %s command exited %d: %s',
                 subject,
+                option,
                 status,
                 stderr.decode('utf-8', errors='replace').strip()[-300:],
             )
     except (OSError, TimeoutError) as error:
-        _LOGGER.error('%s: the on-contamination command failed: %s', subject, error)
+        _LOGGER.error('%s: the %s command failed: %s', subject, option, error)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -655,7 +658,12 @@ async def report(
     # recorded. Run it inside the coroutine drive's `_finish` shields.
     if _adds_stop(flag, history):
         held = is_held([*history, flag], enforce_from)
-        for command, legacy in ((hooks.on_contamination, False), (hooks.on_flag, True)):
+        for option, command, legacy in (
+            ('--on-contamination', hooks.on_contamination, False),
+            ('--on-flag', hooks.on_flag, True),
+        ):
             if command is not None:
                 payload = {**describe(flag, legacy=legacy), 'held': held}
-                await _run_report(command, flag.subject, json.dumps(payload).encode())
+                await _run_report(
+                    option, command, flag.subject, json.dumps(payload).encode()
+                )

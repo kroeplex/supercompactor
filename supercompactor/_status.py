@@ -469,12 +469,6 @@ def _format_time(time: datetime | None) -> str | None:
     return time.strftime(_TIME_FORMAT) if time else None
 
 
-def _name_legacy_state(state: str | None) -> str | None:
-    """A mark's state by its name from before reasons: ``flagged`` for
-    ``contaminated``."""
-    return _record.LEGACY_TYPE if state == 'contaminated' else state
-
-
 def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
     """A mark as `contamination list --json` shows it, with its reason, the
     reason's label and the evidence; or, ``legacy``, as `status --json` and `flag
@@ -482,7 +476,7 @@ def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
     evidence, and ``flagged`` for the ``contaminated`` state."""
 
     def name_state(state: str | None) -> str | None:
-        return _name_legacy_state(state) if legacy else state
+        return _record.name_legacy_state(state) if legacy else state
 
     named: dict[str, object] = (
         {}
@@ -521,7 +515,7 @@ def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
 def _describe_flags(status: SubjectStatus) -> list[str]:
     """A note on each flag that stands."""
     return [
-        f'flagged ({_name_legacy_state(flag.state)}{', held' if flag.held else ''}):'
+        f'flagged ({_record.name_legacy_state(flag.state)}{', held' if flag.held else ''}):'
         ' session'
         f' {flag.session}, {flag.count} stopped, the first at {flag.first}'
         for flag in status.flags

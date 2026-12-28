@@ -56,7 +56,9 @@ SubjectId = Annotated[
 
 TopicSlug = Annotated[
     str,
-    pydantic.StringConstraints(pattern=r'^[a-z0-9]+(_[a-z0-9]+)*$', max_length=64),
+    pydantic.StringConstraints(
+        pattern=r'^[a-z0-9]+(_[a-z0-9]+)*$', max_length=_TOPIC_MAX
+    ),
 ]
 """A summarizer's snake_case name for a topic, unique within its subject."""
 
@@ -270,6 +272,12 @@ class Record(pydantic.BaseModel):
     def to_json(self) -> str:
         """The record as one JSON line, leaving out optional fields not set."""
         return self.model_dump_json(exclude_defaults=True)
+
+
+def name_legacy_state(state: str | None) -> str | None:
+    """A mark's state by its name from before reasons: ``flagged`` for
+    ``contaminated``."""
+    return LEGACY_TYPE if state == 'contaminated' else state
 
 
 def name_topic(session: str, reason: str) -> str:

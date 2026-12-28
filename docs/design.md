@@ -12,7 +12,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | --- | --- |
 | `time` | UTC, to the second, such as `2026-12-01T14:02:10Z`. `append` fills in now. |
 | `subject` | Letters, digits, `_` and `-`, up to 64; it names a directory. |
-| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `contaminated` or `holding`. A model writes any but `contaminated` and `holding`. A record stored as `flagged`, from before reasons, reads as `contaminated` with the reason `refusal`, its state `flagged` as `contaminated`, its `refusals` as `evidence`, and its topic as the reason's. A version from before reasons skips a `contaminated` record, and so holds nothing back for it, so every reader of a store runs a version that knows them before any writer does. |
+| `type` | `summary`, `decision`, `needs_user`, `needs_orchestrator`, `topic_dormant`, `contaminated` or `holding`. A model writes any but `contaminated` and `holding`. A record stored as `flagged`, from before reasons, reads as `contaminated` with the reason `refusal`, its state `flagged` as `contaminated`, its `refusals` as `evidence`, and its topic as the reason's. |
 | `topic` | A snake_case slug, up to 64. |
 | `title`, `text`, `audience` | Non-empty strings. |
 | `status` | Optional string. |
