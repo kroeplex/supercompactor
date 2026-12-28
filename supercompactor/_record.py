@@ -2,6 +2,7 @@
 
 import pydantic
 import pydantic_core
+import re
 import typing
 from collections.abc import Iterable
 from datetime import UTC
@@ -16,7 +17,7 @@ RecordType = Literal[
     'needs_user',
     'needs_orchestrator',
     'topic_dormant',
-    'flagged',
+    'contaminated',
     'holding',
 ]
 """The curated record types. The set grows by PR; a writer doesn't coin one."""
@@ -30,12 +31,22 @@ ModelRecordType = Literal[
     'needs_orchestrator',
     'topic_dormant',
 ]
-"""The types a summarizer's model writes: all but ``flagged``, which comes from
-a session's transcripts, never from reading them, and ``holding``, which
-records when holding flagged sessions was switched on."""
+"""The types a summarizer's model writes: all but ``contaminated``, which comes
+from a session's transcripts, never from reading them, and ``holding``, which
+records when holding contaminated sessions was switched on."""
 
-STANDING_FLAGS: frozenset[str] = frozenset({'flagged', 'looks_clean'})
-"""The ``flagged`` record states that only a person ends."""
+LEGACY_TYPE = 'flagged'
+"""The type ``contaminated`` records had before reasons, which
+:func:`parse_stored` reads as a ``contaminated`` record of ``REFUSAL``."""
+
+REFUSAL = 'refusal'
+"""The reason for replies the model's safeguards stopped, and of a record stored
+as ``flagged``."""
+
+_TOPIC_MAX = 64
+
+STANDING_STATES: frozenset[str] = frozenset({'contaminated', 'looks_clean'})
+"""The ``contaminated`` record states that only a person ends."""
 
 SubjectId = Annotated[
     str,
@@ -45,7 +56,9 @@ SubjectId = Annotated[
 
 TopicSlug = Annotated[
     str,
-    pydantic.StringConstraints(pattern=r'^[a-z0-9]+(_[a-z0-9]+)*$', max_length=64),
+    pydantic.StringConstraints(
+        pattern=r'^[a-z0-9]+(_[a-z0-9]+)*$', max_length=_TOPIC_MAX
+    ),
 ]
 """A summarizer's snake_case name for a topic, unique within its subject."""
 
@@ -61,12 +74,17 @@ def _check_one_line(value: str) -> str:
 _Line = Annotated[_Text, pydantic.AfterValidator(_check_one_line)]
 """Text on one line."""
 
-FlagState = Literal['flagged', 'looks_clean', 'cleared']
-"""A ``flagged`` record's state: ``flagged`` while a reply the model's
-safeguards stopped is in the session's live context; ``looks_clean`` once a
-rewind undid it or a fresh context put it behind; and ``cleared`` once a person
-cleared it. Only a person clears ``flagged`` or ``looks_clean``, and a flag
-stays with its session, whatever session its subject moves to."""
+ContaminationState = Literal['contaminated', 'looks_clean', 'cleared']
+"""A ``contaminated`` record's state: ``contaminated`` while what its reason
+noticed is in the session's live context; ``looks_clean`` once a rewind undid
+it or a fresh context put it behind; and ``cleared`` once a person cleared it.
+Only a person clears ``contaminated`` or ``looks_clean``, and the mark stays
+with its session, whatever session its subject moves to."""
+
+_Slug = Annotated[
+    str,
+    pydantic.StringConstraints(pattern=r'^[a-z0-9]+(_[a-z0-9]+)*$', max_length=64),
+]
 
 
 class Source(pydantic.BaseModel):
@@ -94,8 +112,9 @@ class Source(pydantic.BaseModel):
     """From ``drive``, the session the window was read from."""
 
 
-class Refused(pydantic.BaseModel):
-    """A reply the model's safeguards stopped, as a ``flagged`` record names it."""
+class Evidence(pydantic.BaseModel):
+    """Where a reason noticed what contaminates a session, as a ``contaminated``
+    record names it: never what it noticed."""
 
     model_config = pydantic.ConfigDict(extra='forbid', frozen=True)
 
@@ -108,10 +127,11 @@ class Refused(pydantic.BaseModel):
     transcript: _Text
     """The ID of the transcript holding it."""
 
-    kind: Literal['reply', 'call'] = 'reply'
-    """``reply`` for a reply in the session's transcripts; ``call`` for a
-    summary call on the session's window, whose ``message`` is the window's
-    first message and ``transcript`` its transcript."""
+    kind: _Slug = 'reply'
+    """The reason's word for what it noticed. For ``refusal``: ``reply`` for a
+    reply in the session's transcripts; ``call`` for a summary call on the
+    session's window, whose ``message`` is the window's first message and
+    ``transcript`` its transcript."""
 
 
 def _to_utc(value: datetime) -> datetime:
@@ -194,20 +214,25 @@ class Record(pydantic.BaseModel):
     text: a reader shows it and never runs it."""
 
     session: _Text | None = None
-    """On a ``flagged`` record, the session it's about."""
+    """On a ``contaminated`` record, the session it's about."""
 
-    state: FlagState | None = None
-    """On a ``flagged`` record, the flag's state."""
+    reason: _Slug | None = None
+    """On a ``contaminated`` record, the reason it's for, such as ``refusal``."""
 
-    refusals: tuple[Refused, ...] = ()
-    """On a ``flagged`` record, the session's stopped replies, in order."""
+    state: ContaminationState | None = None
+    """On a ``contaminated`` record, the mark's state."""
+
+    evidence: tuple[Evidence, ...] = ()
+    """On a ``contaminated`` record, where its reason noticed what contaminates
+    the session, in order."""
 
     by: _Line | None = None
-    """On a ``flagged`` record a person wrote, to clear the flag or to hold the
-    session, who wrote it."""
+    """On a ``contaminated`` record a person wrote, to clear the mark or to hold
+    the session, who wrote it."""
 
     enforce_from: _Time | None = None
-    """On a ``holding`` record, when holding flagged sessions was switched on."""
+    """On a ``holding`` record, when holding contaminated sessions was switched
+    on."""
 
     @pydantic.model_validator(mode='after')
     def _check(self) -> Self:
@@ -221,13 +246,18 @@ class Record(pydantic.BaseModel):
             raise ValueError('blocking goes only on a needs_* record')
         if self.refused is not None and not self.type.startswith('needs_'):
             raise ValueError('refused goes only on a needs_* record')
-        is_flag = self.type == 'flagged'
-        if is_flag != (self.state is not None) or is_flag != (self.session is not None):
-            raise ValueError('session and state go on a flagged record, and only there')
-        if self.refusals and not is_flag:
-            raise ValueError('refusals go only on a flagged record')
-        if self.by is not None and not is_flag:
-            raise ValueError('by goes only on a flagged record')
+        is_mark = self.type == 'contaminated'
+        if any(
+            is_mark != (field is not None)
+            for field in (self.session, self.reason, self.state)
+        ):
+            raise ValueError(
+                'session, reason and state go on a contaminated record, and only there'
+            )
+        if self.evidence and not is_mark:
+            raise ValueError('evidence goes only on a contaminated record')
+        if self.by is not None and not is_mark:
+            raise ValueError('by goes only on a contaminated record')
         if self.type == 'holding' and self.enforce_from is None:
             raise ValueError('a holding record needs enforce_from')
         if self.as_of is not None and self.as_of > self.time:
@@ -244,6 +274,19 @@ class Record(pydantic.BaseModel):
         return self.model_dump_json(exclude_defaults=True)
 
 
+def name_legacy_state(state: str | None) -> str | None:
+    """A mark's state by its name from before reasons: ``flagged`` for
+    ``contaminated``."""
+    return LEGACY_TYPE if state == 'contaminated' else state
+
+
+def name_topic(session: str, reason: str) -> str:
+    """The topic a session's ``contaminated`` records of ``reason`` go on:
+    ``contaminated_``, the reason, and the session's ID, in snake case."""
+    words = re.findall(r'[a-z0-9]+', f'{reason} {session}'.lower())
+    return '_'.join(['contaminated', *words])[:_TOPIC_MAX].rstrip('_')
+
+
 def _describe_error(detail: pydantic_core.ErrorDetails) -> str:
     location = '.'.join(str(part) for part in detail['loc']) or 'record'
     return f'{location}: {detail['msg']}'
@@ -257,12 +300,30 @@ def describe_errors(error: pydantic.ValidationError) -> str:
     )
 
 
+def _read_legacy(raw: dict[str, object]) -> dict[str, object]:
+    """A record stored as ``flagged``, as the ``contaminated`` record of
+    ``REFUSAL`` it is, on its topic; any other record as it is."""
+    read = raw
+    if raw.get('type') == LEGACY_TYPE:
+        read = {key: value for key, value in raw.items() if key != 'refusals'}
+        read['type'] = 'contaminated'
+        read['reason'] = REFUSAL
+        read['evidence'] = raw.get('refusals', ())
+        if raw.get('state') == LEGACY_TYPE:
+            read['state'] = 'contaminated'
+        if isinstance(session := raw.get('session'), str):
+            read['topic'] = name_topic(session, REFUSAL)
+    return read
+
+
 def parse_stored(raw: dict[str, object]) -> Record | None:
-    """A stored record, or None for one of an unknown type or failing validation."""
+    """A stored record, or None for one of an unknown type or failing validation.
+    One stored as ``flagged`` comes back as a ``contaminated`` record."""
     record = None
-    if raw.get('type') in RECORD_TYPES:
+    read = _read_legacy(raw)
+    if read.get('type') in RECORD_TYPES:
         try:
-            record = Record.model_validate(raw)
+            record = Record.model_validate(read)
         except pydantic.ValidationError:
             pass
     return record

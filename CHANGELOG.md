@@ -11,6 +11,19 @@
 
 ### Deployment notes
 
+#### Upgrade every reader of a store before its writers
+
+A session's mark is now a `contaminated` record, which a version from before
+this one skips, holding nothing back for it. So upgrade every install that reads
+a store, such as another machine's, before any that writes to it, such as
+`drive`, starts writing new marks.
+
+Update anything else that reads a store and matches `flagged`, a topic starting
+`flagged_`, or `refusals`. New marks are `contaminated` records, on topics
+starting `contaminated_`, with `evidence`. A store's logs and `read` keep records
+already stored in their old form, but `snapshot --json` shows every mark in the
+new form. `status`, `flag list` and `--on-flag` keep their output.
+
 #### Move each store's asks to its branch's chain
 
 A branch's asks are a chain of their own, one commit per ask, on

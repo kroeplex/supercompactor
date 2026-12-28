@@ -718,7 +718,7 @@ def test_read_flags__a_refusal_found_by_its_fields(tmp_path: Path) -> None:
             claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'a'),
             claude_code.Refusal('r2', '2026-12-01T12:00:01.000Z', 'a'),
         ),
-        'flagged',
+        'contaminated',
     )
 
 
@@ -734,7 +734,7 @@ def test_read_flags__still_flagged_after_normal_replies(tmp_path: Path) -> None:
             reply('a2'),
         ],
     )
-    assert claude_code.read_flags([transcript]).state == 'flagged'
+    assert claude_code.read_flags([transcript]).state == 'contaminated'
 
 
 @pytest.mark.parametrize(
@@ -748,7 +748,7 @@ def test_read_flags__still_flagged_once_compacted(
     tmp_path: Path, later: list[dict[str, object]]
 ) -> None:
     transcript = write_transcript(tmp_path, 'a', [refusal('r1'), reply('a1'), *later])
-    assert claude_code.read_flags([transcript]).state == 'flagged'
+    assert claude_code.read_flags([transcript]).state == 'contaminated'
 
 
 def test_read_flags__looks_clean_rewound_to_before_the_first(tmp_path: Path) -> None:
@@ -766,7 +766,7 @@ def test_read_flags__flagged_rewound_to_between_two(tmp_path: Path) -> None:
     kept = [refusal('r1'), prompt('u1', 'Hi'), reply('a1')]
     old = write_transcript(tmp_path, 'a', [*kept, refusal('r2')])
     new = write_transcript(tmp_path, 'b', [*kept, reply('a2')])
-    assert claude_code.read_flags([old, new]).state == 'flagged'
+    assert claude_code.read_flags([old, new]).state == 'contaminated'
 
 
 def test_read_flags__still_flagged_in_a_transcript_that_copies_nothing(
@@ -774,7 +774,7 @@ def test_read_flags__still_flagged_in_a_transcript_that_copies_nothing(
 ) -> None:
     old = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), refusal('r1')])
     new = write_transcript(tmp_path, 'b', [prompt('u2', 'Fresh'), reply('a2')])
-    assert claude_code.read_flags([old, new]).state == 'flagged'
+    assert claude_code.read_flags([old, new]).state == 'contaminated'
 
 
 def test_read_flags__a_subagent_s_refusal(tmp_path: Path) -> None:
@@ -787,7 +787,7 @@ def test_read_flags__a_subagent_s_refusal(tmp_path: Path) -> None:
     flags = claude_code.read_flags([old, new])
     assert flags == claude_code.Flags(
         (claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'agent-x'),),
-        'flagged',
+        'contaminated',
     )
 
 
@@ -807,4 +807,4 @@ def test_read_flags__a_reply_re_run_on_another_model(
     transcript = write_transcript(
         tmp_path, 'a', [prompt('u1', 'Hi'), entry, reply('a1')]
     )
-    assert claude_code.read_flags([transcript]).state == 'flagged'
+    assert claude_code.read_flags([transcript]).state == 'contaminated'

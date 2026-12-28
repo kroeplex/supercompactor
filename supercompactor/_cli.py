@@ -113,11 +113,14 @@ async def _append(args: argparse.Namespace) -> None:
 
 
 async def _list_flags(args: argparse.Namespace) -> None:
+    """List each session's latest mark: under ``flag``, the earlier name, only
+    those of the reason from before reasons, as they were shown then."""
     store = _get_store(args)
     listed = [
-        {'subject': subject, **_status.flag_to_json(flag)}
+        {'subject': subject, **_status.mark_to_json(flag, legacy=args.legacy)}
         for subject in args.subject or await store.subjects()
         for flag in _status.read_flags(await store.records(subject))
+        if not args.legacy or flag.reason == _record.REFUSAL
     ]
     if args.json:
         print(json.dumps(listed, indent=2))
@@ -140,7 +143,7 @@ async def _decide_flag(args: argparse.Namespace) -> None:
     records = await store.records(args.subject)
     history = _flagging.read_history(records, args.session)
     flag = history[-1] if history else None
-    if flag is None or flag.state not in _record.STANDING_FLAGS:
+    if flag is None or flag.state not in _record.STANDING_STATES:
         _fail(f'{args.subject} has no standing flag on {args.session}', _FAILURE)
     if args.since is not None and flag.time.replace(microsecond=0) != args.since:
         _fail(
@@ -151,13 +154,22 @@ async def _decide_flag(args: argparse.Namespace) -> None:
     decision = _flagging.make_record(
         args.subject,
         args.session,
-        'cleared' if args.decision == 'clear' else flag.state or 'flagged',
-        flag.refusals,
+        'cleared' if args.decision == 'clear' else flag.state or 'contaminated',
+        flag.evidence,
         flag.audience,
         by=args.by or 'terminal',
     )
     switch_on = _flagging.record_switch_on(args.subject, records, flag.audience)
     print(await store.append([*([switch_on] if switch_on else []), decision]))
+
+
+def _to_hooks(args: argparse.Namespace) -> _flagging.Hooks:
+    return _flagging.Hooks(
+        on_contamination=(
+            tuple(args.on_contamination) if args.on_contamination is not None else None
+        ),
+        on_flag=tuple(args.on_flag) if args.on_flag is not None else None,
+    )
 
 
 async def _scan_flag(args: argparse.Namespace) -> None:
@@ -180,9 +192,12 @@ async def _scan_flag(args: argparse.Namespace) -> None:
     )
     if judgement.new_records:
         print(await store.append(judgement.new_records))
-    if judgement.new_flag is not None and args.on_flag is not None:
+    if judgement.new_flag is not None:
         await _flagging.report(
-            args.on_flag, judgement.new_flag, judgement.earlier, judgement.enforce_from
+            judgement.new_flag,
+            judgement.earlier,
+            judgement.enforce_from,
+            _to_hooks(args),
         )
 
 
@@ -262,7 +277,7 @@ def _has_store(args: argparse.Namespace) -> bool:
 async def _read_flag_history(
     args: argparse.Namespace, transcripts: Sequence[Path]
 ) -> tuple[list[_record.Record], datetime | None]:
-    """The session's ``flagged`` records, from the subject's records in the
+    """The session's ``contaminated`` records, from the subject's records in the
     store when :func:`_has_store`, brought up to date with its transcripts, and
     when holding was switched on."""
     records = await _get_store(args).records(args.subject) if _has_store(args) else []
@@ -362,7 +377,7 @@ async def _drive_command(args: argparse.Namespace) -> None:
         call_timeout=args.call_timeout.total_seconds(),
         rescan_seconds=args.rescan.total_seconds(),
         botwatch=args.botwatch,
-        on_flag=tuple(args.on_flag) if args.on_flag is not None else None,
+        hooks=_to_hooks(args),
         sessions_dir=args.sessions_dir,
         projects_dir=args.projects_dir,
     )
@@ -535,13 +550,20 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
     _add_store_argument(parser)
     _add_states_argument(parser)
     parser.add_argument(
-        '--on-flag',
+        '--on-contamination',
         type=_parse_call,
         metavar='COMMAND',
         help='a command to run on each new stop, held or not, split as --call'
-        ' is, given on stdin a JSON object with the subject, session, state,'
-        ' count, first and last stop times, and whether the flag holds the'
-        ' session, and none of the session\'s text',
+        ' is, given on stdin a JSON object with the subject, session, reason,'
+        ' state, count, first and last stop times, and whether the mark holds'
+        ' the session, and none of the session\'s text',
+    )
+    parser.add_argument(
+        '--on-flag',
+        type=_parse_call,
+        metavar='COMMAND',
+        help='as --on-contamination, given the mark as before reasons: no reason,'
+        ' and the state `flagged` for `contaminated`',
     )
     parser.add_argument(
         '--call',
@@ -726,9 +748,10 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
     call.set_defaults(run=_call_command)
 
 
-def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
-    """Add ``flag list``, and ``flag clear`` and ``flag hold``: a person's
-    decisions on a flag."""
+def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
+    """Add ``list``, ``scan``, and ``clear`` and ``hold``: a person's decisions
+    on a mark; under ``flag``, the earlier name, ``legacy`` lists as before."""
+    flag.set_defaults(legacy=legacy)
     flag_commands = flag.add_subparsers(required=True, metavar='COMMAND')
     listing = flag_commands.add_parser(
         'list',
@@ -762,6 +785,12 @@ def _add_flag_commands(flag: argparse.ArgumentParser) -> None:
         '--audience',
         default='private',
         help='the audience of the records it appends (default: %(default)s)',
+    )
+    scan.add_argument(
+        '--on-contamination',
+        type=_parse_call,
+        metavar='COMMAND',
+        help='a command to run on a new stop, as drive\'s --on-contamination runs',
     )
     scan.add_argument(
         '--on-flag',
@@ -866,7 +895,18 @@ def _make_parser() -> argparse.ArgumentParser:
     _add_store_argument(needs_refs)
     needs_refs.set_defaults(run=_list_needs_refs)
 
-    _add_flag_commands(commands.add_parser('flag', help='act on a session\'s flag'))
+    _add_flag_commands(
+        commands.add_parser(
+            'contamination', help='act on a session\'s contamination mark'
+        ),
+        legacy=False,
+    )
+    _add_flag_commands(
+        commands.add_parser(
+            'flag', help='the contamination commands, by their earlier name'
+        ),
+        legacy=True,
+    )
 
     snapshot = commands.add_parser('snapshot', help='render subjects\' current state')
     _add_store_argument(snapshot)

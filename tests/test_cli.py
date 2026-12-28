@@ -414,9 +414,11 @@ def test_main__status__bad_arguments(
     assert excinfo.value.code == 2
 
 
-async def _flag(store_dir: Path, state: _record.FlagState) -> None:
+async def _flag(store_dir: Path, state: _record.ContaminationState) -> None:
     store = await GitStore.init(store_dir)
-    refused = _record.Refused(message='r1', time='2026-12-01T12:00:00Z', transcript='a')
+    refused = _record.Evidence(
+        message='r1', time='2026-12-01T12:00:00Z', transcript='a'
+    )
     await store.append(
         [_flagging.make_record('alpha', 'local_1', state, [refused], 'team')]
     )
@@ -429,7 +431,7 @@ def _read_flags(run: Run, store_dir: Path) -> list[tuple[object, object]]:
 
 
 def test_main__flag_list(run: Run, store_dir: Path) -> None:
-    asyncio.run(_flag(store_dir, 'flagged'))
+    asyncio.run(_flag(store_dir, 'contaminated'))
     listing = ('flag', 'list', '--store', str(store_dir))
     (flag,) = json.loads(run(*listing, '--json'))
     assert {key: flag[key] for key in ('subject', 'session', 'state', 'held')} == {
@@ -442,9 +444,104 @@ def test_main__flag_list(run: Run, store_dir: Path) -> None:
         [],
         ['flagged'],
     )
+    assert 'reason' not in flag
     assert run(*listing) == (
         'alpha: local_1: flagged, 1 stopped, the first at 2026-12-01T12:00:00Z\n'
     )
+
+
+def test_main__flag_list__keeps_its_fields(run: Run, store_dir: Path) -> None:
+    asyncio.run(_flag(store_dir, 'contaminated'))
+    (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
+    assert list(flag) == [
+        'subject',
+        'state',
+        'session',
+        'first',
+        'last',
+        'count',
+        'since',
+        'held',
+        'transcripts',
+        'holds',
+        'history',
+    ]
+    assert list(flag['history'][0]) == ['time', 'state', 'by']
+
+
+_LEGACY_FLAG = {
+    'time': '2026-12-01T12:00:00Z',
+    'subject': 'alpha',
+    'type': 'flagged',
+    'topic': 'flagged_local_1',
+    'title': 'Stopped by the model\'s safeguards',
+    'text': 'A reply was stopped.',
+    'audience': 'team',
+    'session': 'local_1',
+    'state': 'flagged',
+    'refusals': [{'message': 'r1', 'time': '2026-12-01T12:00:00Z', 'transcript': 'a'}],
+}
+
+
+def test_main__flag_clear__clears_a_mark_stored_as_flagged(
+    run: Run, store_dir: Path
+) -> None:
+    asyncio.run(GitStore.init(store_dir))
+    (store_dir / 'alpha').mkdir()
+    (store_dir / 'alpha' / 'log.jsonl').write_text(f'{json.dumps(_LEGACY_FLAG)}\n')
+    for args in (
+        ('add', '-f', 'alpha'),
+        ('-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'),
+    ):
+        subprocess.run(['git', '-C', str(store_dir), *args], check=True)
+    run(
+        'flag',
+        'clear',
+        '--store',
+        str(store_dir),
+        '--subject',
+        'alpha',
+        '--session',
+        'local_1',
+        '--by',
+        'karl',
+    )
+    (mark,) = json.loads(
+        run('contamination', 'list', '--store', str(store_dir), '--json')
+    )
+    assert (mark['state'], [entry['state'] for entry in mark['history']]) == (
+        'cleared',
+        ['contaminated', 'cleared'],
+    )
+    stored = [
+        json.loads(line)
+        for line in (store_dir / 'alpha' / 'log.jsonl').read_text().splitlines()
+    ]
+    assert [(record['type'], record['topic']) for record in stored] == [
+        ('flagged', 'flagged_local_1'),
+        ('contaminated', 'contaminated_refusal_local_1'),
+    ]
+
+
+def test_main__contamination_list(run: Run, store_dir: Path) -> None:
+    asyncio.run(_flag(store_dir, 'contaminated'))
+    (mark,) = json.loads(
+        run('contamination', 'list', '--store', str(store_dir), '--json')
+    )
+    assert {key: mark[key] for key in ('state', 'reason', 'label', 'evidence')} == {
+        'state': 'contaminated',
+        'reason': 'refusal',
+        'label': 'Stopped by the model\'s safeguards',
+        'evidence': [
+            {
+                'message': 'r1',
+                'time': '2026-12-01T12:00:00Z',
+                'transcript': 'a',
+                'kind': 'reply',
+            }
+        ],
+    }
+    assert [entry['state'] for entry in mark['history']] == ['contaminated']
 
 
 @pytest.mark.parametrize(
@@ -479,7 +576,7 @@ def test_main__flag_scan(
         for line in run('read', '--store', str(store_dir)).splitlines()
     ]
     assert sorted((record['type'], record['audience']) for record in records) == [
-        ('flagged', 'private'),
+        ('contaminated', 'private'),
         ('holding', 'private'),
     ]
     (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
@@ -502,29 +599,40 @@ def test_main__flag_scan__of_a_session_not_here(
 def test_main__flag_hold__with_a_bad_switch_on(
     run: Run, store_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    asyncio.run(_flag(store_dir, 'flagged'))
+    asyncio.run(_flag(store_dir, 'contaminated'))
     monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, 'soon')
     command = ('flag', 'hold', '--store', str(store_dir), '--subject', 'alpha')
     run(*command, '--session', 'local_1', '--by', 'portal')
-    assert _read_flags(run, store_dir) == [('flagged', None), ('flagged', 'portal')]
+    assert _read_flags(run, store_dir) == [
+        ('contaminated', None),
+        ('contaminated', 'portal'),
+    ]
 
 
 def test_main__flag_clear__since(run: Run, store_dir: Path) -> None:
-    asyncio.run(_flag(store_dir, 'flagged'))
+    asyncio.run(_flag(store_dir, 'contaminated'))
     (flag,) = json.loads(run('flag', 'list', '--store', str(store_dir), '--json'))
     command = ('flag', 'clear', '--store', str(store_dir), '--subject', 'alpha')
     run(*command, '--session', 'local_1', '--by', 'portal', '--since', flag['since'])
-    assert _read_flags(run, store_dir) == [('flagged', None), ('cleared', 'portal')]
+    assert _read_flags(run, store_dir) == [
+        ('contaminated', None),
+        ('cleared', 'portal'),
+    ]
 
 
 @pytest.mark.parametrize(
     ('state', 'args', 'code', 'message'),
     [
-        ('flagged', (), 2, 'run this in a terminal'),
+        ('contaminated', (), 2, 'run this in a terminal'),
         ('cleared', ('--by', 'portal'), 1, 'no standing flag'),
-        ('flagged', ('--by', 'portal', '--session', 'local_2'), 1, 'no standing flag'),
         (
-            'flagged',
+            'contaminated',
+            ('--by', 'portal', '--session', 'local_2'),
+            1,
+            'no standing flag',
+        ),
+        (
+            'contaminated',
             ('--by', 'portal', '--since', '2026-01-01T00:00:00Z'),
             1,
             'has changed since',
@@ -536,7 +644,7 @@ def test_main__flag_clear__refuses(
     run: Run,
     capsys: pytest.CaptureFixture[str],
     store_dir: Path,
-    state: _record.FlagState,
+    state: _record.ContaminationState,
     args: tuple[str, ...],
     code: int,
     message: str,
@@ -588,7 +696,7 @@ def test_main__claude_code__turns__holds_a_flagged_session(
         '[flagged: stopped at 2026-12-01T12:11:00+00:00; nothing of this session is'
         ' printed until a person clears the flag]\n'
     )
-    asyncio.run(_flag(store_dir, 'flagged'))
+    asyncio.run(_flag(store_dir, 'contaminated'))
     store = GitStore(store_dir)
     (flag,) = asyncio.run(store.records('alpha'))
     cleared = make_clear(flag, datetime(2026, 12, 1, 12, 9, 30, tzinfo=UTC))

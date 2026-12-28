@@ -10,8 +10,8 @@ from supercompactor import claude_code
 SWITCH_ON = datetime(2026, 12, 1, 12, 30, tzinfo=UTC)
 
 
-def _refused(message: str, minute: int, kind: str = 'reply') -> _record.Refused:
-    return _record.Refused.model_validate(
+def _refused(message: str, minute: int, kind: str = 'reply') -> _record.Evidence:
+    return _record.Evidence.model_validate(
         {
             'message': message,
             'time': f'2026-12-01T12:{minute:02d}:00.000Z',
@@ -22,14 +22,17 @@ def _refused(message: str, minute: int, kind: str = 'reply') -> _record.Refused:
 
 
 def _flag(
-    state: _record.FlagState, *refused: _record.Refused, by: str | None = None
+    state: _record.ContaminationState, *refused: _record.Evidence, by: str | None = None
 ) -> _record.Record:
     return _flagging.make_record('alpha', 'local_1', state, refused, 'team', by=by)
 
 
 def test_name_topic() -> None:
-    assert _flagging.name_topic('local_9cB-1') == 'flagged_local_9cb_1'
-    assert len(_flagging.name_topic('x' * 100)) == 64
+    assert (
+        _record.name_topic('local_9cB-1', 'refusal')
+        == 'contaminated_refusal_local_9cb_1'
+    )
+    assert len(_record.name_topic('x' * 100, 'refusal')) == 64
 
 
 _LOOKS_CLEAN = claude_code.Flags(
@@ -41,20 +44,20 @@ _LOOKS_CLEAN = claude_code.Flags(
     ('flags', 'history', 'expected'),
     [
         (claude_code.Flags((), None), [], None),
-        (claude_code.Flags((), None), [_flag('flagged', _refused('r1', 1))], None),
-        (_LOOKS_CLEAN, [_flag('flagged', _refused('r1', 1))], 'looks_clean'),
+        (claude_code.Flags((), None), [_flag('contaminated', _refused('r1', 1))], None),
+        (_LOOKS_CLEAN, [_flag('contaminated', _refused('r1', 1))], 'looks_clean'),
         (_LOOKS_CLEAN, [_flag('looks_clean', _refused('r1', 1))], None),
         (_LOOKS_CLEAN, [_flag('cleared', _refused('r1', 1))], None),
         (_LOOKS_CLEAN, [], 'looks_clean'),
         (
             _LOOKS_CLEAN,
-            [_flag('flagged', _refused('r1', 1), _refused('w1', 2, 'call'))],
+            [_flag('contaminated', _refused('r1', 1), _refused('w1', 2, 'call'))],
             None,
         ),
         (
             _LOOKS_CLEAN,
             [_flag('looks_clean', _refused('r1', 1), _refused('w1', 2, 'call'))],
-            'flagged',
+            'contaminated',
         ),
     ],
 )
@@ -68,7 +71,7 @@ def test_update(
 
 
 def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
-    history = [_flag('flagged', _refused('r1', 1), _refused('w1', 2, 'call'))]
+    history = [_flag('contaminated', _refused('r1', 1), _refused('w1', 2, 'call'))]
     record = _flagging.record_stopped_call(
         'alpha',
         'local_1',
@@ -77,8 +80,8 @@ def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
         _refused('w2', 3, 'call'),
         audience='team',
     )
-    assert (record.state, [refused.message for refused in record.refusals]) == (
-        'flagged',
+    assert (record.state, [refused.message for refused in record.evidence]) == (
+        'contaminated',
         ['r1', 'w1', 'w2'],
     )
 
@@ -87,21 +90,25 @@ def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
     ('history', 'enforce_from', 'held'),
     [
         pytest.param([], SWITCH_ON, False, id='none'),
-        pytest.param([_flag('flagged', _refused('r1', 40))], None, False, id='off'),
-        pytest.param([_flag('flagged', _refused('r1', 40))], SWITCH_ON, True, id='new'),
+        pytest.param(
+            [_flag('contaminated', _refused('r1', 40))], None, False, id='off'
+        ),
+        pytest.param(
+            [_flag('contaminated', _refused('r1', 40))], SWITCH_ON, True, id='new'
+        ),
         pytest.param(
             [_flag('looks_clean', _refused('r1', 40))], SWITCH_ON, True, id='rewound'
         ),
         pytest.param(
-            [_flag('flagged', _refused('r1', 10))],
+            [_flag('contaminated', _refused('r1', 10))],
             SWITCH_ON,
             False,
             id='before-the-switch',
         ),
         pytest.param(
             [
-                _flag('flagged', _refused('r1', 10)),
-                _flag('flagged', _refused('r1', 10), by='karl'),
+                _flag('contaminated', _refused('r1', 10)),
+                _flag('contaminated', _refused('r1', 10), by='karl'),
             ],
             SWITCH_ON,
             True,
@@ -109,7 +116,7 @@ def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
         ),
         pytest.param(
             [
-                _flag('flagged', _refused('r1', 40)),
+                _flag('contaminated', _refused('r1', 40)),
                 _flag('cleared', _refused('r1', 40)),
             ],
             SWITCH_ON,
@@ -118,9 +125,9 @@ def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
         ),
         pytest.param(
             [
-                _flag('flagged', _refused('r1', 10), by='karl'),
+                _flag('contaminated', _refused('r1', 10), by='karl'),
                 _flag('cleared', _refused('r1', 10), by='karl'),
-                _flag('flagged', _refused('r1', 10), _refused('r2', 15)),
+                _flag('contaminated', _refused('r1', 10), _refused('r2', 15)),
             ],
             SWITCH_ON,
             False,
@@ -128,9 +135,9 @@ def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
         ),
         pytest.param(
             [
-                _flag('flagged', _refused('r1', 40)),
+                _flag('contaminated', _refused('r1', 40)),
                 _flag('cleared', _refused('r1', 40)),
-                _flag('flagged', _refused('r1', 40), _refused('r2', 45)),
+                _flag('contaminated', _refused('r1', 40), _refused('r2', 45)),
             ],
             SWITCH_ON,
             True,
@@ -205,18 +212,21 @@ def test_record_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_is_held__on_an_unreadable_switch_on() -> None:
-    flag = _flag('flagged', _refused('r1', 10))
+    flag = _flag('contaminated', _refused('r1', 10))
     assert _flagging.is_held([flag], _flagging.UNREADABLE_SWITCH_ON)
 
 
 def test_list_flags_and_read_history() -> None:
-    first = _flag('flagged', _refused('r1', 1))
-    other = _flagging.make_record('alpha', 'local_2', 'flagged', (), 'team')
+    first = _flag('contaminated', _refused('r1', 1))
+    other = _flagging.make_record('alpha', 'local_2', 'contaminated', (), 'team')
     cleared = _flag('cleared', _refused('r1', 1), by='karl')
     raw = [json.loads(record.to_json()) for record in (first, other, cleared)]
-    assert [flag.state for flag in _flagging.list_flags(raw)] == ['cleared', 'flagged']
+    assert [flag.state for flag in _flagging.list_flags(raw)] == [
+        'cleared',
+        'contaminated',
+    ]
     assert [flag.state for flag in _flagging.read_history(raw, 'local_1')] == [
-        'flagged',
+        'contaminated',
         'cleared',
     ]
     assert _flagging.find_clear_time(
@@ -239,22 +249,22 @@ def _at_time(record: _record.Record, minute: int) -> _record.Record:
 @pytest.mark.parametrize(
     ('history', 'enforce_from', 'holds'),
     [
-        pytest.param([_flag('flagged', _refused('r1', 40))], None, [], id='off'),
+        pytest.param([_flag('contaminated', _refused('r1', 40))], None, [], id='off'),
         pytest.param(
-            [_flag('flagged', _refused('r1', 10))],
+            [_flag('contaminated', _refused('r1', 10))],
             SWITCH_ON,
             [],
             id='before-the-switch',
         ),
         pytest.param(
-            [_flag('flagged', _refused('r1', 40), _refused('r2', 45))],
+            [_flag('contaminated', _refused('r1', 40), _refused('r2', 45))],
             SWITCH_ON,
             [_hold('2026-12-01T11:40:00Z')],
             id='holding',
         ),
         pytest.param(
             [
-                _at_time(_flag('flagged', _refused('r1', 40)), 41),
+                _at_time(_flag('contaminated', _refused('r1', 40)), 41),
                 _at_time(_flag('cleared', _refused('r1', 40), by='karl'), 50),
             ],
             SWITCH_ON,
@@ -263,8 +273,8 @@ def _at_time(record: _record.Record, minute: int) -> _record.Record:
         ),
         pytest.param(
             [
-                _at_time(_flag('flagged', _refused('r1', 10)), 11),
-                _at_time(_flag('flagged', _refused('r1', 10), by='karl'), 50),
+                _at_time(_flag('contaminated', _refused('r1', 10)), 11),
+                _at_time(_flag('contaminated', _refused('r1', 10), by='karl'), 50),
             ],
             SWITCH_ON,
             [_hold('2026-12-01T11:10:00Z')],
@@ -272,9 +282,11 @@ def _at_time(record: _record.Record, minute: int) -> _record.Record:
         ),
         pytest.param(
             [
-                _at_time(_flag('flagged', _refused('r1', 40)), 41),
+                _at_time(_flag('contaminated', _refused('r1', 40)), 41),
                 _at_time(_flag('cleared', _refused('r1', 40), by='karl'), 50),
-                _at_time(_flag('flagged', _refused('r1', 40), _refused('r2', 55)), 56),
+                _at_time(
+                    _flag('contaminated', _refused('r1', 40), _refused('r2', 55)), 56
+                ),
             ],
             SWITCH_ON,
             [
@@ -307,7 +319,7 @@ def _summary(time: str, transcript: str, **source: object) -> dict[str, object]:
 
 
 def test_leave_out_held(tmp_path: Path) -> None:
-    flag = _at_time(_flag('flagged', _refused('r1', 40)), 41)
+    flag = _at_time(_flag('contaminated', _refused('r1', 40)), 41)
     cleared = _at_time(_flag('cleared', _refused('r1', 40), by='karl'), 50)
     raw = [
         _summary('2026-12-01T11:30:00Z', 'a'),
@@ -332,7 +344,9 @@ def test_leave_out_held(tmp_path: Path) -> None:
 def test_leave_out_held__merges_the_holds_of_sessions_sharing_a_transcript(
     tmp_path: Path,
 ) -> None:
-    def flag(session: str, state: _record.FlagState, minute: int) -> dict[str, object]:
+    def flag(
+        session: str, state: _record.ContaminationState, minute: int
+    ) -> dict[str, object]:
         record = _flagging.make_record(
             'alpha',
             session,
@@ -345,9 +359,9 @@ def test_leave_out_held__merges_the_holds_of_sessions_sharing_a_transcript(
         return raw
 
     raw = [
-        flag('local_1', 'flagged', 41),
+        flag('local_1', 'contaminated', 41),
         flag('local_1', 'cleared', 45),
-        flag('local_2', 'flagged', 50),
+        flag('local_2', 'contaminated', 50),
         _summary('2026-12-01T12:55:00Z', 'a'),
     ]
     shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path, tmp_path)
@@ -355,13 +369,13 @@ def test_leave_out_held__merges_the_holds_of_sessions_sharing_a_transcript(
 
 
 def test_update__keeps_a_stop_whose_transcript_went() -> None:
-    latest = _flag('flagged', _refused('r1', 40), _refused('r2', 42))
+    latest = _flag('contaminated', _refused('r1', 40), _refused('r2', 42))
     flags = claude_code.Flags(
         refusals=(
             claude_code.Refusal(
                 message='r2', time=_refused('r2', 42).time, transcript='a'
             ),
         ),
-        state='flagged',
+        state='contaminated',
     )
     assert _flagging.update('alpha', 'local_1', flags, [latest], 'team') is None

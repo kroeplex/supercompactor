@@ -41,7 +41,7 @@ def make_clear(flag: dict[str, object], time: datetime) -> _record.Record:
         'alpha',
         'local_1',
         'cleared',
-        _record.Record.model_validate(flag).refusals,
+        _record.Record.model_validate(flag).evidence,
         'team',
         by='karl',
     )

@@ -4,7 +4,7 @@ The latest record on a topic wins, by when what it describes happened (its
 ``as_of``, or else its ``time``), so a backfilled record about the past doesn't
 override a newer one. A topic whose latest record is ``needs_user`` needs the
 user until a later record on it says otherwise, and one whose latest record is
-``topic_dormant`` is parked until another arrives. A ``flagged`` topic needs
+``topic_dormant`` is parked until another arrives. A ``contaminated`` topic needs
 the user while its flag stands, and is dormant once it ends. A topic whose latest record
 is backfilled is history: it's listed apart, not as current.
 
@@ -34,9 +34,9 @@ _STATES: dict[str, TopicState] = {
 def _judge_topic(record: _record.Record) -> TopicState:
     """A topic's state by its latest record: a standing flag needs the user,
     and an ended one is dormant."""
-    if record.type == 'flagged':
+    if record.type == 'contaminated':
         state: TopicState = (
-            'needs_user' if record.state in _record.STANDING_FLAGS else 'dormant'
+            'needs_user' if record.state in _record.STANDING_STATES else 'dormant'
         )
     else:
         state = _STATES.get(record.type, 'open')

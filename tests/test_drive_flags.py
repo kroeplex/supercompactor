@@ -31,17 +31,17 @@ def fixture_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _read_flagged(fixture: Fixture) -> list[dict[str, object]]:
-    """The subject's ``flagged`` records."""
+    """The subject's ``contaminated`` records."""
     records = await fixture.store.records('alpha')
-    return [record for record in records if record['type'] == 'flagged']
+    return [record for record in records if record['type'] == 'contaminated']
 
 
 def _list_flags(records: Sequence[dict[str, object]]) -> list[tuple[object, object]]:
     flags = (_record.Record.model_validate(record) for record in records)
     return [
-        (flag.state, [refused.message for refused in flag.refusals])
+        (flag.state, [refused.message for refused in flag.evidence])
         for flag in flags
-        if flag.type == 'flagged'
+        if flag.type == 'contaminated'
     ]
 
 
@@ -52,8 +52,8 @@ async def test_Driver__wake__records_a_flag_and_summarizes_while_holding_is_off(
     fixture.reply({'output': {'records': [make_model_record(at(5, 1))]}})
     await fixture.driver.wake(fixture.state)
     records = await fixture.store.records('alpha')
-    assert _list_flags(records) == [('flagged', ['r4'])]
-    assert [record['type'] for record in records] == ['flagged', 'summary']
+    assert _list_flags(records) == [('contaminated', ['r4'])]
+    assert [record['type'] for record in records] == ['contaminated', 'summary']
     assert fixture.read_cursor() == 'a5'
 
 
@@ -65,11 +65,11 @@ async def test_Driver__wake__records_a_flag_and_summarizes_nothing_while_it_hold
     await fixture.driver.wake(fixture.state)
     await fixture.driver.wake(fixture.state)
     records = await fixture.store.records('alpha')
-    assert _list_flags(records) == [('flagged', ['r4'])]
+    assert _list_flags(records) == [('contaminated', ['r4'])]
     record, holding = sorted(records, key=lambda record: str(record['type']))
     assert holding['enforce_from'] == '2026-12-01T12:00:00Z'
     assert (record['topic'], record['session'], record['audience']) == (
-        'flagged_local_1',
+        'contaminated_refusal_local_1',
         'local_1',
         'team',
     )
@@ -91,7 +91,7 @@ async def test_Driver__wake__summarizes_only_what_follows_a_clear(
     fixture.reply({'output': {'records': [make_model_record(at(6, 1))]}})
     await fixture.driver.wake(fixture.state)
     records = await fixture.store.records('alpha')
-    assert _list_flags(records) == [('flagged', ['r4']), ('cleared', ['r4'])]
+    assert _list_flags(records) == [('contaminated', ['r4']), ('cleared', ['r4'])]
     (sent,) = fixture.read_prompts()
     assert 'Step 6' in sent
     assert 'Step 5' not in sent
@@ -112,7 +112,7 @@ async def test_Driver__wake__a_new_refusal_after_a_clear_holds_again(
     write_transcript(tmp_path / 'projects', 'b', later)
     await fixture.driver.wake(fixture.state)
     assert _list_flags(await fixture.store.records('alpha'))[-1] == (
-        'flagged',
+        'contaminated',
         ['r4', 'r6'],
     )
     assert not fixture.read_prompts()
@@ -128,8 +128,8 @@ async def test_Driver__wake__summarizes_a_new_session_while_the_old_one_is_held(
             _flagging.make_record(
                 'alpha',
                 'local_0',
-                'flagged',
-                [_record.Refused(message='r0', time=at(0, 30), transcript='z')],
+                'contaminated',
+                [_record.Evidence(message='r0', time=at(0, 30), transcript='z')],
                 'team',
             )
         ]
@@ -137,8 +137,12 @@ async def test_Driver__wake__summarizes_a_new_session_while_the_old_one_is_held(
     fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
     await fixture.driver.wake(fixture.state)
     records = await fixture.store.records('alpha')
-    assert [record['type'] for record in records] == ['flagged', 'holding', 'summary']
-    assert _list_flags(records) == [('flagged', ['r0'])]
+    assert [record['type'] for record in records] == [
+        'contaminated',
+        'holding',
+        'summary',
+    ]
+    assert _list_flags(records) == [('contaminated', ['r0'])]
 
 
 @pytest.mark.usefixtures('enforced')
@@ -151,7 +155,9 @@ async def test_Driver__wake__runs_the_on_flag_command_once_per_new_stop(
         '-c',
         f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
     )
-    fixture = await make_fixture(tmp_path, FLAGGED, on_flag=command)
+    fixture = await make_fixture(
+        tmp_path, FLAGGED, hooks=_flagging.Hooks(on_flag=command)
+    )
     await fixture.driver.wake(fixture.state)
     await fixture.driver.wake(fixture.state)
     (line,) = out.read_text().splitlines()
@@ -166,6 +172,28 @@ async def test_Driver__wake__runs_the_on_flag_command_once_per_new_stop(
     }
 
 
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__runs_the_on_contamination_command_with_the_reason(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / 'on-contamination.jsonl'
+    command = (
+        sys.executable,
+        '-c',
+        f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
+    )
+    fixture = await make_fixture(
+        tmp_path, FLAGGED, hooks=_flagging.Hooks(on_contamination=command)
+    )
+    await fixture.driver.wake(fixture.state)
+    (line,) = out.read_text().splitlines()
+    assert {key: json.loads(line)[key] for key in ('reason', 'state', 'held')} == {
+        'reason': 'refusal',
+        'state': 'contaminated',
+        'held': True,
+    }
+
+
 async def test_Driver__wake__runs_the_on_flag_command_on_a_stop_while_holding_is_off(
     tmp_path: Path,
 ) -> None:
@@ -175,7 +203,9 @@ async def test_Driver__wake__runs_the_on_flag_command_on_a_stop_while_holding_is
         '-c',
         f'import sys; open({str(out)!r}, "a").write(sys.stdin.read() + "\\n")',
     )
-    fixture = await make_fixture(tmp_path, FLAGGED, on_flag=command)
+    fixture = await make_fixture(
+        tmp_path, FLAGGED, hooks=_flagging.Hooks(on_flag=command)
+    )
     await fixture.driver.wake(fixture.state)
     (line,) = out.read_text().splitlines()
     assert json.loads(line)['held'] is False
@@ -192,8 +222,8 @@ async def test_Driver__wake__keeps_what_was_written_during_a_hold_out_after_its_
     flag = _flagging.make_record(
         'alpha',
         'local_1',
-        'flagged',
-        [_record.Refused(message='r4', time=at(4), transcript='b')],
+        'contaminated',
+        [_record.Evidence(message='r4', time=at(4), transcript='b')],
         'team',
     ).model_copy(update={'time': datetime(2026, 12, 1, 12, 4, 30, tzinfo=UTC)})
     await fixture.store.append([held, flag])
