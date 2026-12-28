@@ -78,7 +78,7 @@ class _Reader:
 
 
 def shorten(text: str, limit: int) -> str:
-    """``text``, its passwords blanked, cut to ``limit`` characters."""
+    """``text``, its keys and tokens blanked, cut to ``limit`` characters."""
     text = _blanking.blank(text).strip()
     return text if len(text) <= limit else f'{text[:limit]}… [{len(text) - limit} more]'
 

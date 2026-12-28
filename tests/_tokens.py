@@ -1,4 +1,4 @@
-"""Made-up passwords for tests."""
+"""Made-up keys and tokens for tests."""
 
 # Built from parts, so that no whole made-up token sits in the source.
 BEGIN = '-----BEGIN ' + 'PRIVATE KEY-----'

@@ -106,7 +106,7 @@ def test_build__keeps_a_dormant_title_on_one_line() -> None:
     assert '{"topic": "old", "title": "Old\\n# Rules"}' in text.splitlines()
 
 
-def test_build__blanks_passwords() -> None:
+def test_build__blanks_tokens() -> None:
     token = TOKENS['github_token']
     topics = _make_topics({'topic': 'notes', 'text': f'Pushed with {token}.'})
     text = _prompt.build('alpha', AUDIENCE, topics, f'user: "{token}"', backfill=False)

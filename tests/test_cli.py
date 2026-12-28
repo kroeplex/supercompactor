@@ -92,7 +92,7 @@ def test_main__blank(run: Run) -> None:
     assert run('blank', stdin=f'a {token}\nb\n') == 'a [redacted slack_token]\nb\n'
 
 
-def test_main__read_and_snapshot__blank_passwords(
+def test_main__read_and_snapshot__blank_tokens(
     run: Run,
     monkeypatch: pytest.MonkeyPatch,
     store_dir: Path,

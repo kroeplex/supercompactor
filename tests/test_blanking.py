@@ -71,6 +71,14 @@ def test_shorten__blanks_before_cutting() -> None:
             'postgres://app:' + 'hunter2' + '@db.example.com:5432/app',
             'postgres://app:[redacted url_password]@db.example.com:5432/app',
         ),
+        (
+            'https://u:' + 'p@ss' + '@host/x?mail=a@b.com',
+            'https://u:[redacted url_password]@host/x?mail=a@b.com',
+        ),
+        (
+            'redis://:' + 'hunter2' + '@cache:6379',
+            'redis://:[redacted url_password]@cache:6379',
+        ),
     ],
 )
 def test_blank__keeps_labels(text: str, blanked: str) -> None:
@@ -97,3 +105,8 @@ def test_blank__a_bare_header_stops_where_a_key_could() -> None:
 )
 def test_blank__leaves_lookalikes(text: str) -> None:
     assert _blanking.blank(text) == text
+
+
+def test_blank__a_url_password_stays_in_its_string() -> None:
+    record = json.dumps({'a': 'see http://host:80', 'b': '@ops'}, separators=(',', ':'))
+    assert _blanking.blank(record) == record

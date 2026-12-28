@@ -4,8 +4,9 @@ stored.
 
 Text is blanked before it's cut to length, so a value cut in two is still
 blanked whole. A private key's body ends at the first character a key can't
-hold, end marker or not, so the text around one with no end survives, as does
-JSON holding a key file whose newlines are written ``\\n``. A value found by its
+hold, end marker or not, so a header with no end takes only the words after it
+up to there, and JSON holding a key file whose newlines are written ``\\n``
+stays valid. A password in a URL stays inside its JSON string. A value found by its
 label, such as an AWS secret key's, keeps the label.
 
 Formats with no shape of their own, such as a password in a config file, are
@@ -43,7 +44,7 @@ _FORMATS: dict[str, str] = {
     'pypi_token': r'\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}',
     'huggingface_token': r'\bhf_[A-Za-z]{34}\b',
     'jwt': r'\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+',
-    'url_password': r'(?<=://)(?P<url_password_label>[^/\s:@]+:)[^/\s@]+(?=@)',
+    'url_password': r'(?<=://)(?P<url_password_label>[^/\s:@"\\]*:)[^/\s"\\]+(?=@)',
 }
 """Each kind's pattern. A group named ``<kind>_label`` is kept."""
 
