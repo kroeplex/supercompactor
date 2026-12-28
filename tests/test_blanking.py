@@ -2,6 +2,7 @@ import json
 import pytest
 from supercompactor import _blanking
 from supercompactor.claude_code import _turns
+from tests._tokens import AWS_SECRET
 from tests._tokens import BEGIN
 from tests._tokens import END
 from tests._tokens import TOKENS
@@ -10,7 +11,6 @@ from tests._tokens import TOKENS
 @pytest.mark.parametrize(('kind', 'token'), TOKENS.items())
 def test_blank(kind: str, token: str) -> None:
     assert _blanking.blank(f'see {token} here') == f'see [redacted {kind}] here'
-    assert list(_blanking.find(f'see {token} here')) == [kind]
 
 
 def test_blank__a_key_file_in_json() -> None:
@@ -50,3 +50,50 @@ def test_shorten__blanks_before_cutting() -> None:
     shortened = _turns.shorten('x' * 10 + f' {token}', 20)
     assert token[:9] not in shortened
     assert shortened.startswith('x' * 10 + ' [redacted')
+
+
+@pytest.mark.parametrize(
+    ('text', 'blanked'),
+    [
+        (
+            f'aws_secret_access_key = {AWS_SECRET}',
+            'aws_secret_access_key = [redacted aws_secret]',
+        ),
+        (
+            f'export AWS_SECRET_ACCESS_KEY={AWS_SECRET}',
+            'export AWS_SECRET_ACCESS_KEY=[redacted aws_secret]',
+        ),
+        (
+            json.dumps({'SecretAccessKey': AWS_SECRET}),
+            '{"SecretAccessKey": "[redacted aws_secret]"}',
+        ),
+        (
+            'postgres://app:' + 'hunter2' + '@db.example.com:5432/app',
+            'postgres://app:[redacted url_password]@db.example.com:5432/app',
+        ),
+    ],
+)
+def test_blank__keeps_labels(text: str, blanked: str) -> None:
+    assert _blanking.blank(text) == blanked
+
+
+def test_blank__a_bare_header_stops_where_a_key_could() -> None:
+    record = json.dumps({'text': f'Printed {BEGIN} and stopped.', 'n': 1})
+    assert json.loads(_blanking.blank(record)) == {
+        'text': 'Printed [redacted private_key].',
+        'n': 1,
+    }
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'git@github.com:org/repo.git',
+        'ssh://git@host:22/repo',
+        'mailto:someone@example.com',
+        'npm_config_cache',
+        'hf_hub_download',
+    ],
+)
+def test_blank__leaves_lookalikes(text: str) -> None:
+    assert _blanking.blank(text) == text

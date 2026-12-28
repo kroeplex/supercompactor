@@ -22,13 +22,13 @@ from . import _status
 from . import _store
 from . import _wait
 from . import claude_code
+from collections.abc import Iterable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from typing import NoReturn
-from typing import TextIO
 
 _STORE_VARIABLE = 'SUPERCOMPACTOR_STORE'
 
@@ -79,11 +79,11 @@ def _get_store(args: argparse.Namespace) -> _git_store.GitStore:
     return _git_store.GitStore(path)
 
 
-def _parse_records(stdin: TextIO, subject: str | None) -> list[_record.Record]:
+def _parse_records(lines: Iterable[str], subject: str | None) -> list[_record.Record]:
     """Records from JSON lines, each given the current time if it has none."""
     now = datetime.now(UTC)
     records = []
-    for number, line in enumerate(stdin, start=1):
+    for number, line in enumerate(lines, start=1):
         if line.strip():
             try:
                 data = json.loads(line)
@@ -107,7 +107,7 @@ async def _init(args: argparse.Namespace) -> None:
 
 
 async def _append(args: argparse.Namespace) -> None:
-    records = _parse_records(sys.stdin, args.subject)
+    records = _parse_records(map(_blanking.blank, sys.stdin), args.subject)
     if not records:
         _fail('no records on stdin')
     print(await _get_store(args).append(records))
@@ -202,8 +202,7 @@ async def _scan_flag(args: argparse.Namespace) -> None:
         )
 
 
-async def _blank(args: argparse.Namespace) -> None:
-    del args
+async def _blank(_args: argparse.Namespace) -> None:
     sys.stdout.write(_blanking.blank(sys.stdin.read()))
 
 
@@ -264,9 +263,9 @@ async def _status_command(args: argparse.Namespace) -> None:
         all_subjects=args.all,
     )
     if args.json:
-        print(json.dumps(_status.to_json(statuses), indent=2))
+        print(_blanking.blank(json.dumps(_status.to_json(statuses), indent=2)))
     else:
-        print(_status.render_text(statuses), end='')
+        print(_blanking.blank(_status.render_text(statuses)), end='')
 
 
 async def _transcript(args: argparse.Namespace) -> None:
@@ -849,6 +848,7 @@ def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
         command.set_defaults(run=_decide_flag, decision=decision)
 
 
+# FIXME: Move the parser to a module of its own, at pylint's line limit here.
 def _make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='supercompactor',
@@ -918,10 +918,7 @@ def _make_parser() -> argparse.ArgumentParser:
     )
 
     blank = commands.add_parser(
-        'blank',
-        help='copy stdin to stdout with each password blanked',
-        description='Copy stdin to stdout, each password in it replaced by'
-        ' [redacted <kind>]. The kinds: ' + ', '.join(_blanking.KINDS) + '.',
+        'blank', help=_blanking.HELP, description=_blanking.DESCRIPTION
     )
     blank.set_defaults(run=_blank)
 
