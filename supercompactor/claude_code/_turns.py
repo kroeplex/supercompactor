@@ -19,6 +19,7 @@ every read here skips them.
 import json
 import os
 import re
+from .. import _blanking
 from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -77,7 +78,8 @@ class _Reader:
 
 
 def shorten(text: str, limit: int) -> str:
-    text = text.strip()
+    """``text``, its keys and tokens blanked, cut to ``limit`` characters."""
+    text = _blanking.blank(text).strip()
     return text if len(text) <= limit else f'{text[:limit]}… [{len(text) - limit} more]'
 
 

@@ -9,6 +9,7 @@ structure.
 """
 
 import json
+from . import _blanking
 from . import _snapshot
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -115,4 +116,4 @@ def build(
         '',
         json.dumps(window, ensure_ascii=False),
     ]
-    return '\n'.join(lines) + '\n'
+    return _blanking.blank('\n'.join(lines) + '\n')

@@ -24,6 +24,8 @@ from tests._claude_code import reply
 from tests._claude_code import write_history
 from tests._records import make_clear
 from tests._records import make_record
+from tests._tokens import BEGIN
+from tests._tokens import TOKENS
 
 Run = Callable[..., str]
 """Runs the command with ``argv`` and an optional ``stdin``, returning stdout."""
@@ -83,6 +85,46 @@ def test_main__append_read_and_snapshot(
     snapshots = json.loads(run('snapshot', '--json'))
     assert [snapshot['subject'] for snapshot in snapshots] == ['alpha', 'beta']
     assert run('snapshot', '--audience', 'private') == ''
+
+
+def test_main__blank(run: Run) -> None:
+    token = TOKENS['slack_token']
+    assert run('blank', stdin=f'a {token}\nb\n') == 'a [redacted slack_token]\nb\n'
+
+
+def test_main__read_and_snapshot__blank_tokens(
+    run: Run,
+    monkeypatch: pytest.MonkeyPatch,
+    store_dir: Path,
+) -> None:
+    run('init', str(store_dir))
+    monkeypatch.setenv('SUPERCOMPACTOR_STORE', str(store_dir))
+    token = TOKENS['aws_key']
+    record = make_record(subject='alpha', text=f'Used {token} to test.')
+    run('append', stdin=record.to_json() + '\n')
+    outputs = [run('read'), run('snapshot'), run('snapshot', '--json')]
+    assert all(token not in output for output in outputs)
+    assert all('[redacted aws_key]' in output for output in outputs)
+    history = subprocess.run(
+        ['git', '-C', str(store_dir), 'log', '-p', '--all'],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    assert token not in history
+
+
+def test_main__read__a_bare_key_header_keeps_lines_whole(
+    run: Run,
+    monkeypatch: pytest.MonkeyPatch,
+    store_dir: Path,
+) -> None:
+    run('init', str(store_dir))
+    monkeypatch.setenv('SUPERCOMPACTOR_STORE', str(store_dir))
+    record = make_record(subject='alpha', text=f'Printed {BEGIN}')
+    run('append', stdin=record.to_json() + '\n')
+    (line,) = run('read').splitlines()
+    assert json.loads(line)['record']['text'] == 'Printed [redacted private_key]'
 
 
 def test_main__snapshot__every_branch(run: Run, tmp_path: Path) -> None:
@@ -706,3 +748,16 @@ def test_main__claude_code__turns__holds_a_flagged_session(
     assert 'Step 6' in after
     assert 'Step 5' not in after
     assert '[flagged' not in after
+
+
+def test_main__status__blanks(
+    run: Run, store_dir: Path, mocker: pytest_mock.MockerFixture
+) -> None:
+    run('init', str(store_dir))
+    token = TOKENS['npm_token']
+    mocker.patch.object(_status, 'check', return_value=[])
+    mocker.patch.object(_status, 'to_json', return_value=[{'open_step': token}])
+    mocker.patch.object(_status, 'render_text', return_value=f'step: {token}\n')
+    status = ('status', '--store', str(store_dir), '--states', str(store_dir))
+    assert run(*status) == 'step: [redacted npm_token]\n'
+    assert json.loads(run(*status, '--json')) == [{'open_step': '[redacted npm_token]'}]
