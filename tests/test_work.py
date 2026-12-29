@@ -313,7 +313,11 @@ def test_read_work__a_subagent_run_in_the_foreground_and_resumed_keeps_its_name(
     entries = [
         prompt('u1', 'Go'),
         _call('a1', 't1', 'Agent', description='Build it', prompt='Build it.'),
-        tool_result('r1', 't1', 'Built it.\nagentId: b1 (use SendMessage …)'),
+        tool_result(
+            'r1',
+            't1',
+            'Built it, as agentId: z9 asked.\nagentId: b1 (use SendMessage …)',
+        ),
         *_resume('s', 't2', _RESUMED),
         _end('a2'),
     ]

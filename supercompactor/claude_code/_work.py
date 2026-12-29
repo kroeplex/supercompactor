@@ -56,7 +56,7 @@ subagent's task ID."""
 
 _AGENT_ID = re.compile(r'\bagentId: ([\w-]+)')
 """A subagent's ID in its ``Agent`` call's result, run in the foreground or
-not."""
+not: the last match, since a foreground run's report comes before it."""
 
 _NOTIFICATION = '<task-notification>'
 _NOTIFIED_TASK = re.compile(r'<task-id>([^<\s]+)</task-id>')
@@ -153,14 +153,14 @@ class _Reader:
     """``update_plan`` calls awaiting their results, by call ID."""
 
     calls: dict[str, _Call] = field(default_factory=dict)
-    """Background-capable tool calls' IDs to their descriptions."""
+    """Background-capable tool calls' IDs to their tool names and descriptions."""
 
     tasks: dict[str, str] = field(default_factory=dict)
     """Running background tasks: their IDs to descriptions."""
 
     agents: dict[str, str] = field(default_factory=dict)
-    """Every background subagent launched: its task ID to its description, for
-    a ``SendMessage`` that resumes it."""
+    """Every subagent launched, in the background or not: its ID to its
+    description, for a ``SendMessage`` that resumes it."""
 
     cron_calls: dict[str, _CronCall] = field(default_factory=dict)
     """``CronCreate`` calls awaiting their results, by call ID."""
@@ -283,7 +283,8 @@ def _note_result(
     reader: _Reader, block: dict[str, object], time: datetime | None
 ) -> None:
     """Note a tool result, written at <time>: an ``update_plan`` call's, or one
-    that started a background task or scheduled a prompt."""
+    that started or resumed a background task, named a subagent or scheduled a
+    prompt."""
     call_id = str(block.get('tool_use_id', ''))
     text = _turns.flatten(block.get('content')).strip()
     plan = reader.plans.pop(call_id, None)
@@ -292,9 +293,9 @@ def _note_result(
     launched = _LAUNCHED.match(text)
     resumed = _RESUMED.search(text)
     scheduled = _SCHEDULED.match(text)
-    agent = _AGENT_ID.search(text) if call and call.name in _AGENT_TOOLS else None
-    if call is not None and agent:
-        reader.agents[agent.group(1)] = call.description
+    agent_ids = _AGENT_ID.findall(text) if call and call.name in _AGENT_TOOLS else []
+    if call is not None and agent_ids:
+        reader.agents[agent_ids[-1]] = call.description
     if plan is not None and block.get('is_error') is not True:
         _update_plan(reader, plan)
     elif launched and call is not None:
