@@ -54,6 +54,10 @@ _RESUMED = re.compile(r'"resumedAgentId"\s*:\s*"([\w-]+)"')
 """A ``SendMessage`` result that resumed a subagent in the background, and the
 subagent's task ID."""
 
+_AGENT_ID = re.compile(r'\bagentId: ([\w-]+)')
+"""A subagent's ID in its ``Agent`` call's result, run in the foreground or
+not."""
+
 _NOTIFICATION = '<task-notification>'
 _NOTIFIED_TASK = re.compile(r'<task-id>([^<\s]+)</task-id>')
 _SCHEDULED = re.compile(
@@ -85,6 +89,7 @@ _KEYWORDS = (
     'moved to the background',
     'manually backgrounded',
     'resumedAgentId',
+    'agentId: ',
     'Scheduled',
     _UPDATE_PLAN,
     _WRAP_UP,
@@ -121,6 +126,12 @@ class _CronCall:
 
 
 @dataclass(frozen=True)
+class _Call:
+    name: str
+    description: str
+
+
+@dataclass(frozen=True)
 class _Cron:
     call: _CronCall
     cron_id: str
@@ -141,14 +152,11 @@ class _Reader:
     plans: dict[str, dict[str, object]] = field(default_factory=dict)
     """``update_plan`` calls awaiting their results, by call ID."""
 
-    calls: dict[str, str] = field(default_factory=dict)
+    calls: dict[str, _Call] = field(default_factory=dict)
     """Background-capable tool calls' IDs to their descriptions."""
 
     tasks: dict[str, str] = field(default_factory=dict)
     """Running background tasks: their IDs to descriptions."""
-
-    agent_calls: set[str] = field(default_factory=set)
-    """The IDs of the calls among ``calls`` that launch a subagent."""
 
     agents: dict[str, str] = field(default_factory=dict)
     """Every background subagent launched: its task ID to its description, for
@@ -243,9 +251,7 @@ def _note_call(reader: _Reader, block: dict[str, object]) -> None:
     elif name == _TASK_STOP:
         reader.tasks.pop(str(tool_input.get('task_id')), None)
     elif name in _BACKGROUND_TOOLS:
-        reader.calls[call_id] = _describe_call(name, tool_input)
-        if name in _AGENT_TOOLS:
-            reader.agent_calls.add(call_id)
+        reader.calls[call_id] = _Call(name, _describe_call(name, tool_input))
 
 
 def _read_time(entry: dict[str, object]) -> datetime | None:
@@ -282,18 +288,20 @@ def _note_result(
     text = _turns.flatten(block.get('content')).strip()
     plan = reader.plans.pop(call_id, None)
     cron_call = reader.cron_calls.pop(call_id, None)
+    call = reader.calls.get(call_id)
     launched = _LAUNCHED.match(text)
     resumed = _RESUMED.search(text)
     scheduled = _SCHEDULED.match(text)
+    agent = _AGENT_ID.search(text) if call and call.name in _AGENT_TOOLS else None
+    if call is not None and agent:
+        reader.agents[agent.group(1)] = call.description
     if plan is not None and block.get('is_error') is not True:
         _update_plan(reader, plan)
-    elif launched and call_id in reader.calls:
-        reader.tasks[launched.group(1)] = reader.calls[call_id]
-        if call_id in reader.agent_calls:
-            reader.agents[launched.group(1)] = reader.calls[call_id]
-    elif resumed and call_id in reader.calls:
+    elif launched and call is not None:
+        reader.tasks[launched.group(1)] = call.description
+    elif resumed and call is not None and call.name == _SEND_MESSAGE:
         agent_id = resumed.group(1)
-        reader.tasks[agent_id] = reader.agents.get(agent_id, reader.calls[call_id])
+        reader.tasks[agent_id] = reader.agents.get(agent_id, call.description)
     elif scheduled and cron_call is not None:
         cron = _read_cron(cron_call, scheduled, time)
         reader.crons[cron.cron_id] = cron

@@ -307,6 +307,31 @@ def test_read_work__a_resumed_subagent_launched_unseen_waits_on_the_message(
     assert _read(tmp_path, entries).waits_on == ('SendMessage: Go on',)
 
 
+def test_read_work__a_subagent_run_in_the_foreground_and_resumed_keeps_its_name(
+    tmp_path: Path,
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'Agent', description='Build it', prompt='Build it.'),
+        tool_result('r1', 't1', 'Built it.\nagentId: b1 (use SendMessage …)'),
+        *_resume('s', 't2', _RESUMED),
+        _end('a2'),
+    ]
+    assert _read(tmp_path, entries).waits_on == ('Agent: Build it',)
+
+
+def test_read_work__output_that_quotes_a_resume_waits_on_nothing(
+    tmp_path: Path,
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'Bash', command='grep resumedAgentId x.jsonl'),
+        tool_result('r1', 't1', _RESUMED),
+        _end('a2'),
+    ]
+    assert not _read(tmp_path, entries).waits_on
+
+
 def test_read_work__a_message_that_resumes_nothing_waits_on_nothing(
     tmp_path: Path,
 ) -> None:
