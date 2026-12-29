@@ -12,6 +12,7 @@ from pathlib import Path
 from supercompactor import GitStore
 from supercompactor import __version__
 from supercompactor import _cli
+from supercompactor import _drive
 from supercompactor import _flagging
 from supercompactor import _record
 from supercompactor import _status
@@ -761,3 +762,13 @@ def test_main__status__blanks(
     status = ('status', '--store', str(store_dir), '--states', str(store_dir))
     assert run(*status) == 'step: [redacted npm_token]\n'
     assert json.loads(run(*status, '--json')) == [{'open_step': '[redacted npm_token]'}]
+
+
+def test_main__claude_code_drive(
+    run: Run, mocker: pytest_mock.MockerFixture, store_dir: Path, tmp_path: Path
+) -> None:
+    run('init', str(store_dir))
+    drive = mocker.patch.object(_drive, 'drive', autospec=True)
+    run('claude-code', 'drive', '--store', str(store_dir), '--states', str(tmp_path))
+    (options,), _ = drive.call_args
+    assert options.states == tmp_path.resolve()

@@ -395,28 +395,29 @@ async def _call_command(args: argparse.Namespace) -> None:
 
 
 _COMMANDS: dict[str, Callable[[argparse.Namespace], Awaitable[None]]] = {
-    'transcript': _transcript,
-    'turns': _turns,
-    'wait_command': _wait_command,
-    'drive_command': _drive_command,
-    'call_command': _call_command,
-    'list_flags': _list_flags,
-    'scan_flag': _scan_flag,
-    'decide_flag': _decide_flag,
+    'claude-code transcript': _transcript,
+    'claude-code turns': _turns,
+    'claude-code wait': _wait_command,
+    'claude-code drive': _drive_command,
+    'claude-code call': _call_command,
+    'contamination list': _list_flags,
+    'contamination scan': _scan_flag,
+    'contamination decide': _decide_flag,
     'init': _init,
     'append': _append,
     'read': _read,
-    'list_needs_refs': _list_needs_refs,
+    'needs-refs': _list_needs_refs,
     'blank': _blank,
-    'snapshot_command': _snapshot_command,
-    'status_command': _status_command,
+    'snapshot': _snapshot_command,
+    'status': _status_command,
 }
 """Each command's name, as the parser gives it, and what runs it."""
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _parser.make_parser().parse_args(argv)
+    command = _COMMANDS[args.command]
     try:
-        asyncio.run(_COMMANDS[args.command](args))
+        asyncio.run(command(args))
     except (_store.StoreError, LookupError, OSError) as error:
         _fail(str(error), _FAILURE)

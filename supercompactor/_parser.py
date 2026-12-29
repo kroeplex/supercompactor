@@ -1,5 +1,7 @@
 """The ``supercompactor`` command's arguments: each command's parser sets
-``command``, its name, for the command line to run."""
+``command``, its name, for the command line to run. A command reached by
+another name, such as ``flag list`` for ``contamination list``, sets the
+same."""
 
 import argparse
 import re
@@ -288,7 +290,7 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
         action='store_true',
         help='print earlier transcripts too, oldest first',
     )
-    transcript.set_defaults(command='transcript')
+    transcript.set_defaults(command='claude-code transcript')
 
     turns = adapter_commands.add_parser(
         'turns',
@@ -327,7 +329,7 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
         help='the session\'s subject, whose records in the store hold its flag'
         ' and its clears; without it, the flag is read from the transcripts alone',
     )
-    turns.set_defaults(command='turns')
+    turns.set_defaults(command='claude-code turns')
 
     wait = adapter_commands.add_parser(
         'wait',
@@ -346,7 +348,7 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
     )
     _add_session_arguments(wait)
     _add_wait_arguments(wait)
-    wait.set_defaults(command='wait_command')
+    wait.set_defaults(command='claude-code wait')
 
     drive = adapter_commands.add_parser(
         'drive',
@@ -362,7 +364,7 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
         ' a STATE/summarizer file, is skipped.',
     )
     _add_drive_arguments(drive)
-    drive.set_defaults(command='drive_command')
+    drive.set_defaults(command='claude-code drive')
 
     call = adapter_commands.add_parser(
         'call',
@@ -374,7 +376,7 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
         ' account\'s, such as authentication, quota or a rate limit.',
     )
     _add_call_arguments(call)
-    call.set_defaults(command='call_command')
+    call.set_defaults(command='claude-code call')
 
 
 def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
@@ -395,7 +397,7 @@ def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
         '--subject', action='append', help='a subject (repeatable; default: all)'
     )
     listing.add_argument('--json', action='store_true', help='print JSON')
-    listing.set_defaults(command='list_flags')
+    listing.set_defaults(command='contamination list')
     scan = flag_commands.add_parser(
         'scan',
         help='record a session\'s flag, for one drive doesn\'t summarize',
@@ -428,7 +430,7 @@ def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
         help='a command to run on a new stop, as drive\'s --on-flag runs',
     )
     _add_session_dir_arguments(scan)
-    scan.set_defaults(command='scan_flag')
+    scan.set_defaults(command='contamination scan')
     for decision, summary, description in (
         (
             'clear',
@@ -466,7 +468,7 @@ def _add_flag_commands(flag: argparse.ArgumentParser, *, legacy: bool) -> None:
             help='refuse unless the flag is still the one `flag list` showed with'
             ' this `since`, as no stop has landed since',
         )
-        command.set_defaults(command='decide_flag', decision=decision)
+        command.set_defaults(command='contamination decide', decision=decision)
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -522,7 +524,7 @@ def make_parser() -> argparse.ArgumentParser:
         ' line, for a reader that waits on each to start a wait on any it lacks.',
     )
     _add_store_argument(needs_refs)
-    needs_refs.set_defaults(command='list_needs_refs')
+    needs_refs.set_defaults(command='needs-refs')
 
     _add_flag_commands(
         commands.add_parser(
@@ -555,7 +557,7 @@ def make_parser() -> argparse.ArgumentParser:
         help='count only records for this audience (repeatable; default: all)',
     )
     snapshot.add_argument('--json', action='store_true', help='print JSON')
-    snapshot.set_defaults(command='snapshot_command')
+    snapshot.set_defaults(command='snapshot')
 
     status = commands.add_parser(
         'status',
@@ -599,7 +601,7 @@ def make_parser() -> argparse.ArgumentParser:
         ' session, such as 200k (the default), 1m or 150000',
     )
     status.add_argument('--json', action='store_true', help='print JSON')
-    status.set_defaults(command='status_command')
+    status.set_defaults(command='status')
 
     adapter = commands.add_parser(
         'claude-code',
