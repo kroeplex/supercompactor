@@ -808,3 +808,71 @@ def test_read_flags__a_reply_re_run_on_another_model(
         tmp_path, 'a', [prompt('u1', 'Hi'), entry, reply('a1')]
     )
     assert claude_code.read_flags([transcript]).state == 'contaminated'
+
+
+def _list_turn_stops(stops: claude_code.Stops) -> list[tuple[list[str], int, bool]]:
+    return [(list(turn.stops), turn.replies, turn.ended) for turn in stops.turns]
+
+
+def test_read_stops__by_turn(tmp_path: Path) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            prompt('u1', 'Hi'),
+            reply('a1'),
+            prompt('u2', 'Look into it'),
+            tool_result('t1', 'x', 'output'),
+            refusal('r1'),
+            {'type': 'system', 'uuid': 's1', 'subtype': 'model_refusal_no_fallback'},
+            prompt('n1', 'Done', origin={'kind': 'task-notification'}),
+            refusal('r2'),
+            prompt('u3', 'Go on'),
+        ],
+    )
+    assert _list_turn_stops(claude_code.read_stops([transcript])) == [
+        ([], 1, True),
+        (['r1', 's1'], 1, True),
+        (['r2'], 1, True),
+        ([], 0, False),
+    ]
+
+
+def test_read_stops__the_last_turns_only(tmp_path: Path) -> None:
+    entries = [
+        entry
+        for i in range(5)
+        for entry in (
+            prompt(f'u{i}', 'Go'),
+            refusal(f'r{i}') if i % 2 else reply(f'a{i}'),
+        )
+    ]
+    transcript = write_transcript(tmp_path, 'a', entries)
+    assert _list_turn_stops(claude_code.read_stops([transcript], last=3)) == [
+        ([], 1, True),
+        (['r3'], 1, True),
+        ([], 1, False),
+    ]
+
+
+def test_read_stops__before_the_first_prompt_and_after_a_rewind(tmp_path: Path) -> None:
+    kept = [refusal('r0'), prompt('u1', 'Hi'), reply('a1')]
+    old = write_transcript(tmp_path, 'a', [*kept, prompt('u2', 'Then'), refusal('r1')])
+    new = write_transcript(tmp_path, 'b', [*kept, prompt('u3', 'Instead'), reply('a3')])
+    assert _list_turn_stops(claude_code.read_stops([old, new])) == [
+        (['r0'], 1, True),
+        ([], 1, True),
+        ([], 1, False),
+    ]
+
+
+def test_read_stops__a_subagent_s_are_delegated(tmp_path: Path) -> None:
+    transcript = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
+    write_transcript(
+        tmp_path, 'a/subagents/agent-x', [{**refusal('r1'), 'isSidechain': True}]
+    )
+    stops = claude_code.read_stops([transcript])
+    assert (_list_turn_stops(stops), stops.delegated) == (
+        [([], 1, False)],
+        (claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'agent-x'),),
+    )

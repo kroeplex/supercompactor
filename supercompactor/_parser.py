@@ -292,6 +292,25 @@ def _add_adapter_commands(adapter: argparse.ArgumentParser) -> None:
     )
     transcript.set_defaults(command='claude-code transcript')
 
+    stops = adapter_commands.add_parser(
+        'stops',
+        help='print, as JSON, which of a session\'s turns had a reply stopped',
+        description='Print, as JSON, the live context\'s last turns, oldest first,'
+        ' each with the IDs of the replies in it that the model\'s safeguards'
+        ' stopped, and every stopped reply in the session\'s subagents. A turn is'
+        ' what a prompt started, up to the next one. Stops are found by the'
+        ' transcript\'s fields, never its text.',
+    )
+    _add_session_arguments(stops)
+    stops.add_argument(
+        '--last',
+        type=_parse_positive,
+        default=100,
+        metavar='N',
+        help='how many of the latest turns to print (default: 100)',
+    )
+    stops.set_defaults(command='claude-code stops')
+
     turns = adapter_commands.add_parser(
         'turns',
         help='print a condensed view of a session\'s transcripts',

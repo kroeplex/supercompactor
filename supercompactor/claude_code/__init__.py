@@ -12,7 +12,10 @@ from ._call import to_reply
 from ._flags import Flags
 from ._flags import FlagState
 from ._flags import Refusal
+from ._flags import Stops
+from ._flags import Turn
 from ._flags import read_flags
+from ._flags import read_stops
 from ._sessions import SessionRecord
 from ._sessions import SpawnedFrom
 from ._sessions import check_id
@@ -43,6 +46,8 @@ __all__ = [
     'MODEL',
     'REFUSAL_SUBTYPES',
     'Refusal',
+    'Stops',
+    'Turn',
     'SessionRecord',
     'SpawnedFrom',
     'Stamp',
@@ -60,6 +65,7 @@ __all__ = [
     'make_claude_command',
     'read_context',
     'read_flags',
+    'read_stops',
     'read_recent',
     'read_times',
     'read_turns',
