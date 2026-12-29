@@ -6,15 +6,15 @@ unless it ended with ``wrap_up``. Whether anything will wake the session to do
 so is in what it started and hasn't heard back from:
 
 - a background task, a ``Bash`` command run or moved to the background, or a
-  subagent run asynchronously, until a task notification names it or
-  ``TaskStop`` stops it;
+  subagent run asynchronously or resumed by ``SendMessage``, until a task
+  notification names it or ``TaskStop`` stops it;
 - a scheduled prompt, ``CronCreate``: a one-shot one until its prompt
   arrives, and a recurring one until its last run, the first after it
   expires; either until ``CronDelete`` removes it or a snapshot the app takes
   at a compaction leaves it out.
 
-What else can wake a session isn't read: a ``Monitor``, a subagent resumed by
-``SendMessage``, and scheduled prompts or tasks that ended with the process.
+What else can wake a session isn't read: a ``Monitor``, and scheduled prompts
+or tasks that ended with the process.
 """
 
 import re
@@ -33,6 +33,7 @@ _WRAP_UP = 'mcp__ccd_turn__wrap_up'
 _CRON_CREATE = 'CronCreate'
 _CRON_DELETE = 'CronDelete'
 _TASK_STOP = 'TaskStop'
+_SEND_MESSAGE = 'SendMessage'
 
 _IN_PROGRESS = 'in_progress'
 _PENDING = 'pending'
@@ -48,6 +49,10 @@ _LAUNCHED = re.compile(
     re.DOTALL,
 )
 """A tool result that started a background task, and the task's ID."""
+
+_RESUMED = re.compile(r'"resumedAgentId"\s*:\s*"([\w-]+)"')
+"""A ``SendMessage`` result that resumed a subagent in the background, and the
+subagent's task ID."""
 
 _NOTIFICATION = '<task-notification>'
 _NOTIFIED_TASK = re.compile(r'<task-id>([^<\s]+)</task-id>')
@@ -65,7 +70,8 @@ _CRON_CARRY = 'session_cron_carry'
 _INTERRUPTED = '[Request interrupted by user'
 _LOCAL_COMMAND = ('<command-name>', '<local-command-')
 
-_BACKGROUND_TOOLS = frozenset({'Bash', 'Agent', 'Task'})
+_AGENT_TOOLS = frozenset({'Agent', 'Task'})
+_BACKGROUND_TOOLS = frozenset({'Bash', _SEND_MESSAGE, *_AGENT_TOOLS})
 """The tools whose calls can start a background task."""
 
 _KEYWORDS = (
@@ -73,10 +79,12 @@ _KEYWORDS = (
     '"Bash"',
     '"Agent"',
     '"Task"',
+    f'"{_SEND_MESSAGE}"',
     'Command running in background',
     'Async agent launched',
     'moved to the background',
     'manually backgrounded',
+    'resumedAgentId',
     'Scheduled',
     _UPDATE_PLAN,
     _WRAP_UP,
@@ -139,6 +147,13 @@ class _Reader:
     tasks: dict[str, str] = field(default_factory=dict)
     """Running background tasks: their IDs to descriptions."""
 
+    agent_calls: set[str] = field(default_factory=set)
+    """The IDs of the calls among ``calls`` that launch a subagent."""
+
+    agents: dict[str, str] = field(default_factory=dict)
+    """Every background subagent launched: its task ID to its description, for
+    a ``SendMessage`` that resumes it."""
+
     cron_calls: dict[str, _CronCall] = field(default_factory=dict)
     """``CronCreate`` calls awaiting their results, by call ID."""
 
@@ -153,7 +168,9 @@ def _describe_call(name: str, tool_input: dict[str, object]) -> str:
     detail = (
         tool_input.get('command')
         if name == 'Bash'
-        else tool_input.get('description') or tool_input.get('cron')
+        else tool_input.get('description')
+        or tool_input.get('cron')
+        or tool_input.get('summary')
     )
     text = _turns.shorten(' '.join(str(detail or '').split()), _DESCRIPTION_CHARS)
     return f'{name}: {text}'
@@ -227,6 +244,8 @@ def _note_call(reader: _Reader, block: dict[str, object]) -> None:
         reader.tasks.pop(str(tool_input.get('task_id')), None)
     elif name in _BACKGROUND_TOOLS:
         reader.calls[call_id] = _describe_call(name, tool_input)
+        if name in _AGENT_TOOLS:
+            reader.agent_calls.add(call_id)
 
 
 def _read_time(entry: dict[str, object]) -> datetime | None:
@@ -264,11 +283,17 @@ def _note_result(
     plan = reader.plans.pop(call_id, None)
     cron_call = reader.cron_calls.pop(call_id, None)
     launched = _LAUNCHED.match(text)
+    resumed = _RESUMED.search(text)
     scheduled = _SCHEDULED.match(text)
     if plan is not None and block.get('is_error') is not True:
         _update_plan(reader, plan)
     elif launched and call_id in reader.calls:
         reader.tasks[launched.group(1)] = reader.calls[call_id]
+        if call_id in reader.agent_calls:
+            reader.agents[launched.group(1)] = reader.calls[call_id]
+    elif resumed and call_id in reader.calls:
+        agent_id = resumed.group(1)
+        reader.tasks[agent_id] = reader.agents.get(agent_id, reader.calls[call_id])
     elif scheduled and cron_call is not None:
         cron = _read_cron(cron_call, scheduled, time)
         reader.crons[cron.cron_id] = cron
