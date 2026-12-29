@@ -889,7 +889,7 @@ def test_read_stops__what_starts_a_turn(tmp_path: Path) -> None:
             queued('q1', 'Also this'),
             prompt('c1', 'Summary', isCompactSummary=True),
             refusal('r1'),
-            prompt('s1', 'Run the check', origin={'kind': 'scheduled'}),
+            prompt('s1', 'Run the check', isMeta=True, turnOrigin='scheduled'),
             reply('a2'),
             prompt('p1', 'Hello', origin={'kind': 'peer', 'name': 'other'}),
             {**refusal('r2'), 'isSidechain': True},
