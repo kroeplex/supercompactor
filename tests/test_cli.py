@@ -780,10 +780,10 @@ def test_main__claude_code_stops(run: Run, tmp_path: Path) -> None:
     )
     dirs = ('--sessions-dir', str(sessions_dir), '--projects-dir', str(projects_dir))
     assert json.loads(run('claude-code', 'stops', 'local_1', '--last', '1', *dirs)) == {
-        'turns': [{'stops': [], 'replies': 0, 'ended': False}],
+        'turns': [{'stops': [], 'replied': False, 'ended': False}],
         'delegated': [],
     }
     assert json.loads(run('claude-code', 'stops', 'local_1', *dirs))['turns'] == [
-        {'stops': ['r1'], 'replies': 1, 'ended': True},
-        {'stops': [], 'replies': 0, 'ended': False},
+        {'stops': ['r1'], 'replied': True, 'ended': True},
+        {'stops': [], 'replied': False, 'ended': False},
     ]

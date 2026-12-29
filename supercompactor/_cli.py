@@ -249,7 +249,7 @@ async def _transcript(args: argparse.Namespace) -> None:
         print(path)
 
 
-async def _stops(args: argparse.Namespace) -> None:
+async def _print_stops(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
     transcripts = claude_code.list_transcripts(session, args.projects_dir)
     print(
@@ -405,7 +405,7 @@ async def _call_command(args: argparse.Namespace) -> None:
 
 _COMMANDS: dict[str, Callable[[argparse.Namespace], Awaitable[None]]] = {
     'claude-code transcript': _transcript,
-    'claude-code stops': _stops,
+    'claude-code stops': _print_stops,
     'claude-code turns': _turns,
     'claude-code wait': _wait_command,
     'claude-code drive': _drive_command,

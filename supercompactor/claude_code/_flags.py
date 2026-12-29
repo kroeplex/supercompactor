@@ -70,6 +70,17 @@ def _list_refusals(transcripts: Sequence[Path]) -> list[Refusal]:
     return refusals
 
 
+def _list_delegated_refusals(transcripts: Sequence[Path]) -> list[Refusal]:
+    """Every refusal in the session's subagents' own transcripts."""
+    return _list_refusals(
+        [
+            path
+            for transcript in transcripts
+            for path in list_subagent_transcripts(transcript)
+        ]
+    )
+
+
 def _count_live(transcripts: Sequence[Path]) -> int:
     """How many refusals the session's live context holds."""
     return sum(
@@ -85,13 +96,8 @@ def read_flags(transcripts: Sequence[Path]) -> Flags:
     Args:
         transcripts: The session's transcripts, oldest first.
     """
-    subagents = [
-        path
-        for transcript in transcripts
-        for path in list_subagent_transcripts(transcript)
-    ]
     main = _list_refusals(transcripts)
-    delegated = _list_refusals(subagents)
+    delegated = _list_delegated_refusals(transcripts)
     refusals = (*main, *delegated)
     live = delegated or _count_live(transcripts)
     state: FlagState | None = (
@@ -102,14 +108,16 @@ def read_flags(transcripts: Sequence[Path]) -> Flags:
 
 @dataclass(frozen=True)
 class Turn:
-    """What a prompt started: from a person, a schedule, a notification or
-    another session, with everything up to the next one."""
+    """What a prompt started, with everything up to the next one. A prompt
+    from a person, a schedule, a notification or another session starts one;
+    one queued while a turn runs joins that turn, as does a compaction's
+    summary, and meta text from the harness starts none."""
 
     stops: tuple[str, ...]
     """The message IDs of the replies in it that the safeguards stopped."""
 
-    replies: int
-    """How many replies it holds, stopped ones included."""
+    replied: bool
+    """Whether the model has replied in it, a stopped reply included."""
 
     ended: bool
     """Whether another turn has started since."""
@@ -119,7 +127,7 @@ class Turn:
 class Stops:
     turns: tuple[Turn, ...]
     """The live context's last turns, oldest first. What comes before its first
-    prompt counts as a turn only if it holds a reply."""
+    prompt counts as a turn only if the model replied in it."""
 
     delegated: tuple[Refusal, ...]
     """Every stopped reply in the session's subagents' own transcripts."""
@@ -130,6 +138,7 @@ def _starts_turn(entry: dict[str, object]) -> bool:
     return (
         entry.get('type') == 'user'
         and not entry.get('isSidechain')
+        and not entry.get('isCompactSummary')
         and isinstance(message, dict)
         and _turns.name_speaker(entry) is not None
         and _turns.has_words(message.get('content'))
@@ -139,29 +148,29 @@ def _starts_turn(entry: dict[str, object]) -> bool:
 @dataclass
 class _TurnSoFar:
     stops: list[str] = field(default_factory=list)
-    replies: int = 0
-
-
-def _is_reply(entry: dict[str, object]) -> bool:
-    return entry.get('type') == 'assistant' and not entry.get('isSidechain')
+    replied: bool = False
 
 
 def _split_turns(transcripts: Sequence[Path]) -> list[_TurnSoFar]:
-    """Each turn of the live context, with its main thread's replies, each
-    message counted once."""
+    """Each turn of the live context, with its stopped replies, each message
+    counted once. A subagent's stop recorded in the main transcript counts in
+    the turn it falls in."""
     seen: set[str] = set()
     turns: list[_TurnSoFar] = []
     for _, entry in _turns.read_live_entries(transcripts):
         uuid = entry.get('uuid')
         if isinstance(uuid, str) and uuid not in seen:
             seen.add(uuid)
-            stopped = _turns.is_refusal(entry) and not entry.get('isSidechain')
-            if _starts_turn(entry) or (not turns and (stopped or _is_reply(entry))):
+            stopped = _turns.is_refusal(entry)
+            replied = stopped or (
+                entry.get('type') == 'assistant' and not entry.get('isSidechain')
+            )
+            if _starts_turn(entry) or (not turns and replied):
                 turns.append(_TurnSoFar())
             if stopped:
                 turns[-1].stops.append(uuid)
-            if _is_reply(entry):
-                turns[-1].replies += 1
+            if replied:
+                turns[-1].replied = True
     return turns
 
 
@@ -171,17 +180,17 @@ def read_stops(transcripts: Sequence[Path], last: int = 100) -> Stops:
     Args:
         transcripts: The session's transcripts, oldest first.
         last: How many of the latest turns to give.
+
+    Raises:
+        ValueError: ``last`` is under 1.
     """
+    if last < 1:
+        raise ValueError(f'last must be at least 1, not {last}')
     turns = _split_turns(transcripts)[-last:]
-    subagents = [
-        path
-        for transcript in transcripts
-        for path in list_subagent_transcripts(transcript)
-    ]
     return Stops(
         turns=tuple(
-            Turn(tuple(turn.stops), turn.replies, ended=i < len(turns) - 1)
+            Turn(tuple(turn.stops), turn.replied, ended=i < len(turns) - 1)
             for i, turn in enumerate(turns)
         ),
-        delegated=tuple(_list_refusals(subagents)),
+        delegated=tuple(_list_delegated_refusals(transcripts)),
     )
