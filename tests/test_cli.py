@@ -772,3 +772,18 @@ def test_main__claude_code_drive(
     run('claude-code', 'drive', '--store', str(store_dir), '--states', str(tmp_path))
     (options,), _ = drive.call_args
     assert options.states == tmp_path.resolve()
+
+
+def test_main__claude_code_stops(run: Run, tmp_path: Path) -> None:
+    sessions_dir, projects_dir, _, _ = write_history(
+        tmp_path, [prompt('u1', 'Go'), refusal('r1'), prompt('u2', 'Then')]
+    )
+    dirs = ('--sessions-dir', str(sessions_dir), '--projects-dir', str(projects_dir))
+    assert json.loads(run('claude-code', 'stops', 'local_1', '--last', '1', *dirs)) == {
+        'turns': [{'stops': [], 'replied': False, 'ended': False}],
+        'delegated': [],
+    }
+    assert json.loads(run('claude-code', 'stops', 'local_1', *dirs))['turns'] == [
+        {'stops': ['r1'], 'replied': True, 'ended': True},
+        {'stops': [], 'replied': False, 'ended': False},
+    ]

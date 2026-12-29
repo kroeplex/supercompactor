@@ -98,7 +98,7 @@ def flatten(content: object) -> str:
     return _HARNESS_TEXT.sub('', text)
 
 
-def _name_speaker(entry: dict[str, object]) -> str | None:
+def name_speaker(entry: dict[str, object]) -> str | None:
     """Who or what a prompt is from, or None for meta text from nowhere.
 
     A prompt names its origin's kind, such as ``human``, ``peer`` or
@@ -133,7 +133,7 @@ def _describe_prompt(
     entry: dict[str, object],
     content: object,
 ) -> Iterator[str]:
-    speaker = _name_speaker(entry)
+    speaker = name_speaker(entry)
     blocks = content if isinstance(content, list) else [content]
     for block in blocks if speaker is not None else []:
         if isinstance(block, dict) and block.get('type') == 'tool_result':
@@ -485,7 +485,7 @@ def read_recent(transcripts: Sequence[Path], max_chars: int) -> Turns:
     return window.to_turns(None)
 
 
-def _has_words(content: object) -> bool:
+def has_words(content: object) -> bool:
     """Whether a prompt holds text that :func:`read_turns` shows, besides tool
     results and what the harness adds."""
     blocks = content if isinstance(content, list) else [content]
@@ -498,9 +498,9 @@ def _has_words(content: object) -> bool:
 
 def _is_attended(prompt: dict[str, object], content: object) -> bool:
     """Whether a prompt is from a human (``user``) or another session
-    (``peer …``), by :func:`_name_speaker`'s labels."""
-    speaker = _name_speaker(prompt) or ''
-    return speaker.split(' ')[0] in ('user', 'peer') and _has_words(content)
+    (``peer …``), by :func:`name_speaker`'s labels."""
+    speaker = name_speaker(prompt) or ''
+    return speaker.split(' ')[0] in ('user', 'peer') and has_words(content)
 
 
 def _list_reply_texts(content: object) -> list[str]:

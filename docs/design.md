@@ -503,6 +503,7 @@ batch, and nothing is appended.
 | `read [--since CURSOR] [--subject S]…` | Print `{"cursor", "record"}` lines. |
 | `snapshot [--subject S]… [--audience A]… [--json]` | Render snapshots. |
 | `claude-code transcript SESSION [--all]` | Print the current transcript's path, or all of them. |
+| `claude-code stops SESSION [--last N]` | Print, as JSON, the last N turns (100 by default), each with its stopped replies' IDs, whether the model replied in it and whether it has ended, and every stopped reply in the session's subagents. |
 | `contamination clear --subject S --session SESSION [--by WHO] [--since TIME]` | Clear a session's standing mark; without `--by`, only from a terminal. With `--since`, only if the mark's `since` is still that, as no stop has landed since. |
 | `contamination list [--subject S]… [--json]` | List each session's latest mark from the store alone, with its subject, reason, the reason's `label`, and its `evidence`. |
 | `flag list\|scan\|clear\|hold …` | The `contamination` commands by their earlier name. `flag list` shows only `refusal` marks, as `status` shows them: with the state `flagged` for `contaminated`, and no reason, label or evidence. |
