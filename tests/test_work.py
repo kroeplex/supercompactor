@@ -272,6 +272,81 @@ def test_read_work__a_background_task_waits_until_done(
     assert _read(tmp_path, entries).waits_on == expected
 
 
+def _resume(uuid: str, call_id: str, result: str) -> list[dict[str, object]]:
+    """A ``SendMessage`` call and its result."""
+    return [
+        _call(f'{uuid}a', call_id, 'SendMessage', to='b1', summary='Go on'),
+        tool_result(f'{uuid}r', call_id, [{'type': 'text', 'text': result}]),
+    ]
+
+
+_RESUMED = '{"success":true,"message":"Resuming agent b1","resumedAgentId":"b1"}'
+
+
+@pytest.mark.parametrize('finished', [False, True])
+def test_read_work__a_resumed_subagent_waits_until_it_finishes_again(
+    tmp_path: Path, finished: bool
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'Agent', description='Build it', prompt='Build it.'),
+        tool_result('r1', 't1', 'Async agent launched successfully.\nagentId: b1'),
+        prompt('u2', _notify('b1')),
+        *_resume('s', 't2', _RESUMED),
+        *([queued('q1', _notify('b1'))] if finished else []),
+        _end('a2'),
+    ]
+    expected = () if finished else ('Agent: Build it',)
+    assert _read(tmp_path, entries).waits_on == expected
+
+
+def test_read_work__a_resumed_subagent_launched_unseen_waits_on_the_message(
+    tmp_path: Path,
+) -> None:
+    entries = [prompt('u1', 'Go'), *_resume('s', 't2', _RESUMED), _end('a2')]
+    assert _read(tmp_path, entries).waits_on == ('SendMessage: Go on',)
+
+
+def test_read_work__a_subagent_run_in_the_foreground_and_resumed_keeps_its_name(
+    tmp_path: Path,
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'Agent', description='Build it', prompt='Build it.'),
+        tool_result(
+            'r1',
+            't1',
+            'Built it, as agentId: z9 asked.\nagentId: b1 (use SendMessage …)',
+        ),
+        *_resume('s', 't2', _RESUMED),
+        _end('a2'),
+    ]
+    assert _read(tmp_path, entries).waits_on == ('Agent: Build it',)
+
+
+def test_read_work__output_that_quotes_a_resume_waits_on_nothing(
+    tmp_path: Path,
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        _call('a1', 't1', 'Bash', command='grep resumedAgentId x.jsonl'),
+        tool_result('r1', 't1', _RESUMED),
+        _end('a2'),
+    ]
+    assert not _read(tmp_path, entries).waits_on
+
+
+def test_read_work__a_message_that_resumes_nothing_waits_on_nothing(
+    tmp_path: Path,
+) -> None:
+    entries = [
+        prompt('u1', 'Go'),
+        *_resume('s', 't2', '{"success":true,"message":"Message sent."}'),
+        _end('a2'),
+    ]
+    assert not _read(tmp_path, entries).waits_on
+
+
 def test_read_work__a_foreground_call_waits_on_nothing(tmp_path: Path) -> None:
     entries = [
         prompt('u1', 'Go'),
