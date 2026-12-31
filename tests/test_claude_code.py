@@ -722,6 +722,24 @@ def test_read_flags__a_refusal_found_by_its_fields(tmp_path: Path) -> None:
     )
 
 
+def test_read_flags__a_refusal_spelled_with_an_escape(tmp_path: Path) -> None:
+    transcript = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), refusal('r1')])
+    text = transcript.read_text(encoding='utf-8').replace('refusal', '\\u0072efusal')
+    transcript.write_text(text, encoding='utf-8')
+    assert claude_code.read_flags([transcript]).state == 'contaminated'
+
+
+def test_read_flags__without_a_refusal_parses_nothing(
+    tmp_path: Path, mocker: pytest_mock.MockerFixture
+) -> None:
+    kept = [prompt('u1', 'Hi'), reply('a1')]
+    old = write_transcript(tmp_path, 'a', [*kept, prompt('u2', 'Then')])
+    new = write_transcript(tmp_path, 'b', [*kept, reply('a2')])
+    parse_line = mocker.spy(_turns, 'parse_line')
+    assert claude_code.read_flags([old, new]) == claude_code.Flags((), None)
+    parse_line.assert_not_called()
+
+
 def test_read_flags__still_flagged_after_normal_replies(tmp_path: Path) -> None:
     transcript = write_transcript(
         tmp_path,
