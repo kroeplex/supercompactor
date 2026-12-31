@@ -45,9 +45,19 @@ class Flags:
     """None without a refusal."""
 
 
-def _read_entries(path: Path) -> Iterator[dict[str, object]]:
-    text = path.read_text(encoding='utf-8', errors='replace')
-    return (_turns.parse_line(line) for line in text.split('\n'))
+def _may_be_refusal(line: str) -> bool:
+    """Whether a line could be a refusal, which saves parsing the many that can't:
+    a refusal has the word in its stop reason or its subtype, unless an escape
+    such as ``\\u0072`` spells part of it."""
+    return 'refusal' in line or '\\u00' in line
+
+
+def _read_candidates(path: Path) -> Iterator[dict[str, object]]:
+    """A transcript's entries that could be refusals."""
+    with open(path, encoding='utf-8', errors='replace') as file:
+        for line in file:
+            if _may_be_refusal(line):
+                yield _turns.parse_line(line)
 
 
 def list_subagent_transcripts(transcript: Path) -> list[Path]:
@@ -60,7 +70,7 @@ def _list_refusals(transcripts: Sequence[Path]) -> list[Refusal]:
     seen: set[str] = set()
     refusals: list[Refusal] = []
     for path in transcripts:
-        for entry in _read_entries(path):
+        for entry in _read_candidates(path):
             uuid = entry.get('uuid')
             if isinstance(uuid, str) and uuid not in seen:
                 seen.add(uuid)
@@ -99,7 +109,7 @@ def read_flags(transcripts: Sequence[Path]) -> Flags:
     main = _list_refusals(transcripts)
     delegated = _list_delegated_refusals(transcripts)
     refusals = (*main, *delegated)
-    live = delegated or _count_live(transcripts)
+    live = delegated or (main and _count_live(transcripts))
     state: FlagState | None = (
         None if not refusals else 'contaminated' if live else 'looks_clean'
     )
