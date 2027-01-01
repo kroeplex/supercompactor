@@ -206,7 +206,7 @@ impl Story {
     fn fields(&mut self) -> String {
         let number = self.lines.len();
         let (day, hour, minute) = (1 + number / 48, number / 2 % 24, number % 2 * 30);
-        let time = format!(r#""timestamp": "2026-12-{day:02}T{hour:02}:{minute:02}:00Z""#);
+        let time = format!(r#""timestamp": "2026-12-{day:02}T{hour:02}:{minute:02}:00.123456Z""#);
 
         match self.random.below(12) {
             0 => time,
