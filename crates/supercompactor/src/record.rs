@@ -7,6 +7,9 @@ mod text;
 mod read;
 mod write;
 
+use chrono::DateTime;
+use chrono::Utc;
+
 use crate::json::Json;
 use crate::name::Slug;
 use crate::name::Subject;
@@ -210,6 +213,17 @@ impl Invalid {
     }
 }
 
+/// What can be read of a mark's record that isn't valid.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegibleMark {
+    /// When it was written.
+    pub time: Option<DateTime<Utc>>,
+
+    /// The mark, as one that stands, whatever state the record gives it. In its evidence,
+    /// `unknown` is in place of what can't be read.
+    pub mark: Mark,
+}
+
 /// Why a line of a store's log can't be read, by what a reader has to make of it.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum UnreadableRecord {
@@ -217,15 +231,21 @@ pub enum UnreadableRecord {
     #[error("isn't a JSON object")]
     Line,
 
-    /// It's of no type that this version knows. A reader passes over it, as a newer version may
-    /// have more types.
-    #[error(transparent)]
-    Type(Invalid),
-
-    /// A record of a known type has something else wrong with it. If it's a mark, it stands,
-    /// and if it switched holding on, that's on from the start.
+    /// It's a mark, which stands, with what can be read of it. That's `None` if it doesn't name
+    /// its session, as it could then be on any.
     #[error("{invalid}")]
-    Fields { of_type: Type, invalid: Invalid },
+    Mark {
+        legible: Option<Box<LegibleMark>>,
+        invalid: Invalid,
+    },
+
+    /// It switched holding on. Nothing says since when, so that's from the start.
+    #[error(transparent)]
+    Holding(Invalid),
+
+    /// It's of another type, or of one that only a newer version knows. A reader passes over it.
+    #[error(transparent)]
+    Other(Invalid),
 }
 
 /// A record. Whoever writes one to a store has to see to what depends on two fields: `as_of`
@@ -296,6 +316,7 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time;
 
     /// The fields that every record has, but for its type.
     const COMMON: &str =
@@ -322,7 +343,9 @@ mod tests {
     fn wrong_field(json: &str) -> String {
         let invalid = match read(json).unwrap_err() {
             UnreadableRecord::Line => Invalid::not_an_object(),
-            UnreadableRecord::Type(invalid) | UnreadableRecord::Fields { invalid, .. } => invalid,
+            UnreadableRecord::Mark { invalid, .. }
+            | UnreadableRecord::Holding(invalid)
+            | UnreadableRecord::Other(invalid) => invalid,
         };
 
         assert_eq!(
@@ -606,11 +629,6 @@ mod tests {
 
     #[test]
     fn read_stored_tells_what_cant_be_read() {
-        let of_type = |kind: &str, more: &str| match read(&json(kind, more)) {
-            Err(UnreadableRecord::Fields { of_type, .. }) => Some(of_type),
-            _ => None,
-        };
-
         for line in ["", "[]", "{", "null"] {
             assert_eq!(read(line), Err(UnreadableRecord::Line), "{line:?}");
         }
@@ -621,15 +639,76 @@ mod tests {
 
         assert_eq!(Record::read_stored(&cut), Err(UnreadableRecord::Line));
 
-        assert!(matches!(read("{}"), Err(UnreadableRecord::Type(_))));
+        for kind in ["contaminated", "flagged"] {
+            assert!(
+                matches!(
+                    read(&json(kind, "")),
+                    Err(UnreadableRecord::Mark { legible: None, .. })
+                ),
+                "{kind}"
+            );
+        }
+
         assert!(matches!(
-            read(&json("risk", "")),
-            Err(UnreadableRecord::Type(_))
+            read(&json("holding", "")),
+            Err(UnreadableRecord::Holding(_))
         ));
-        assert_eq!(of_type("contaminated", ""), Some(Type::Contaminated));
-        assert_eq!(of_type("flagged", ""), Some(Type::Contaminated));
-        assert_eq!(of_type("holding", ""), Some(Type::Holding));
-        assert_eq!(of_type("decision", r#","by":"Ada""#), Some(Type::Decision));
+
+        for other in ["{}", &json("risk", ""), &json("decision", r#","by":"Ada""#)] {
+            assert!(
+                matches!(read(other), Err(UnreadableRecord::Other(_))),
+                "{other}"
+            );
+        }
+    }
+
+    /// What can be read of a mark's record that isn't valid, with these fields.
+    fn legible(more: &str) -> Option<LegibleMark> {
+        match read(&json("contaminated", more)) {
+            Err(UnreadableRecord::Mark { legible, .. }) => legible.map(|legible| *legible),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn read_stored_keeps_what_can_be_read_of_a_mark() {
+        let known = |known: &str| Text::parse(known).unwrap();
+
+        let of_evidence = |message: &str, time: &str, transcript: &str| Evidence {
+            message: known(message),
+            time: known(time),
+            transcript: known(transcript),
+            kind: Slug::UNKNOWN,
+            extra: Extra::default(),
+        };
+
+        let some = legible(concat!(
+            r#","session":" local_1 ","reason":"leak","state":"cleared","by":"Ada\nEve""#,
+            r#","evidence":[{"message":"m-1","time":"2026-12-01T09:00:00Z","transcript":"t-1""#,
+            r#","kind":"Newer"},{"message":" ","time":7,"transcript":"t-1"},8]"#,
+        ));
+        let least = legible(r#","session":"local_1","reason":7,"state":"?","evidence":7"#);
+
+        assert_eq!(
+            some,
+            Some(LegibleMark {
+                time: time::parse("2026-12-01T12:00:00Z"),
+                mark: Mark {
+                    session: known("local_1"),
+                    reason: Slug::parse("leak").unwrap(),
+                    state: State::Contaminated,
+                    evidence: vec![
+                        of_evidence("m-1", "2026-12-01T09:00:00Z", "t-1"),
+                        of_evidence("unknown", "unknown", "t-1"),
+                        of_evidence("unknown", "unknown", "unknown"),
+                    ],
+                    by: None,
+                },
+            })
+        );
+        assert_eq!(least.as_ref().unwrap().mark.reason, Slug::REFUSAL);
+        assert_eq!(least.unwrap().mark.evidence, []);
+        assert_eq!(legible(r#","session":" ""#), None);
     }
 
     #[test]
