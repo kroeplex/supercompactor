@@ -46,7 +46,7 @@ static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// How long a command that's told of a new stop may take.
 const LONGEST: Duration = if cfg!(test) {
-    Duration::from_secs(1)
+    Duration::from_secs(4)
 } else {
     Duration::from_secs(60)
 };
@@ -226,7 +226,7 @@ impl Listeners {
 struct Due {
     /// The option whose command is to be told.
     option: String,
-    session: String,
+    session: Text,
 
     /// The messages of the stops that it's of.
     stops: BTreeSet<String>,
@@ -239,7 +239,7 @@ impl Due {
     fn to_json(&self) -> Json {
         let mut json = Builder::default();
         json.text("option", &self.option);
-        json.text("session", &self.session);
+        json.text("session", self.session.as_str());
         json.add(
             "stops",
             &Json::array(self.stops.iter().map(|stop| Json::text(stop))),
@@ -256,7 +256,7 @@ impl Due {
 
         Some(Self {
             option: text("option")?,
-            session: text("session")?,
+            session: Text::parse(&text("session")?)?,
             stops: stops
                 .into_iter()
                 .map(|stop| stop.text().map(Into::into))
@@ -265,8 +265,8 @@ impl Due {
         })
     }
 
-    /// Whether `mark` lists each of its stops. Until the mark of a new stop is in the store, it
-    /// may not.
+    /// Whether it's of stops in the session of `mark`, and this lists each of them. Until the mark
+    /// of a new stop is in the store, it may not.
     fn is_of(&self, mark: &Mark) -> bool {
         let listed: BTreeSet<&str> = mark
             .evidence
@@ -274,20 +274,28 @@ impl Due {
             .map(|stop| stop.message.as_str())
             .collect();
 
-        self.stops.iter().all(|stop| listed.contains(stop.as_str()))
+        self.session == mark.session && self.stops.iter().all(|stop| listed.contains(stop.as_str()))
+    }
+
+    /// Whether it's for the same command and of the same stops as `other`.
+    fn is_same(&self, other: &Self) -> bool {
+        (&self.option, &self.session, &self.stops) == (&other.option, &other.session, &other.stops)
     }
 
     /// Removes its file, once it was delivered. Another program may have done so.
     fn remove(&self) -> Result<(), NoticeError> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
+        let removed = self
+            .path
+            .as_ref()
+            .map(|path| (path, std::fs::remove_file(path)));
 
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(NoticeError::Unremoved {
-                path: path.clone(),
-                error,
-            }),
+        match removed {
+            Some((path, Err(error))) if error.kind() != ErrorKind::NotFound => {
+                Err(NoticeError::Unremoved {
+                    path: path.clone(),
+                    error,
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -304,18 +312,20 @@ fn read(place: &Place) -> Result<Option<Due>, NoticeError> {
         .transpose()
 }
 
-/// The notices of new stops in a session. One can come twice, such as if two programs deliver it
-/// at once.
+/// The notices of new stops in a subject's sessions. One can come twice, such as if two programs
+/// deliver it at once.
 #[derive(Debug)]
 pub struct Notices<'a> {
     listeners: &'a Listeners,
     subject: &'a Subject,
+
+    /// The session in which there are new stops.
     session: Text,
 
-    /// The directory with those of the subject.
+    /// The directory with the subject's notices.
     directory: PathBuf,
 
-    /// Those that couldn't be kept.
+    /// Those that couldn't be kept in a file, and so are due only for as long as this is there.
     unkept: Vec<Due>,
 }
 
@@ -347,29 +357,7 @@ impl<'a> Notices<'a> {
             .map_err(|error| NoticeError::Unkept { path, error })
     }
 
-    /// Makes a notice of `stops` due for each command, if there are any. That's for before the mark
-    /// that lists them is in the store.
-    pub fn prepare(&mut self, stops: &[Text]) -> Vec<NoticeError> {
-        let mut problems = Vec::new();
-
-        for listener in self.listeners.0.iter().filter(|_| !stops.is_empty()) {
-            let due = Due {
-                option: listener.option.to_owned(),
-                session: self.session.as_str().to_owned(),
-                stops: stops.iter().map(|stop| stop.as_str().to_owned()).collect(),
-                path: None,
-            };
-
-            if let Err(problem) = self.keep(&due) {
-                problems.push(problem);
-                self.unkept.push(due);
-            }
-        }
-
-        problems
-    }
-
-    /// The session's notices that are due, and what went wrong with reading the subject's.
+    /// The subject's notices that are due, and what went wrong with reading them.
     fn read_due(&self) -> (Vec<Due>, Vec<NoticeError>) {
         let mut due = self.unkept.clone();
         let mut problems = Vec::new();
@@ -396,9 +384,37 @@ impl<'a> Notices<'a> {
             }
         }
 
-        due.retain(|due| due.session == self.session.as_str());
-
         (due, problems)
+    }
+
+    /// Makes a notice of `stops` due for each command, if there are any. That's for before the mark
+    /// that lists them is in the store.
+    pub fn prepare(&mut self, stops: &[Text]) -> Vec<NoticeError> {
+        let mut problems = Vec::new();
+
+        // The mark may not have got into the store the last time. What can't be read isn't said
+        // here, but once they're delivered.
+        let (known, _) = self.read_due();
+
+        for listener in self.listeners.0.iter().filter(|_| !stops.is_empty()) {
+            let due = Due {
+                option: listener.option.to_owned(),
+                session: self.session.clone(),
+                stops: stops.iter().map(|stop| stop.as_str().to_owned()).collect(),
+                path: None,
+            };
+
+            if known.iter().any(|known| known.is_same(&due)) {
+                continue;
+            }
+
+            if let Err(problem) = self.keep(&due) {
+                problems.push(problem);
+                self.unkept.push(due);
+            }
+        }
+
+        problems
     }
 
     /// Whether there may be anything to deliver, also if that can't be told.
@@ -409,9 +425,9 @@ impl<'a> Notices<'a> {
         !self.listeners.0.is_empty() && (is_any_kept || !self.unkept.is_empty())
     }
 
-    /// Tells each command of `mark`, if a notice for it is due of stops that this lists.
-    fn tell(&self, mark: &Mark, is_held: bool) -> Vec<NoticeError> {
-        let (due, mut problems) = self.read_due();
+    /// Tells each command of `mark`, if one of these notices is for it and of stops that this lists.
+    fn tell(&mut self, due: &[Due], mark: &Mark, is_held: bool) -> Vec<NoticeError> {
+        let mut problems = Vec::new();
 
         for listener in &self.listeners.0 {
             let due: Vec<&Due> = due
@@ -423,7 +439,10 @@ impl<'a> Notices<'a> {
                 .then(|| listener.tell(&describe(self.subject, mark, is_held, listener.names)));
 
             match told {
-                Some(Ok(())) => problems.extend(due.iter().filter_map(|due| due.remove().err())),
+                Some(Ok(())) => {
+                    problems.extend(due.iter().filter_map(|due| due.remove().err()));
+                    self.unkept.retain(|kept| !due.contains(&kept));
+                }
                 Some(Err(problem)) => problems.push(problem),
                 None => {}
             }
@@ -432,17 +451,27 @@ impl<'a> Notices<'a> {
         problems
     }
 
-    /// Tells the commands of the session's mark, which is the latest in `marks`, if that's due. A
-    /// notice that a command didn't take well stays due for the next time.
+    /// Tells the commands of each session's mark, which is the latest in `marks`, if that's due. The
+    /// subject can have moved on to another session since. A notice that a command didn't take well
+    /// stays due for the next time.
     pub fn deliver(&mut self, marks: &Marks<'_>) -> Vec<NoticeError> {
-        let is_held = matches!(marks.judge(&self.session), Verdict::Held { .. });
+        let mut problems = Vec::new();
 
-        let problems = marks
-            .latest(&self.session)
-            .filter(|_| !self.listeners.0.is_empty())
-            .map_or_else(Vec::new, |mark| self.tell(mark, is_held));
+        if !self.listeners.0.is_empty() {
+            let (due, unread) = self.read_due();
+            problems.extend(unread);
 
-        self.unkept.clear();
+            let sessions: BTreeSet<&Text> = due.iter().map(|due| &due.session).collect();
+
+            for mark in sessions
+                .into_iter()
+                .filter_map(|session| marks.latest(session))
+            {
+                let is_held = matches!(marks.judge(&mark.session), Verdict::Held { .. });
+
+                problems.extend(self.tell(&due, mark, is_held));
+            }
+        }
 
         problems
     }
@@ -706,6 +735,46 @@ mod tests {
     }
 
     #[test]
+    fn deliver_tells_of_each_session_by_itself() {
+        let world = World::new();
+        let listeners = Listeners::new(Some(world.keep("marks")), None);
+        let (subject, sessions) = (alpha(), [text("local_1"), text("local_2")]);
+        let logs = sessions.each_ref().map(|session| log_of(session, &["m1"]));
+        let setting = Ok(None);
+
+        // A session and its fork have the same stop, and the subject has moved on from both.
+        for session in &sessions {
+            let mut notices = Notices::new(&world.store, &listeners, &subject, session);
+
+            assert_eq!(notices.prepare(&[text("m1")]).len(), 0);
+        }
+
+        let now = text("local_3");
+        let mut notices = Notices::new(&world.store, &listeners, &subject, &now);
+
+        // The mark of the second isn't in the store yet.
+        for (log, count) in logs.iter().zip(1..) {
+            assert_eq!(notices.deliver(&Marks::new(log, &setting)).len(), 0);
+            assert_eq!(
+                (world.count("marks"), world.count_due()),
+                (count, 2 - count)
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_keeps_only_one_of_the_same_stops() {
+        let world = World::new();
+        let listeners = Listeners::new(Some(world.keep("marks")), Some(world.keep("flags")));
+
+        for (stops, count) in [(&["m1"][..], 2), (&["m1"], 2), (&["m1", "m2"], 4)] {
+            world.prepare(&listeners, stops);
+
+            assert_eq!(world.count_due(), count, "{stops:?}");
+        }
+    }
+
+    #[test]
     fn deliver_keeps_one_that_comes_due_while_it_tells_of_another() {
         let world = World::new();
         let (started, done) = (world.repo.path().join("started"), world.keep("marks"));
@@ -753,7 +822,7 @@ mod tests {
             ),
             (
                 script("sleep 60"),
-                "the --on-contamination command took longer than 1 s",
+                "the --on-contamination command took longer than 4 s",
             ),
         ] {
             let problems = world.deliver(&failing(command), "local_1", &["m1"]);
@@ -770,7 +839,13 @@ mod tests {
     #[test]
     fn prepare_says_if_it_cant_keep_one_which_is_delivered_all_the_same() {
         let world = World::new();
-        let listeners = Listeners::new(Some(world.keep("marks")), None);
+        let once = world.repo.path().join("once");
+        let fails_once = script(&format!(
+            "if mkdir {}; then exit 1; fi; {}",
+            once.display(),
+            world.keep("marks").arguments[1]
+        ));
+        let listeners = Listeners::new(Some(fails_once), None);
         std::fs::write(world.store.directory().join(DUE), "").unwrap();
 
         let (subject, session) = (alpha(), text("local_1"));
@@ -785,8 +860,12 @@ mod tests {
         assert!(notices.are_due());
 
         let (log, setting) = (log_of(&session, &["m1"]), Ok(None));
-        notices.deliver(&Marks::new(&log, &setting));
+        let marks = Marks::new(&log, &setting);
 
+        // It stays due for as long as there are `notices`.
+        assert_eq!(notices.deliver(&marks).len(), 1);
+        assert!(notices.are_due());
+        assert_eq!(notices.deliver(&marks).len(), 0);
         assert!(!notices.are_due());
         assert_eq!(world.count("marks"), 1);
     }

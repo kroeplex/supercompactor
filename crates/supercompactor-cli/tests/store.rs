@@ -396,6 +396,35 @@ fn scan_tells_of_a_stop_that_comes_while_another_one_tells() {
     assert!(told(directory).contains(&2), "{:?}", told(directory));
 }
 
+/// What it looks at again has to be what it adds to.
+#[test]
+fn scan_records_a_stop_once_if_another_one_finds_it_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    install_slow_git(directory);
+    make_store(directory);
+    write_stops(directory, &["m1"]);
+
+    assert!(start_scan(directory, TELL, "").wait().unwrap().success());
+
+    write_stops(directory, &["m1", "m2"]);
+
+    let mut first = start_scan(directory, TELL, "cat-file");
+
+    // It reads the log twice, and the second time is with the store locked.
+    wait_for(directory, "started");
+    std::fs::remove_file(directory.join("started")).unwrap();
+    wait_for(directory, "started");
+
+    assert!(start_scan(directory, TELL, "").wait().unwrap().success());
+    assert!(first.wait().unwrap().success());
+
+    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+
+    assert_eq!(log.lines().count(), 2, "{log}");
+}
+
 /// What's due needs only the store, and the mark doesn't depend on the notice.
 #[test]
 fn scan_tells_and_marks_even_if_the_other_cant_be_done() {
@@ -415,18 +444,34 @@ fn scan_tells_and_marks_even_if_the_other_cant_be_done() {
     assert!(!start_scan(directory, TELL, "").wait().unwrap().success());
     assert_eq!(told(directory), [1]);
 
-    // Now no notice can be kept.
+    // Nor does it need that anything can be added.
     std::fs::rename(directory.join("moved"), &transcript).unwrap();
     write_stops(directory, &["m1", "m2"]);
+
+    let failed = start_scan(directory, "exit 1", "").wait().unwrap();
+
+    assert!(failed.success());
+
+    let lock = directory.join("store/.git/HEAD.lock");
+    std::fs::write(&lock, "").unwrap();
+    write_stops(directory, &["m1", "m2", "m3"]);
+
+    assert!(!start_scan(directory, TELL, "").wait().unwrap().success());
+    assert_eq!(told(directory), [1, 2]);
+
+    std::fs::remove_file(lock).unwrap();
+
+    // Now no notice can be kept.
+    write_stops(directory, &["m1", "m2", "m3", "m4"]);
 
     let notices = directory.join("store/.git/supercompactor-notices");
     std::fs::rename(&notices, directory.join("notices")).unwrap();
     std::fs::write(&notices, "").unwrap();
 
     assert!(start_scan(directory, TELL, "").wait().unwrap().success());
-    assert_eq!(told(directory), [1, 2]);
+    assert_eq!(told(directory), [1, 2, 4]);
 
     let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
 
-    assert_eq!(log.lines().count(), 2);
+    assert_eq!(log.lines().count(), 3);
 }

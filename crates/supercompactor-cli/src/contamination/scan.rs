@@ -101,10 +101,12 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
         &setting,
     );
 
-    let indexes = arguments.read_indexes(environment);
-    let recorded = match &indexes {
-        Ok(indexes) => recorder.record(&History::of(indexes), None)?,
-        Err(_) => Recorded::default(),
+    let recorded = arguments
+        .read_indexes(environment)
+        .and_then(|indexes| Ok(recorder.record(&History::of(&indexes), None)?));
+    let (recorded, failure) = match recorded {
+        Ok(recorded) => (recorded, None),
+        Err(error) => (Recorded::default(), Some(error)),
     };
 
     for problem in recorded.problems {
@@ -114,11 +116,10 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
     let cursor = recorded.cursor.map(|cursor| cursor + "\n");
     let printed = output::finish(cursor.unwrap_or_default().as_bytes());
 
-    // What was due before needs no transcript.
+    // What was due before needs neither the transcripts nor anything to be added.
     for problem in recorder.deliver()? {
         report(subject, problem);
     }
 
-    indexes?;
-    printed
+    failure.map_or(printed, Err)
 }

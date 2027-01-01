@@ -168,8 +168,9 @@ impl<'a> Recorder<'a> {
         Ok(recorded)
     }
 
-    /// Tells of the session's new stops whose mark is in the store, those from earlier included if
-    /// nobody was told. Gives what went wrong with that.
+    /// Tells of new stops whose mark is in the store, if nobody was told. That goes for those from
+    /// earlier too, and for the subject's other sessions, so it's also for after `record` failed.
+    /// Gives what went wrong with that.
     pub fn deliver(&mut self) -> Result<Vec<NoticeError>, RecordError> {
         Ok(if self.notices.are_due() {
             let log = self.read_log()?;
