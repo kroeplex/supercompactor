@@ -246,6 +246,9 @@ impl Git {
             .arg(option("--git-dir=", &self.repo.join(".git")))
             .arg(option("--work-tree=", &self.repo));
 
+        // That's only a cache of the commits, and git doesn't notice if it's damaged.
+        command.args(["-c", "core.commitGraph=false"]);
+
         for variable in IGNORED_VARIABLES {
             command.env_remove(variable);
         }
@@ -380,11 +383,16 @@ impl Git {
             None => Some(tip),
         };
 
-        let commits = printed
+        let commits: Vec<String> = printed
             .lines()
             .filter_map(|line| line.split(' ').next())
             .map(ToOwned::to_owned)
             .collect();
+
+        // Git lists nothing for a tip that isn't a commit, and doesn't fail.
+        if since.is_none() && commits.is_empty() {
+            Err(GitError::LostCommit(tip.to_owned()))?;
+        }
 
         Ok((since.is_none() || since == before).then_some(commits))
     }
@@ -671,6 +679,45 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn commits_goes_by_the_commits_themselves() {
+        let repo = Repo::new();
+
+        let all: Vec<String> = (0..20)
+            .map(|number| repo.commit("notes.txt", &number.to_string()))
+            .collect();
+
+        // Git also notes their parents down here, and doesn't notice if that's damaged.
+        repo.git(&["commit-graph", "write", "--reachable"]);
+        let path = repo.path().join(".git/objects/info/commit-graph");
+        let graph = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        for start in (0..graph.len()).step_by(64) {
+            let mut damaged = graph.clone();
+            damaged[start..]
+                .iter_mut()
+                .take(64)
+                .for_each(|byte| *byte = 0);
+            std::fs::write(&path, damaged).unwrap();
+
+            let commits = Git::new(repo.path()).commits(None, &all[19]).unwrap();
+
+            assert_eq!(commits.as_ref(), Some(&all), "{start}");
+        }
+    }
+
+    #[test]
+    fn commits_fails_if_the_tip_isnt_a_commit() {
+        let (repo, _) = with_branches();
+        let tree = repo.git(&["rev-parse", "main^{tree}"]);
+
+        assert!(matches!(
+            Git::new(repo.path()).commits(None, &tree),
+            Err(GitError::LostCommit(lost)) if lost == tree
+        ));
+    }
+
     #[test]
     fn answer_takes_only_a_no_for_a_no() {
         use std::os::unix::process::ExitStatusExt as _;

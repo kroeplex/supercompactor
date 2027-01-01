@@ -121,41 +121,39 @@ fn additions<'a>(
     sizes: &Sizes<'_>,
     latest: &'a BTreeMap<&str, Option<Vec<u8>>>,
 ) -> Result<Vec<Addition<'a>>, UnreadableStream> {
+    let mut additions = Vec::new();
+
     // The part of each log that comes before what has been gone through.
     let mut rest: BTreeMap<&str, &[u8]> = BTreeMap::new();
 
     // The last one first, as each ends where the next one starts.
-    let mut additions: Vec<Addition<'_>> = changes
-        .iter()
-        .rev()
-        .map(|change| {
-            let path = change.path.as_str();
-            let log: Arc<str> = format!("{path} on {branch}").into();
-            let lost = || UnreadableStream::Lost(Arc::clone(&log));
+    for change in changes.iter().rev() {
+        let path = change.path.as_str();
+        let log: Arc<str> = format!("{path} on {branch}").into();
+        let lost = || UnreadableStream::Lost(Arc::clone(&log));
 
-            let start = match &change.before {
-                Some(id) => *sizes.get(id.as_str()).ok_or_else(lost)?,
-                None => 0,
-            };
+        let start = match &change.before {
+            Some(id) => *sizes.get(id.as_str()).ok_or_else(lost)?,
+            None => 0,
+        };
 
-            let contents = match rest.get(path) {
-                Some(contents) => contents,
-                None => latest
-                    .get(path)
-                    .and_then(Option::as_deref)
-                    .ok_or_else(lost)?,
-            };
+        let contents = match rest.get(path) {
+            Some(contents) => contents,
+            None => latest
+                .get(path)
+                .and_then(Option::as_deref)
+                .ok_or_else(lost)?,
+        };
 
-            rest.insert(path, contents.get(..start).unwrap_or(contents));
+        rest.insert(path, contents.get(..start).unwrap_or(contents));
 
-            Ok(Addition {
-                change,
-                log,
-                contents,
-                start,
-            })
-        })
-        .collect::<Result<_, UnreadableStream>>()?;
+        additions.push(Addition {
+            change,
+            log,
+            contents,
+            start,
+        });
+    }
 
     additions.reverse();
 
