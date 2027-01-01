@@ -82,7 +82,7 @@ static KINDS: LazyLock<[Kind; 17]> = LazyLock::new(|| {
             concat!(
                 "(?i-u:aws_secret_access_key|aws_session_token|SecretAccessKey|SessionToken)",
                 r#"(?:\\*["'])?(?:\s|\\+[nrt])*[=:](?:\s|\\+[nrt])*(?:\\*["'])?"#,
-                "(?<value>[A-Za-z0-9/+=]{40,})",
+                r"(?<value>(?:[A-Za-z0-9/+=]|\\+(?:/|u00(?:2[BbFf]|3[Dd]))){40,})",
             ),
         ),
         kind("google_api_key", true, "AIza[0-9A-Za-z_-]{35}"),
@@ -356,6 +356,22 @@ mod tests {
                 };
 
                 assert_eq!(blank(&record(&text)), record(blanked));
+            }
+        }
+    }
+
+    #[test]
+    fn blank_takes_a_labelled_value_with_escapes() {
+        for (character, escape) in [("/", r"\/"), ("/", r"\u002f"), ("+", r"\u002B")] {
+            let secret = AWS_SECRET.replace('/', character);
+
+            for text in [&secret, &format!("{character}{}", &secret[1..])] {
+                let shown = format!(r#"{{"SecretAccessKey": "{text}", "n": 1}}"#);
+
+                assert_eq!(
+                    blank(&shown.replace(character, escape)),
+                    r#"{"SecretAccessKey": "[redacted aws_secret]", "n": 1}"#
+                );
             }
         }
     }
