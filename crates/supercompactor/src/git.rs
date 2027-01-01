@@ -25,6 +25,9 @@ pub(crate) const REPO_VARIABLES: [&str; 8] = [
     "GIT_WORK_TREE",
 ];
 
+/// Git's file for the refs that have no file of their own.
+const PACKED: &str = "packed-refs";
+
 /// A git command that didn't work.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -35,9 +38,6 @@ pub enum GitError {
     #[error("git failed: {0}")]
     Failed(String),
 }
-
-/// Git's file for the refs that have no file of their own.
-const PACKED: &str = "packed-refs";
 
 /// The names of the refs that have a file of their own in the directory `place`, which is
 /// called `name` in git.
