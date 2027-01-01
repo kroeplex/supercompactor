@@ -28,7 +28,10 @@ impl Speaker {
     /// of its attachment. `None` for text that the harness put there from nowhere.
     pub fn of(prompt: &Object<'_>) -> Option<Self> {
         let holds = |key| prompt.get(key).is_some_and(Value::is_truthy);
-        let origin = Object::of(prompt.get("origin")).unwrap_or_default();
+        let origin = prompt
+            .get("origin")
+            .and_then(Value::object)
+            .unwrap_or_default();
 
         // Its origin's kind, or else its turn's, or else a queued command's mode, unless
         // that's `prompt`, which says nothing.

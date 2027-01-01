@@ -100,7 +100,7 @@ impl<'a> Content<'a> {
                 .and_then(Value::items)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|block| Object::of(Some(block)))
+                .filter_map(Value::object)
                 .collect()
         };
 

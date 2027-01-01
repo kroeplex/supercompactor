@@ -119,7 +119,10 @@ impl<'a> Entry<'a> {
     /// The entry that `json` is, or `None` if it isn't an object.
     fn parse(json: &'a [u8]) -> Option<Self> {
         let fields = Object::parse(json)?;
-        let message = Object::of(fields.get("message")).unwrap_or_default();
+        let message = fields
+            .get("message")
+            .and_then(Value::object)
+            .unwrap_or_default();
         let content = Content::of(message.get("content"));
 
         Some(Self {
@@ -175,7 +178,9 @@ impl<'a> Entry<'a> {
         let is_attached = self.kind == Kind::Attachment && self.is_main;
         let attachment = self.fields.get("attachment").filter(|_| is_attached);
 
-        Object::of(attachment).filter(|attachment| text::is_type(attachment, kind))
+        attachment
+            .and_then(Value::object)
+            .filter(|attachment| text::is_type(attachment, kind))
     }
 
     /// The entry's ID. A transcript can hold an entry twice, and another can copy it.
@@ -188,9 +193,9 @@ impl<'a> Entry<'a> {
         self.fields.get("timestamp")?.text()
     }
 
-    /// When it was written, if it says so in a form that can be read.
+    /// When it was written, if it says so in a form that can be read: in UTC, unless it says otherwise.
     pub fn time(&self) -> Option<DateTime<Utc>> {
-        time::parse(&self.timestamp()?)
+        time::parse_as_utc(&self.timestamp()?)
     }
 
     /// The prompt it is, if it's one in the main thread, or one queued there while a turn

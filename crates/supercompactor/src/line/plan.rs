@@ -71,7 +71,7 @@ impl PlanUpdate {
                 .items()
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|item| Object::of(Some(item)))
+                .filter_map(Value::object)
                 .map(|item| Step::of(&item))
                 .collect()
         });

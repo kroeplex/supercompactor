@@ -84,7 +84,7 @@ impl<'a> ToolCall<'a> {
 
     /// What the call does, if it bears on what the session waits on or on its task list.
     pub fn action(&self) -> Option<Action> {
-        let input = Object::of(self.input).unwrap_or_default();
+        let input = self.input.and_then(Value::object).unwrap_or_default();
         let text = |key: &str| {
             let text = input.get(key).and_then(Value::text);
 
