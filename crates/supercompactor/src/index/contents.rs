@@ -482,14 +482,4 @@ mod tests {
         assert_eq!(contents.message_at(third), contents.messages.last());
         assert_eq!(contents.message_at(1), None);
     }
-
-    #[test]
-    fn load_gives_back_all_of_it() {
-        for seed in 0..50 {
-            let contents: Contents = testing::found(&testing::story(seed, 200));
-            let saved = postcard::to_extend(&contents, Vec::new()).unwrap();
-
-            assert_eq!(postcard::from_bytes(&saved), Ok(contents), "{seed}");
-        }
-    }
 }

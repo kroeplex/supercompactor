@@ -4,9 +4,9 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::git;
-
 use crate::index::follow::Findings;
 use crate::index::follow::Followed;
 use crate::line::Entry;
@@ -332,6 +332,12 @@ pub fn story(seed: u64, length: usize) -> String {
     }
 
     text
+}
+
+/// Waits until a change to a file is sure to have another time than the last one. Some
+/// systems' clocks tick only every 10 ms.
+pub fn wait_for_tick() {
+    std::thread::sleep(Duration::from_millis(20));
 }
 
 /// A file with this text, with the directories above it.

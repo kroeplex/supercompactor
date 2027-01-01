@@ -92,8 +92,8 @@ impl Read for Pieces<'_> {
     }
 }
 
-/// Whether `file` still holds the pieces that were read of it, from byte `start` on.
-fn holds(file: &File, start: u64, pieces: &[(usize, u64)]) -> io::Result<bool> {
+/// Checks that `file` still holds the pieces that were read of it, from byte `start` on.
+fn check(file: &File, start: u64, pieces: &[(usize, u64)]) -> io::Result<()> {
     let mut input = Onward::new(file, start);
     let mut piece = Vec::with_capacity(BUFFER);
 
@@ -105,11 +105,11 @@ fn holds(file: &File, start: u64, pieces: &[(usize, u64)]) -> io::Result<bool> {
             .read_to_end(&mut piece)?;
 
         if digest::of(&piece) != *digest {
-            return Ok(false);
+            return Err(io::Error::other("it changed while it was being read"));
         }
     }
 
-    Ok(true)
+    Ok(())
 }
 
 /// A file that only grows, as far as it was read.
@@ -180,10 +180,9 @@ impl<F: Findings> Followed<F> {
         self.before = digest_before(file, self.read_to)?;
 
         // What the lines were found to hold has to be what's there, or it would never be
-        // noticed: from here on, only the last bytes are compared.
-        if Identity::of(&file.metadata()?) != self.file && !holds(file, start, &pieces.read)? {
-            return Err(io::Error::other("it changed while it was being read"));
-        }
+        // noticed: from here on, only the last bytes are compared. The file's time can't tell,
+        // since many systems' clocks tick too slowly.
+        check(file, start, &pieces.read)?;
 
         Ok(self.read_to - start)
     }
@@ -312,6 +311,7 @@ mod tests {
         for text in ["{}\n", "{}\n[]\n", "{}\n[]\n{}\n"] {
             let tree = tempfile::tempdir().unwrap();
             let (path, mut followed) = followed(&tree);
+            testing::wait_for_tick();
             testing::write(&path, text);
 
             assert_eq!(followed.read_on(&path).unwrap(), text.len() as u64);
@@ -348,7 +348,6 @@ mod tests {
         assert_eq!(followed.read_on(&path).unwrap(), 6);
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_on_fails_if_the_file_is_changed_while_its_read() {
         // A line is overwritten with one of its length, one is removed, and all but one are.
@@ -395,6 +394,7 @@ mod tests {
         assert!(is_done(&followed));
 
         // The same length, so only the time tells.
+        testing::wait_for_tick();
         testing::write(&path, "{}\n[]\n");
         assert!(!is_done(&followed));
 
@@ -413,20 +413,22 @@ mod tests {
         let tree = tempfile::tempdir().unwrap();
         let (path, mut followed) = followed(&tree);
 
+        testing::wait_for_tick();
+
         if let Some(_locked) = testing::Locked::new(&path) {
             assert_eq!(followed.read_on(&path).unwrap_err().path, path);
         }
     }
 
     #[test]
-    fn holds_compares_every_piece() {
+    fn check_compares_every_piece() {
         let tree = tempfile::tempdir().unwrap();
         let path = testing::write(&tree.path().join("a1.jsonl"), "0123456789");
         let file = File::open(path).unwrap();
         let holds = |texts: [&str; 2]| {
             let pieces = texts.map(|text| (text.len(), digest::of(text.as_bytes())));
 
-            holds(&file, 2, &pieces).unwrap()
+            check(&file, 2, &pieces).is_ok()
         };
 
         assert!(holds(["234", "56789"]));
@@ -452,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn load_gives_what_the_whole_lines_hold() {
+    fn read_on_takes_the_last_line_again_after_a_load() {
         let tree = tempfile::tempdir().unwrap();
         let (path, mut followed) = followed(&tree);
         append(&path, "{}");

@@ -50,9 +50,10 @@ fn is_version(name: &OsStr) -> bool {
     name.len() == VERSION.len() && name.to_str().is_some_and(is_hex)
 }
 
-/// Removes the directories of versions that seem to be gone. One that can't be removed stays.
-fn remove_old_versions(parent: &Path) {
-    let directories = parent.read_dir().into_iter().flatten().flatten();
+/// Removes the directories in this one of versions that seem to be gone. One that can't be
+/// removed stays.
+fn remove_old_versions(directory: &Path) {
+    let directories = directory.read_dir().into_iter().flatten().flatten();
 
     for directory in directories.filter(|entry| is_version(&entry.file_name())) {
         let written = directory
@@ -91,7 +92,8 @@ fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     replaced
 }
 
-/// Where indexes are kept, or `None` if they're kept nowhere.
+/// The directory where indexes are kept, in one of its own for each version, or `None` if
+/// they're kept nowhere. Older versions' are removed from it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Cache(pub Option<PathBuf>);
 
@@ -102,14 +104,14 @@ impl Cache {
             .path("XDG_CACHE_HOME")
             .or_else(|| Some(environment.home().ok()?.join(".cache")));
 
-        Self(directory.map(|directory| directory.join("supercompactor").join(VERSION)))
+        Self(directory.map(|directory| directory.join("supercompactor")))
     }
 
     /// The file that holds the index of the transcript with this ID.
     fn file(&self, id: &Id) -> Option<PathBuf> {
         let directory = self.0.as_ref()?;
 
-        Some(directory.join(format!("{id}.index")))
+        Some(directory.join(VERSION).join(format!("{id}.index")))
     }
 
     /// The index of a transcript as it was saved, or `None` if it wasn't, or if anything about
@@ -122,18 +124,17 @@ impl Cache {
         Index::from_bytes(id, is_whole.then_some(rest)?)
     }
 
-    /// Writes an index to its file. The first one that a version writes also has it remove what
-    /// older ones left.
+    /// Writes an index to its file, and removes what older versions left.
     fn write(&self, directory: &Path, index: &Index) -> Option<()> {
-        if !directory.exists() {
-            create_directory(directory).ok()?;
-            remove_old_versions(directory.parent()?);
-        }
+        create_directory(&directory.join(VERSION)).ok()?;
 
         let rest = index.to_bytes().ok()?;
         let contents = [digest::of(&rest).to_le_bytes().as_slice(), &rest].concat();
 
-        replace(&self.file(&index.id)?, &contents).ok()
+        replace(&self.file(&index.id)?, &contents).ok()?;
+        remove_old_versions(directory);
+
+        Some(())
     }
 
     /// Saves an index, if more was read than its file holds. If that fails, it's tried again
@@ -212,6 +213,7 @@ mod tests {
             .0
             .as_ref()
             .unwrap()
+            .join(VERSION)
             .read_dir()
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -338,13 +340,11 @@ mod tests {
 
         assert_eq!(
             Cache::of(&environment(None, set)),
-            Cache(Some(Path::new("/srv/cache/supercompactor").join(VERSION)))
+            Cache(Some("/srv/cache/supercompactor".into()))
         );
         assert_eq!(
             Cache::of(&environment(Some("/home/ada"), |_| None)),
-            Cache(Some(
-                Path::new("/home/ada/.cache/supercompactor").join(VERSION)
-            ))
+            Cache(Some("/home/ada/.cache/supercompactor".into()))
         );
         assert_eq!(Cache::of(&environment(None, |_| None)), Cache(None));
     }
@@ -464,36 +464,44 @@ mod tests {
     #[test]
     fn save_removes_what_a_version_left_that_hasnt_written_for_long() {
         let tree = tempfile::tempdir().unwrap();
-        let versions = tree.path().join("supercompactor");
-        let (old, recent) = ("0123456789abcdef", "fedcba9876543210");
+        let cache = Cache(Some(tree.path().join("cache")));
+        let directory = |name: &str| tree.path().join("cache").join(name);
 
-        for (name, days) in [(old, 31), (recent, 29), ("notes", 31)] {
-            testing::write(&versions.join(name).join("a1.index"), "");
+        // Makes it seem that nothing was written to it for so many days.
+        let leave = |name: &str, days: u64| {
+            testing::write(&directory(name).join("a1.index"), "");
 
             let written = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
-            let directory = File::open(versions.join(name)).unwrap();
+            let directory = File::open(directory(name)).unwrap();
             directory.set_modified(written).unwrap();
+        };
+
+        let (old, recent) = ("0123456789abcdef", "fedcba9876543210");
+        let others = ["notes", "cafe", "not-a-version-at"];
+        leave(recent, 29);
+
+        for name in others.iter().chain([&old]) {
+            leave(name, 31);
         }
 
         let path = testing::write(&tree.path().join("a1.jsonl"), &line(100));
-        let cache = Cache(Some(versions.join(VERSION)));
         let mut index = cache.open(&transcript(path)).unwrap();
-        assert!(versions.join(old).exists());
+        assert!(directory(old).exists());
 
         cache.save(&mut index);
 
-        let mut left = [old, recent, "notes", VERSION].map(|name| versions.join(name).exists());
-        assert_eq!(left, [false, true, true, true]);
+        assert!(!directory(old).exists());
+        assert!(others.iter().all(|name| directory(name).exists()));
 
-        // Only the first time.
-        testing::write(&versions.join(old).join("a1.index"), "");
-        let directory = File::open(versions.join(old)).unwrap();
-        directory.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        // Its own is never old, and another that is by now goes the next time.
+        assert!(directory(recent).exists());
+        leave(recent, 31);
+        leave(VERSION, 31);
         index.unsaved = 1;
         cache.save(&mut index);
 
-        left = [old, recent, "notes", VERSION].map(|name| versions.join(name).exists());
-        assert_eq!(left, [true; 4]);
+        assert!(!directory(recent).exists());
+        assert_eq!(names(&cache), ["a1.index"]);
     }
 
     #[test]

@@ -186,4 +186,26 @@ mod tests {
         assert_eq!(index.contents().messages.len(), 1);
         check(index, read(&moved));
     }
+
+    #[test]
+    fn from_bytes_gives_back_all_of_it() {
+        for seed in 0..50 {
+            let tree = tempfile::tempdir().unwrap();
+            let file = |name: &str, seed: u64, length: usize| {
+                testing::write(&tree.path().join(name), &testing::story(seed, length))
+            };
+
+            let transcript = Transcript {
+                id: Id::parse("a1").unwrap(),
+                path: Some(file("a1.jsonl", seed, 200)),
+                subagents: vec![file("agent-b2.jsonl", seed + 50, 20)],
+            };
+
+            let index = read(&transcript);
+            let mut loaded = Index::from_bytes(&index.id, &index.to_bytes().unwrap()).unwrap();
+            loaded.path.clone_from(&index.path);
+
+            check(loaded, index);
+        }
+    }
 }
