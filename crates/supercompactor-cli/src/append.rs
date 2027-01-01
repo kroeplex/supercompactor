@@ -10,7 +10,6 @@ use supercompactor::environment::Environment;
 use supercompactor::name::Subject;
 use supercompactor::record::Record;
 use supercompactor::secrets;
-use supercompactor::store::Appended;
 use supercompactor::time::Moment;
 
 use crate::output;
@@ -61,12 +60,7 @@ pub fn run(arguments: &AppendArguments, environment: &Environment) -> anyhow::Re
         .context("reading stdin")?;
 
     let records = read(&input, arguments.subject.as_ref(), Moment::now())?;
-    let Appended { cursor, problems } = arguments.store.open(environment)?.append(&records)?;
+    let appended = arguments.store.open(environment)?.append(&records)?;
 
-    // The records are in the store, so none of these makes the command fail.
-    for problem in problems {
-        eprintln!("supercompactor: {problem}");
-    }
-
-    output::finish(format!("{cursor}\n").as_bytes())
+    output::finish_append(&appended)
 }

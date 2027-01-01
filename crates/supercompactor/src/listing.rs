@@ -98,6 +98,7 @@ impl ListedMark {
             is_unreadable,
             evidence,
             since,
+            digest,
             holds,
             history,
         } = &self.overview;
@@ -117,7 +118,7 @@ impl ListedMark {
         json.text("session", session.as_str());
         json.add("first", &time(times.first()));
         json.add("last", &time(times.last()));
-        json.add("count", &Json::number(evidence.len()));
+        json.add("count", &Json::number(self.overview.noticed().count()));
         json.add("since", &second(*since).unwrap_or_else(Json::null));
         json.add("held", &Json::boolean(*is_held));
         json.add("transcripts", &Json::array(transcripts));
@@ -135,6 +136,12 @@ impl ListedMark {
                 &Json::array(evidence.iter().map(Evidence::to_json)),
             );
             json.add("unreadable", &Json::boolean(*is_unreadable));
+            json.add(
+                "digest",
+                &digest
+                    .as_ref()
+                    .map_or_else(Json::null, |digest| Json::text(digest.as_str())),
+            );
         }
 
         json.finish()
@@ -168,7 +175,7 @@ impl ListedMark {
 
         format!(
             "{} stopped{}",
-            self.overview.evidence.len(),
+            self.overview.noticed().count(),
             first.unwrap_or_default()
         )
     }
@@ -288,11 +295,11 @@ mod tests {
             mark("11:00:00", "s-1", "looks_clean", &[], r#","by":"Ada""#),
         ];
         let subject = Subject::parse("alpha").unwrap();
+        let mark = only(&marks);
+        let digest = mark.overview.digest.clone().unwrap();
 
         assert_eq!(
-            only(&marks)
-                .to_json(Some(&subject), Names::Current)
-                .as_str(),
+            mark.to_json(Some(&subject), Names::Current).as_str(),
             concat!(
                 r#"{"subject":"alpha","state":"looks_clean","session":"s-1""#,
                 r#","first":"2026-12-01T09:00:00.5Z","last":"2026-12-01T09:30:00Z","count":2"#,
@@ -304,9 +311,30 @@ mod tests {
                 r#","evidence":[{"message":"m-2026-12-01T09:30:00Z","time":"2026-12-01T09:30:00Z""#,
                 r#","transcript":"t-1","kind":"reply"},{"message":"m-2026-12-01T09:00:00.5Z""#,
                 r#","time":"2026-12-01T09:00:00.5Z","transcript":"t-2","kind":"reply"}]"#,
-                r#","unreadable":false}"#,
+                r#","unreadable":false,"digest":"?"}"#,
             )
+            .replace('?', digest.as_str())
         );
+    }
+
+    /// Neither a person's hold nor the record that a clear lists is something that was noticed.
+    #[test]
+    fn to_json_counts_only_stops() {
+        let of_kind = |time: &str, kind: &str| {
+            stop(time, "t-1").replace('}', &format!(r#","kind":"{kind}"}}"#))
+        };
+
+        let listed = [
+            of_kind("2026-12-01T09:00:00Z", "reply"),
+            of_kind("2026-12-01T08:00:00Z", "hold"),
+            of_kind("2026-12-01T10:30:00Z", "mark"),
+        ];
+        let mark = only(&[mark("11:00:00", "s-1", "cleared", &listed, "")]);
+
+        assert_eq!(field(&mark, "count"), "1");
+        assert_eq!(field(&mark, "first"), r#""2026-12-01T09:00:00Z""#);
+        assert_eq!(field(&mark, "last"), r#""2026-12-01T09:00:00Z""#);
+        assert!(!field(&mark, "evidence").contains(r#""mark""#));
     }
 
     #[test]

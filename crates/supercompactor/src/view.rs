@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::holding::Setting;
-use crate::json::Object;
 use crate::log::Log;
 use crate::log::LogLine;
 use crate::log::UnreadableLog;
@@ -78,21 +77,18 @@ fn is_mark(line: &LogLine) -> bool {
 
 /// The record that's shown in place of the mark's on `line`, which can't be read. If that goes
 /// for its time too, it's from `latest`.
-fn stand_in(subject: &Subject, line: &LogLine, legible: &LegibleMark, latest: Moment) -> Record {
-    let LegibleMark { time, mark } = legible;
+fn stand_in(subject: &Subject, legible: &LegibleMark, latest: Moment) -> Record {
+    let LegibleMark {
+        time,
+        mark,
+        audience,
+    } = legible;
+    let time = time.and_then(Moment::new).unwrap_or(latest);
 
-    let audience =
-        Object::parse(&line.text).and_then(|record| Text::parse(&record.get("audience")?.text()?));
-
-    Record::new(
-        subject,
-        Kind::Contaminated(mark.clone()),
-        Slug::of_marks(mark.session.as_str(), &mark.reason),
-        mark.title(),
-        Text::parse(UNREADABLE).unwrap_or_else(Text::unknown),
-        &audience.unwrap_or_else(Text::unknown),
-        time.and_then(Moment::new).unwrap_or(latest),
-    )
+    Record {
+        text: Text::parse(UNREADABLE).unwrap_or_else(Text::unknown),
+        ..mark.to_record(subject, audience, time)
+    }
 }
 
 /// Why there's no telling what may be shown.
@@ -130,7 +126,7 @@ impl View {
             Ok(record) => Some(record.clone()),
 
             Err(UnreadableRecord::Mark { legible, .. }) => {
-                Some(stand_in(&self.subject, line, legible, latest))
+                Some(stand_in(&self.subject, legible, latest))
             }
 
             Err(UnreadableRecord::Holding(_)) => None,

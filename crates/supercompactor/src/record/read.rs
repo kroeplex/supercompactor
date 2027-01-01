@@ -263,6 +263,7 @@ fn mark(fields: &Fields<'_>) -> Result<Mark, Invalid> {
         state: fields.required("state", state)?,
         evidence,
         by: fields.optional("by", line)?,
+        lists_all: fields.optional("lists_all", boolean)?.unwrap_or_default(),
     })
 }
 
@@ -449,7 +450,9 @@ fn legible_mark(object: &Object<'_>) -> Option<LegibleMark> {
                 .map(legible_evidence)
                 .collect(),
             by: legible(object, "by", line),
+            lists_all: false,
         },
+        audience: legible(object, "audience", text).unwrap_or_else(Text::unknown),
     })
 }
 

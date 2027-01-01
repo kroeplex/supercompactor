@@ -512,6 +512,7 @@ mod tests {
                 })
                 .collect(),
             by: None,
+            lists_all: false,
         }
     }
 

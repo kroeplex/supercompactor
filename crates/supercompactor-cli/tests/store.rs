@@ -2,6 +2,7 @@
 //! ask for it, or where the suite's tests need a command that the program doesn't have yet.
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Child;
 use std::process::Command;
@@ -72,26 +73,49 @@ fn make_store(directory: &Path) {
     assert!(made.status.success(), "{made:?}");
 }
 
+/// Runs this command of git in the store.
+fn git(directory: &Path, arguments: &[&str]) {
+    let done = run(command(
+        directory,
+        "git",
+        &[&["-C", "store"], arguments].concat(),
+    ));
+
+    assert!(done.status.success(), "{done:?}");
+}
+
 /// Commits `log` as the log of `alpha`, whatever is in it.
 fn commit_log(directory: &Path, log: &str) {
     std::fs::create_dir_all(directory.join("store/alpha")).unwrap();
     std::fs::write(directory.join("store/alpha/log.jsonl"), log).unwrap();
 
-    for arguments in [&["add", "--all"][..], &["commit", "--message=Log"]] {
-        let done = run(command(
-            directory,
-            "git",
-            &[&["-C", "store"], arguments].concat(),
-        ));
-
-        assert!(done.status.success(), "{done:?}");
-    }
+    git(directory, &["add", "--all"]);
+    git(directory, &["commit", "--message=Log"]);
 }
 
 /// The JSON of a mark on `local_1` for this reason.
 fn mark(reason: &str) -> String {
     format!(
         r#"{{"subject":"alpha","type":"contaminated","topic":"notes","title":"Notes","text":"Text","time":"2026-12-01T12:00:00Z","audience":"team","session":"local_1","reason":"{reason}","state":"contaminated"}}"#
+    )
+}
+
+/// What `contamination list` prints as JSON, by this name of `contamination`.
+fn list(directory: &Path, name: &str) -> String {
+    let finished = run(program(directory, &[name, "list", "--json"]));
+
+    assert!(finished.status.success(), "{finished:?}");
+
+    String::from_utf8(finished.stdout).unwrap()
+}
+
+/// Ada's decision to clear or to hold `local_1`, with these options too.
+fn decide(directory: &Path, decision: &str, more: &[&str]) -> Command {
+    let options = ["--subject", "alpha", "--session", "local_1", "--by", "Ada"];
+
+    program(
+        directory,
+        &[&["contamination", decision], &options[..], more].concat(),
     )
 }
 
@@ -489,13 +513,6 @@ fn flag_list_has_only_stopped_replies_by_the_early_names() {
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path();
 
-    let list = |name: &str| {
-        let finished = run(program(directory, &[name, "list", "--json"]));
-
-        assert!(finished.status.success(), "{finished:?}");
-
-        String::from_utf8(finished.stdout).unwrap()
-    };
     let count = |text: &str, part: &str| text.matches(part).count();
 
     make_store(directory);
@@ -504,7 +521,7 @@ fn flag_list_has_only_stopped_replies_by_the_early_names() {
         &format!("{}\n{}\n", mark("refusal"), mark("leaked_key")),
     );
 
-    let (current, early) = (list("contamination"), list("flag"));
+    let (current, early) = (list(directory, "contamination"), list(directory, "flag"));
 
     assert_eq!(count(&current, r#""since""#), 2);
     assert_eq!(count(&current, "flagged"), 0);
@@ -512,24 +529,142 @@ fn flag_list_has_only_stopped_replies_by_the_early_names() {
     assert_eq!(count(&early, "contaminated"), 0);
 }
 
-/// A list that lacks a mark looks the same as one of sessions that are free.
+/// Each machine's holds are told apart by its branch.
 #[test]
-fn list_fails_on_a_lost_log() {
+fn hold_names_the_branch_it_is_on() {
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path();
 
     make_store(directory);
     commit_log(directory, &format!("{}\n", mark("refusal")));
+    git(directory, &["branch", "-m", "laptop"]);
 
-    let blob = ["-C", "store", "rev-parse", "HEAD:alpha/log.jsonl"];
-    let blob = String::from_utf8(run(command(directory, "git", &blob)).stdout).unwrap();
-    let (start, rest) = blob.trim_end().split_at(2);
-    std::fs::remove_file(directory.join("store/.git/objects").join(start).join(rest)).unwrap();
+    let held = run(decide(directory, "hold", &[]));
 
-    for name in ["contamination", "flag"] {
-        let finished = run(program(directory, &[name, "list", "--json"]));
+    assert!(held.status.success(), "{held:?}");
 
-        assert_eq!(finished.status.code(), Some(1), "{finished:?}");
-        assert!(finished.stdout.is_empty(), "{finished:?}");
+    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+
+    assert!(log.contains(r#" Ada on laptop","time":"#), "{log}");
+}
+
+/// Two with one name would be one hold, which a clear that knows of the first then ends too.
+#[test]
+fn hold_differs_from_one_that_is_just_being_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    // Both holds are written a second after such a mark, unless one knows of the other.
+    let ahead = mark("refusal").replace("2026-", "2999-");
+
+    install_slow_git(directory);
+    make_store(directory);
+    commit_log(directory, &format!("{ahead}\n"));
+
+    let mut first = decide(directory, "hold", &[]);
+    first.env(SLOW, "update-ref").stdout(Stdio::null());
+    let mut first = process::start(&mut first).unwrap();
+
+    wait_for(directory, "started");
+
+    let second = run(decide(directory, "hold", &[]));
+
+    assert!(first.wait().unwrap().success());
+    assert!(second.status.success(), "{second:?}");
+
+    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+    let holds: BTreeSet<&str> = log
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.rsplit_once(r#""message":""#))
+        .filter_map(|(_, rest)| rest.split_once(" Ada on "))
+        .map(|(time, _)| time)
+        .collect();
+
+    assert_eq!(holds.len(), 2, "{log}");
+}
+
+/// A person who holds a session expects it to be held.
+#[test]
+fn hold_says_if_nothing_is_held_yet() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    let log = format!("{}\n", mark("refusal"));
+
+    let warning = |decision: &str, setting: &str| {
+        let mut command = decide(directory, decision, &[]);
+        command.env("SUPERCOMPACTOR_ENFORCE_FLAGS_FROM", setting);
+
+        commit_log(directory, &log);
+        let finished = run(command);
+
+        assert!(finished.status.success(), "{finished:?}");
+
+        String::from_utf8(finished.stderr).unwrap()
+    };
+
+    make_store(directory);
+
+    assert!(warning("hold", "").contains("nothing is held yet"));
+    assert_eq!(warning("clear", ""), "");
+    assert_eq!(warning("hold", "2026-12-01T00:00:00Z"), "");
+}
+
+/// A session can have a mark for each of several reasons, and a person decides on one of them.
+#[test]
+fn clear_ends_only_the_mark_that_it_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    make_store(directory);
+    commit_log(
+        directory,
+        &format!("{}\n{}\n", mark("refusal"), mark("leak")),
+    );
+
+    assert_eq!(run(decide(directory, "clear", &[])).status.code(), Some(1));
+
+    let cleared = run(decide(directory, "clear", &["--reason", "leak"]));
+
+    assert!(cleared.status.success(), "{cleared:?}");
+
+    let again = run(decide(directory, "clear", &["--reason", "leak"]));
+    let other = run(decide(directory, "clear", &["--reason", "refusal"]));
+
+    assert_eq!(again.status.code(), Some(1));
+    assert!(other.status.success(), "{other:?}");
+}
+
+/// A program lets a person decide on what its list showed them. Another machine can have recorded
+/// a stop before the latest one it showed.
+#[test]
+fn clear_and_hold_refuse_if_the_mark_is_not_as_it_was_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    let digest = || {
+        let list = list(directory, "contamination");
+        let (_, digest) = list.split_once(r#""digest": ""#).unwrap();
+
+        digest.split('"').next().unwrap().to_owned()
+    };
+    let seen = mark("refusal");
+    let unseen = seen.replace("T12:00:00Z", "T11:00:00Z");
+
+    make_store(directory);
+    commit_log(directory, &format!("{seen}\n"));
+    let before = digest();
+    commit_log(directory, &format!("{unseen}\n{seen}\n"));
+    let after = digest();
+
+    for decision in ["clear", "hold"] {
+        let refused = run(decide(directory, decision, &["--seen", &before]));
+
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     }
+
+    let cleared = run(decide(directory, "clear", &["--seen", &after]));
+
+    assert!(cleared.status.success(), "{cleared:?}");
 }

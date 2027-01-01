@@ -5,6 +5,7 @@
 
 mod stops;
 mod overview;
+mod decision;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -13,11 +14,18 @@ use std::sync::Arc;
 use chrono::DateTime;
 use chrono::TimeDelta;
 use chrono::Utc;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::holding::Setting;
 use crate::holding::Unsure;
 use crate::log::Log;
+use crate::log::LogLine;
 use crate::log::UnreadableLog;
+pub use crate::marks::decision::Decision;
+pub use crate::marks::decision::Signature;
+pub use crate::marks::decision::Target;
+pub use crate::marks::decision::Undecided;
 pub use crate::marks::overview::Overview;
 pub use crate::marks::overview::Step;
 use crate::marks::stops::Known;
@@ -26,6 +34,7 @@ use crate::name::Slug;
 use crate::record::Evidence;
 use crate::record::Kind;
 use crate::record::Mark;
+use crate::record::OneLine;
 use crate::record::Record;
 use crate::record::State;
 use crate::record::Text;
@@ -41,9 +50,9 @@ const MOMENT: TimeDelta = TimeDelta::microseconds(1);
 
 /// What a record of a mark says.
 #[derive(Clone, Debug)]
-struct Entry {
-    /// The log that it's in, or `None` if it has yet to be written.
-    log: Option<Arc<str>>,
+struct Entry<'a> {
+    /// The line that it's on, or `None` if it has yet to be written.
+    line: Option<&'a LogLine>,
 
     /// When it says that it was written, if that can be read.
     written: Option<DateTime<Utc>>,
@@ -55,43 +64,96 @@ struct Entry {
     /// The mark. If the record can't be read, it's one that stands, with what can be.
     mark: Mark,
     is_readable: bool,
+
+    /// A digest of its line, if it's one that holds the session whatever it lists: it can't be
+    /// read, or a person made it and it doesn't list itself as a hold.
+    holding: Option<Text>,
 }
 
-impl Entry {
+impl Entry<'_> {
     fn is_clear(&self) -> bool {
         self.mark.state == State::Cleared
     }
 
-    /// Whether this is one that holds the session whatever it lists: a person made it, or it
-    /// can't be read.
-    fn is_hold(&self) -> bool {
-        !self.is_clear() && (self.mark.by.is_some() || !self.is_readable)
-    }
-
+    /// What it lists. An earlier record is only of interest in a clear, and some versions carry it
+    /// on.
     fn stops(&self) -> Vec<Stop<'_>> {
-        stops::read(&self.mark.evidence)
+        let evidence = self.mark.evidence.iter();
+
+        stops::read(evidence.filter(|item| self.is_clear() || item.kind != Slug::MARK))
     }
 
-    /// Whether this surely came after `other`, which is before it in the subject's log. Only
-    /// the order of a branch's own records is certain. Between branches, it's by their
-    /// machines' clocks, and one that's ahead takes the records after it along.
+    /// Whether this came after `other`, which is before it in the subject's log: on the same
+    /// branch, or by its time. Between branches, the log's order isn't enough, as a record whose
+    /// clock was ahead takes the records after it along.
     fn is_after(&self, other: &Self) -> bool {
         let is_later = self
             .written
             .zip(other.written)
             .is_some_and(|(written, other)| written >= other);
 
-        is_later || self.log == other.log
+        let log = |entry: &Self| entry.line.map(|line| Arc::clone(&line.place.log));
+
+        is_later || log(self) == log(other)
     }
 }
 
-/// Every stop that any of these records lists, the latest record's first.
-fn listed(entries: &[Entry]) -> Vec<Evidence> {
+/// What tells this from any other: for a line, it's what a clear lists its record by.
+fn digest(contents: &[u8]) -> Option<Text> {
+    let digest: String = Sha256::digest(contents)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    Text::parse(&digest)
+}
+
+/// What tells these records of a mark from any others, whatever branches they're on, or `None` if
+/// none of them has been written.
+fn digest_all(entries: &[Entry<'_>]) -> Option<Text> {
+    let lines: Vec<&[u8]> = entries
+        .iter()
+        .filter_map(|entry| Some(&entry.line?.text[..]))
+        .collect();
+
+    digest(&lines.join(&b'\n')).filter(|_| !lines.is_empty())
+}
+
+/// What a hold that was `written` then lists itself by. Another machine can have one from the same
+/// second, also by the same person, but each has a branch of its own.
+fn name_hold(written: Moment, by: &OneLine, branch: &str) -> String {
+    format!("{written} {} on {branch}", by.as_str())
+}
+
+/// Whether `mark` is a person's hold that lists itself.
+fn lists_itself(mark: &Mark, written: Option<DateTime<Utc>>) -> bool {
+    let before_branch = written
+        .and_then(Moment::new)
+        .zip(mark.by.as_ref())
+        .map(|(written, by)| name_hold(written, by, ""));
+
+    // No branch has a space in its name, so what has one is somebody else's.
+    let is_itself = |hold: &Evidence| {
+        before_branch
+            .as_deref()
+            .and_then(|start| hold.message.as_str().strip_prefix(start))
+            .is_some_and(|branch| !branch.contains(' '))
+    };
+
+    mark.evidence
+        .iter()
+        .filter(|item| item.kind == Slug::HOLD)
+        .any(is_itself)
+}
+
+/// Every stop and hold that any of these records lists, the latest record's first.
+fn listed(entries: &[Entry<'_>]) -> Vec<Evidence> {
     let mut stops: Vec<Evidence> = Vec::new();
 
     for entry in entries.iter().rev() {
         let more: Vec<Evidence> = stops::missing(&entry.mark.evidence, &stops)
             .into_iter()
+            .filter(|item| item.kind != Slug::MARK)
             .cloned()
             .collect();
 
@@ -126,45 +188,60 @@ fn later_time<'a>(listed: &Evidence, found: &'a [Evidence], entries: &[Entry]) -
 /// What stands of a mark, by its records so far.
 #[derive(Debug, Default)]
 struct Standing<'a> {
-    /// The stops that nobody cleared. Writers can miss each other's records, so that a clear or a
-    /// later record lacks one. It stands all the same.
+    /// The stops and holds that nobody cleared. Writers can miss each other's records, so that a
+    /// clear or a later record lacks one. It stands all the same.
     stops: BTreeSet<Stop<'a>>,
 
     /// The records that hold the session whatever they list, and that no clear came after.
-    holding: Vec<&'a Entry>,
+    holding: Vec<&'a Entry<'a>>,
 
     /// Every stop that a person cleared, and whether anyone cleared anything.
     cleared: Known<'a>,
     has_clear: bool,
 
-    /// When the latest record was written.
+    /// When the latest record that isn't a clear was written, if that can be read.
     latest: Option<DateTime<Utc>>,
 }
 
 impl<'a> Standing<'a> {
     /// Takes in the next record, but not that it's a clear if it is one.
-    fn notice(&mut self, entry: &'a Entry) {
+    fn notice(&mut self, entry: &'a Entry<'a>) {
         let stops = entry.stops().into_iter();
+        let is_holding = entry
+            .holding
+            .as_ref()
+            .is_some_and(|digest| !self.cleared.has_record(digest));
 
         self.stops
             .extend(stops.filter(|stop| !self.cleared.has(stop)));
-        self.holding
-            .extend(Some(entry).filter(|entry| entry.is_hold()));
-        self.latest = Some(entry.time);
+        self.holding.extend(is_holding.then_some(entry));
+
+        if !entry.is_clear() {
+            self.latest = entry.written.map(|_| entry.time);
+        }
     }
 
     /// Takes in that the record is a clear that was noticed last, if it is one.
-    fn clear(&mut self, entry: &'a Entry) {
+    fn clear(&mut self, entry: &'a Entry<'a>) {
         if entry.is_clear() {
             self.cleared.add(&entry.stops(), entry.time);
             self.stops.retain(|stop| !self.cleared.has(stop));
-            self.holding.retain(|earlier| !entry.is_after(earlier));
+            self.holding.retain(|earlier| {
+                let is_listed = earlier
+                    .holding
+                    .as_ref()
+                    .is_some_and(|digest| self.cleared.has_record(digest));
+
+                // One that lists all that was known then can't be meant for a record that it
+                // doesn't list.
+                !is_listed && (entry.mark.lists_all || !entry.is_after(earlier))
+            });
             self.has_clear = true;
         }
     }
 
     /// What stands by all of these records.
-    fn of(entries: &'a [Entry]) -> Self {
+    fn of(entries: &'a [Entry<'a>]) -> Self {
         let mut standing = Self::default();
 
         for entry in entries {
@@ -181,15 +258,15 @@ impl<'a> Standing<'a> {
         let is_after = |switched_on| {
             self.stops
                 .iter()
-                .any(|stop| stop.time.is_none_or(|time| time >= switched_on))
+                .any(|stop| stop.is_hold || stop.time.is_none_or(|time| time >= switched_on))
         };
 
         switched_on.is_some_and(|switched_on| !self.holding.is_empty() || is_after(switched_on))
     }
 
-    /// When each stop was, as far as that can be read. If a line's time was corrected, so that it
-    /// holds the session, the one from before that is left out.
-    fn times(&self, switched_on: Option<DateTime<Utc>>) -> impl Iterator<Item = DateTime<Utc>> {
+    /// The stops that say when a hold starts. If a line's time was corrected, so that it holds the
+    /// session, the one from before that is left out.
+    fn starting(&self, switched_on: Option<DateTime<Utc>>) -> impl Iterator<Item = &Stop<'a>> {
         let is_corrected = move |stop: &Stop<'_>| {
             stop.is_line
                 && stop.time < switched_on
@@ -198,25 +275,28 @@ impl<'a> Standing<'a> {
                 })
         };
 
-        self.stops
-            .iter()
-            .filter(move |stop| !is_corrected(stop))
-            .filter_map(|stop| stop.time)
+        self.stops.iter().filter(move |stop| !is_corrected(stop))
+    }
+
+    /// What `entry` lists that nobody cleared.
+    fn news<'b>(&self, entry: &'b Entry<'_>) -> Vec<Stop<'b>> {
+        let stops = entry.stops().into_iter();
+
+        stops.filter(|stop| !self.cleared.has(stop)).collect()
     }
 
     /// When the hold starts that the latest record is part of, if marked sessions are held since
     /// `switched_on`: some time before its first stop, or before the record if that's earlier, as
     /// it is without a stop. If nothing says when its first stop was, that's the epoch.
     fn start(&self, switched_on: Option<DateTime<Utc>>) -> DateTime<Utc> {
-        let has_news = |entry: &Entry| entry.stops().iter().any(|stop| !self.cleared.has(stop));
-
         let is_unknown = self.stops.iter().any(|stop| stop.time.is_none())
             || self
                 .holding
                 .iter()
-                .any(|entry| !entry.is_readable && !has_news(entry));
+                .any(|entry| !entry.is_readable && self.news(entry).is_empty());
 
-        self.times(switched_on)
+        self.starting(switched_on)
+            .filter_map(|stop| stop.time)
             .chain(self.latest)
             .min()
             .filter(|_| !is_unknown)
@@ -228,6 +308,20 @@ impl<'a> Standing<'a> {
     fn is_cleared(&self) -> bool {
         self.has_clear && self.stops.is_empty() && self.holding.is_empty()
     }
+}
+
+/// What the latest record of a mark has it in, except that it's only cleared once nothing of it
+/// stands.
+fn state(entries: &[Entry<'_>]) -> State {
+    let is_cleared = Standing::of(entries).is_cleared();
+
+    let state = entries
+        .iter()
+        .rev()
+        .map(|entry| entry.mark.state)
+        .find(|state| is_cleared == (*state == State::Cleared));
+
+    state.unwrap_or(State::Contaminated)
 }
 
 /// A time over which a session is held. What was recorded of it then stays out of view for
@@ -256,7 +350,7 @@ impl Hold {
 /// When `clear` came into effect. That was after each stop that it lists, and after that was first
 /// `recorded`, whatever the clocks say.
 fn cleared_at(
-    clear: &Entry,
+    clear: &Entry<'_>,
     recorded: impl Fn(&Stop<'_>) -> Option<DateTime<Utc>>,
 ) -> DateTime<Utc> {
     clear
@@ -268,18 +362,24 @@ fn cleared_at(
 }
 
 /// For each of these records of a mark, when it came into effect if it's a clear.
-fn clears(entries: &[Entry]) -> Vec<Option<DateTime<Utc>>> {
+fn clears(entries: &[Entry<'_>]) -> Vec<Option<DateTime<Utc>>> {
     let mut noticed = Known::default();
     let mut repeated = Known::default();
 
     for entry in entries.iter().filter(|entry| !entry.is_clear()) {
-        // A person's record repeats the stops of another one, even if the log has it first.
+        let (held, stopped): (Vec<Stop<'_>>, Vec<Stop<'_>>) =
+            entry.stops().into_iter().partition(|stop| stop.is_hold);
+
+        noticed.add(&held, entry.time);
+
+        // Besides holds, a person's record repeats what another one has, even if the log has it
+        // first.
         let known = match entry.mark.by {
             Some(_) => &mut repeated,
             None => &mut noticed,
         };
 
-        known.add(&entry.stops(), entry.time);
+        known.add(&stopped, entry.time);
     }
 
     let recorded = |stop: &Stop<'_>| noticed.recorded(stop).or_else(|| repeated.recorded(stop));
@@ -292,7 +392,7 @@ fn clears(entries: &[Entry]) -> Vec<Option<DateTime<Utc>>> {
 
 /// Each time over which a mark with these records held its session. A clear ends one for every
 /// stop that it lists, even one that no record before it has.
-fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
+fn holds(entries: &[Entry<'_>], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
     let mut holds: Vec<Hold> = Vec::new();
     let mut standing = Standing::default();
 
@@ -326,7 +426,7 @@ fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
 
 /// From when on a session may be read that has a mark with these records but isn't held, or
 /// `None` if nobody cleared it, so that all of it may be. What came before a clear stays unread.
-fn readable_from(entries: &[Entry]) -> Option<DateTime<Utc>> {
+fn readable_from(entries: &[Entry<'_>]) -> Option<DateTime<Utc>> {
     clears(entries).into_iter().flatten().max()
 }
 
@@ -370,7 +470,7 @@ pub struct Change {
 #[derive(Debug)]
 pub struct Marks<'a> {
     /// Each mark's records, by its session and its reason.
-    histories: BTreeMap<(Text, Slug), Vec<Entry>>,
+    histories: BTreeMap<(Text, Slug), Vec<Entry<'a>>>,
 
     /// Why the log may have more marks than these, if so.
     unreadable: Option<&'a UnreadableLog>,
@@ -383,11 +483,11 @@ pub struct Marks<'a> {
 }
 
 impl<'a> Marks<'a> {
-    /// Adds what the next record of a mark says, which is in `log` and was written at
-    /// `written`, if that can be read.
+    /// Adds what the next record of a mark says, which is in `line`, if it has been written yet,
+    /// and is from `written`, if that can be read.
     fn add(
         &mut self,
-        log: Option<&Arc<str>>,
+        line: Option<&'a LogLine>,
         written: Option<DateTime<Utc>>,
         mark: Mark,
         is_readable: bool,
@@ -400,12 +500,18 @@ impl<'a> Marks<'a> {
         let latest = entries.last().map(|entry| entry.time);
         let time = written.into_iter().chain(latest).max();
 
+        let is_holding = !is_readable
+            || (mark.by.is_some() && mark.state != State::Cleared && !lists_itself(&mark, written));
+
         entries.push(Entry {
-            log: log.cloned(),
+            line,
             written,
             time: time.unwrap_or(DateTime::UNIX_EPOCH),
             mark,
             is_readable,
+            holding: line
+                .filter(|_| is_holding)
+                .and_then(|line| digest(&line.text)),
         });
     }
 
@@ -427,14 +533,12 @@ impl<'a> Marks<'a> {
         };
 
         for line in lines {
-            let log = Some(&line.place.log);
-
             match &line.record {
                 Ok(Record {
                     time,
                     kind: Kind::Contaminated(mark),
                     ..
-                }) => marks.add(log, Some(time.time()), mark.clone(), true),
+                }) => marks.add(Some(line), Some(time.time()), mark.clone(), true),
 
                 Ok(Record {
                     kind: Kind::Holding { enforce_from },
@@ -442,7 +546,7 @@ impl<'a> Marks<'a> {
                 }) => marks.switch_on(enforce_from.time()),
 
                 Err(UnreadableRecord::Mark { legible, .. }) => {
-                    marks.add(log, legible.time, legible.mark.clone(), false);
+                    marks.add(Some(line), legible.time, legible.mark.clone(), false);
                 }
 
                 Err(UnreadableRecord::Holding(_)) => marks.switch_on(DateTime::<Utc>::MIN_UTC),
@@ -462,7 +566,7 @@ impl<'a> Marks<'a> {
     }
 
     /// The records of each mark on `session`, whatever its reason.
-    fn of(&self, session: &Text) -> impl Iterator<Item = &[Entry]> {
+    fn of(&self, session: &Text) -> impl Iterator<Item = &[Entry<'a>]> {
         self.histories
             .iter()
             .filter(move |((marked, _), _)| marked == session)
@@ -581,7 +685,15 @@ impl<'a> Marks<'a> {
     /// When the first stop on `session` was that nobody cleared, as far as that can be read.
     pub fn first_stop(&self, session: &Text) -> Option<DateTime<Utc>> {
         self.of(session)
-            .filter_map(|entries| Standing::of(entries).times(self.switched_on()).min())
+            .filter_map(|entries| {
+                let standing = Standing::of(entries);
+                let stops = standing.starting(self.switched_on());
+
+                stops
+                    .filter(|stop| !stop.is_hold)
+                    .filter_map(|stop| stop.time)
+                    .min()
+            })
             .min()
     }
 
@@ -667,6 +779,7 @@ impl<'a> Marks<'a> {
             state,
             evidence: known.iter().chain(new).cloned().collect(),
             by: None,
+            lists_all: false,
         });
 
         if let Some(mark) = &mark {
@@ -924,7 +1037,7 @@ mod tests {
     /// Between two branches, a record from the future takes those after it along, so that the
     /// log has them after what was written later on the other branch.
     #[test]
-    fn judge_holds_for_a_person_if_no_clear_surely_came_later() {
+    fn judge_holds_for_a_person_if_no_clear_came_later() {
         let setting = Ok(Some(moment(0)));
         let future = switch_on(&at(0)).replace("2026", "2030");
         let clear = |hour| mark(hour, "cleared", &[], "");
@@ -1287,10 +1400,9 @@ mod tests {
         let before_the_stop = [cleared(12), first.clone(), both.clone(), again.clone()];
         let before_the_mark = [first, cleared(15), both, again];
 
-        assert_eq!(holds(&before_the_stop), [hold(11, Some(16))]);
-        assert_eq!(holds(&before_the_mark), [hold(12, Some(16))]);
-
         for lines in [before_the_stop, before_the_mark] {
+            assert_eq!(holds(&lines), [hold(12, Some(16))]);
+
             let marks = marks_from(0, &lines);
 
             assert_eq!(readable_from(&marks, "local_1"), Some(moment(16)));
@@ -1473,6 +1585,14 @@ mod tests {
         assert_eq!(first_stop(&lines[..1]), Some(moment(13)));
         assert_eq!(first_stop(&lines[..2]), None);
         assert_eq!(first_stop(&lines), Some(moment(17)));
+
+        // A person's hold isn't a stop.
+        let hold = [stop("m-5", &at(13)).replace('}', r#","kind":"hold"}"#)];
+
+        assert_eq!(
+            first_stop(&[mark(13, "contaminated", &[&hold[0]], "")]),
+            None
+        );
     }
 
     #[test]
@@ -1613,6 +1733,7 @@ mod tests {
                 state: State::Contaminated,
                 evidence: vec![evidence(&one)],
                 by: None,
+                lists_all: false,
             })
         );
         assert_eq!(updated(&[], &[&one], false), Some(State::LooksClean));
