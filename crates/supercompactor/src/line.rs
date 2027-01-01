@@ -427,6 +427,23 @@ mod tests {
         format!(r#"{{"type": "attachment", "attachment": {{{attachment}}}{more}}}"#)
     }
 
+    /// A transcript that grows each time its end is reached.
+    struct Growing(Vec<&'static [u8]>);
+
+    impl io::Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let piece = if self.0.is_empty() {
+                b"".as_slice()
+            } else {
+                self.0.remove(0)
+            };
+
+            buffer[..piece.len()].copy_from_slice(piece);
+
+            Ok(piece.len())
+        }
+    }
+
     #[test]
     fn read_tells_an_entry_from_a_broken_line() {
         assert!(matches!(Line::read(b"{}\n"), Line::Entry(_)));
@@ -483,22 +500,6 @@ mod tests {
         ));
         assert!(lines.read().unwrap().is_none());
         assert!(lines.read().unwrap().is_none());
-    }
-
-    /// A transcript that grows each time its end is reached.
-    struct Growing(Vec<&'static [u8]>);
-
-    impl io::Read for Growing {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let piece = if self.0.is_empty() {
-                b"".as_slice()
-            } else {
-                self.0.remove(0)
-            };
-
-            buffer[..piece.len()].copy_from_slice(piece);
-            Ok(piece.len())
-        }
     }
 
     #[test]
