@@ -659,6 +659,7 @@ mod tests {
             "reference-transaction",
             "post-checkout",
             "post-index-change",
+            "fsmonitor",
         ] {
             let path = repo.path().join(".git/hooks").join(hook);
             testing::write(
@@ -667,6 +668,9 @@ mod tests {
             );
             testing::set_mode(&path, 0o755);
         }
+
+        // This one runs only if it's named.
+        repo.git(&["config", "core.fsmonitor", ".git/hooks/fsmonitor"]);
 
         add(&repo, &record());
 

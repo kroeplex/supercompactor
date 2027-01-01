@@ -129,7 +129,7 @@ pub enum StoreError {
     #[error("the store has a file where the directory of {0}'s log has to be")]
     InTheWay(Subject),
 
-    #[error("{} is where a log has to be, and adding to that would replace it", .0.display())]
+    #[error("{} is in the way of a subject's log, and would have to be replaced", .0.display())]
     Occupied(PathBuf),
 
     #[error(
