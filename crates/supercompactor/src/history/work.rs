@@ -27,11 +27,7 @@ use crate::line::Turn;
 use crate::line::call::Action;
 use crate::line::plan::Status;
 use crate::line::plan::Step;
-
-/// A transcript's text as it is, which can hold keys and tokens. It has to be blanked before
-/// it's shown or kept.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Raw(pub String);
+use crate::secrets::Raw;
 
 /// Something that the session waits on.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -101,7 +97,7 @@ impl<'a> Files<'a> {
 
         Ok(Awaited {
             tool,
-            detail: Raw(detail),
+            detail: Raw::new(detail),
         })
     }
 }
@@ -295,7 +291,7 @@ impl<'a> Open<'a> {
             .into_iter()
             .rfind(|step| step.status == Status::InProgress);
 
-        Ok(current.map(|step| Raw(step.text)))
+        Ok(current.map(|step| Raw::new(step.text)))
     }
 }
 
@@ -364,7 +360,7 @@ mod tests {
 
         work.waits_on
             .iter()
-            .map(|awaited| format!("{}: {}", awaited.tool, awaited.detail.0))
+            .map(|awaited| format!("{}: {}", awaited.tool, awaited.detail.blank()))
             .collect()
     }
 
@@ -406,7 +402,7 @@ mod tests {
     fn step_of(transcripts: &[&[String]]) -> Option<String> {
         let work = Session::new(transcripts).history().work().unwrap();
 
-        work.step.map(|step| step.0)
+        work.step.map(|step| step.blank())
     }
 
     /// The open step of a session with one transcript, which has all these lines.
