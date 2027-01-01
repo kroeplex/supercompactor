@@ -95,7 +95,8 @@ pub fn scan(
     call: Option<&Evidence>,
     now: Moment,
 ) -> Option<Change> {
-    let mut found = find(history, marks.switched_on(), now.time());
+    // Whoever goes by the records knows nothing of a doubt, and holds a session by the known time.
+    let mut found = find(history, marks.known(), now.time());
     found.extend(call.cloned());
 
     marks.update(&name(session), &found, history.stops().is_reply_live, now)
@@ -105,6 +106,7 @@ pub fn scan(
 mod tests {
     use super::*;
 
+    use crate::holding;
     use crate::holding::Holding;
     use crate::log::Log;
     use crate::log::OfBranch;
@@ -478,6 +480,27 @@ mod tests {
 
         assert_eq!(change.mark.evidence[0].time, Text::unknown());
         assert!(matches!(marks.judge(&name(&id)), Verdict::Held { .. }));
+    }
+
+    /// Programs that go by the records alone have to hold the session too.
+    #[test]
+    fn scan_goes_by_the_time_thats_known_if_it_could_be_earlier() {
+        let at =
+            |id: &str, hour: u32| testing::prompt(id, 1).replace("T12:00", &format!("T{hour}:00"));
+        let broken = r#"{"type": "assis"#.to_owned();
+        let session = Session::new(&[&[at("m1", 11), broken, at("m3", 13)]]);
+
+        let alpha = Subject::parse("alpha").unwrap();
+        let switch_on = holding::to_record(&alpha, hour(12), &Text::unknown(), hour(12));
+        let mut lines = vec![switch_on.to_json().as_str().to_owned()];
+
+        let (change, is_held) = scan_at(&mut lines, &session, &testing::unsure(), 14);
+
+        assert_eq!(
+            change.unwrap().mark.evidence[0].time.as_str(),
+            "2026-12-01T12:00:00Z"
+        );
+        assert!(is_held);
     }
 
     #[test]

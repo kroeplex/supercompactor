@@ -597,7 +597,7 @@ impl<'a> Marks<'a> {
     }
 
     /// The earliest time that's known to be one since when marked sessions are held.
-    fn known(&self) -> Option<DateTime<Utc>> {
+    pub fn known(&self) -> Option<DateTime<Utc>> {
         self.recorded.into_iter().chain(self.holding.since()).min()
     }
 
