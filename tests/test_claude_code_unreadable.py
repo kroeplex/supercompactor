@@ -2,6 +2,7 @@
 
 import pytest
 from pathlib import Path
+from supercompactor import _cli
 from supercompactor import claude_code
 from tests._claude_code import prompt
 from tests._claude_code import refusal
@@ -45,6 +46,47 @@ def test_list_transcripts__a_link_to_a_file_that_is_gone(tmp_path: Path) -> None
     session = claude_code.find_session('local_1', sessions_dir)
     with pytest.raises(OSError):
         claude_code.list_transcripts(session, projects_dir)
+
+
+def test_list_transcripts__a_link_to_a_directory_that_is_gone(tmp_path: Path) -> None:
+    sessions_dir, projects_dir, old, _ = write_history(tmp_path, [])
+    old.unlink(missing_ok=True)
+    (projects_dir / 'elsewhere').symlink_to(tmp_path / 'unmounted')
+    session = claude_code.find_session('local_1', sessions_dir)
+    with pytest.raises(OSError):
+        claude_code.list_transcripts(session, projects_dir)
+
+
+def test_main__claude_code_transcript__despite_an_earlier_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One that could be in a directory that can't be read doesn't matter to what
+    needs only the current one."""
+    sessions_dir, projects_dir, old, current = write_history(tmp_path, [])
+    old.unlink(missing_ok=True)
+    directory = projects_dir / 'elsewhere'
+    directory.mkdir()
+    dirs = ['--sessions-dir', str(sessions_dir), '--projects-dir', str(projects_dir)]
+    command = ['supercompactor', 'claude-code', 'transcript', 'local_1', *dirs]
+    with unreadable(directory):
+        monkeypatch.setattr('sys.argv', command)
+        _cli.main()
+        assert capsys.readouterr().out == f'{current}\n'
+        monkeypatch.setattr('sys.argv', [*command, '--all'])
+        with pytest.raises(SystemExit):
+            _cli.main()
+
+
+@pytest.mark.parametrize('name', ['a', 'a/subagents'])
+def test_read_flags__a_link_to_subagents_that_are_gone(
+    tmp_path: Path, name: str
+) -> None:
+    path = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
+    link = path.parent / name
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(tmp_path / 'unmounted')
+    with pytest.raises(OSError):
+        claude_code.read_flags([path])
 
 
 def test_read_flags__subagents_that_cant_be_listed(tmp_path: Path) -> None:

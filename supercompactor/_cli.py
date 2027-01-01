@@ -248,8 +248,12 @@ async def _status_command(args: argparse.Namespace) -> None:
 
 async def _transcript(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
-    paths = claude_code.list_transcripts(session, args.projects_dir)
-    for path in paths if args.all else paths[-1:]:
+    paths = (
+        claude_code.list_transcripts(session, args.projects_dir)
+        if args.all
+        else [claude_code.find_current_transcript(session, args.projects_dir)]
+    )
+    for path in paths:
         print(path)
 
 

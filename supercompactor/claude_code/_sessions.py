@@ -128,16 +128,30 @@ def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRe
     return max(records, key=lambda record: record.last_activity_at or 0)
 
 
+def _check_link(path: str | Path) -> None:
+    """Check that a path isn't a link to what isn't there, such as a directory on a
+    disk that's gone.
+
+    Raises:
+        OSError: It is.
+    """
+    if os.path.islink(path):
+        os.stat(path)
+
+
 def list_names(directory: Path) -> list[str]:
     """What a directory holds, in no order: nothing if there's no such directory.
     Unlike a glob, which takes a directory it can't read for an empty one.
 
     Raises:
-        OSError: It can't be read.
+        OSError: It can't be read, or it or the one it's in is a link to one that
+            isn't there.
     """
     try:
         names = os.listdir(directory)
     except FileNotFoundError, NotADirectoryError:
+        _check_link(directory)
+        _check_link(directory.parent)
         names = []
     return names
 
@@ -168,13 +182,16 @@ def find_transcript(cli_session_id: str, projects_dir: Path | None = None) -> Pa
     root = projects_dir or find_projects_dir()
     paths: list[Path] = []
     errors: list[OSError] = []
-    for directory in list_names(root):
-        path = f'{root}/{directory}/{name}'
+    directories = [f'{root}/{directory}' for directory in list_names(root)]
+    for directory in directories:
+        path = f'{directory}/{name}'
         try:
             paths += [Path(path)] if _exists(path) else []
         except OSError as error:
             errors.append(error)
     if not paths:
+        for directory in directories:
+            _check_link(directory)
         raise errors[0] if errors else LookupError(f'no transcript {cli_session_id}')
     return _pick_latest(paths)
 

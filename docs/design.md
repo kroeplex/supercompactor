@@ -156,9 +156,12 @@ are listed last, apart, with their type, since they may be stale.
   than one. A session's transcripts are its `priorCliSessionIds` that still
   exist, then its `cliSessionId`. One that isn't found, when a directory it could
   be in can't be read, is an error, and so is a `subagents` directory that can't
-  be read: either could hide a stopped reply. When one is found, a directory that
-  can't be read is ignored, though it could have a newer copy, so that it doesn't
-  stop every session.
+  be read: either could hide a stopped reply. A link to a file or a directory that
+  isn't there counts as one that can't be read, since it could be on a disk that's
+  gone for now. When a transcript is found, a directory that can't be read is
+  ignored, though it could have a newer copy, so that it doesn't stop every
+  session. What needs only the current one, as `transcript` without `--all` does,
+  doesn't look for the others.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
   one up to the rewind point and lists it among the earlier ones. A message
   after the last one a later transcript copies was undone, and `turns`,

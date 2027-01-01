@@ -389,8 +389,8 @@ def _read_context(summarizer: str, options: Options) -> tuple[int | None, list[s
     """The summarizer's context, or None; and notes on it."""
     try:
         session = claude_code.find_session(summarizer, options.sessions_dir)
-        transcripts = claude_code.list_transcripts(session, options.projects_dir)
-        context = claude_code.read_context(transcripts)
+        transcript = claude_code.find_current_transcript(session, options.projects_dir)
+        context = claude_code.read_context([transcript])
         notes = [] if context is not None else ['context unknown: no request yet']
     except (LookupError, ValueError, OSError) as error:
         context, notes = None, [f'context unknown: {error}']
