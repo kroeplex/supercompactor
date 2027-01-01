@@ -10,5 +10,6 @@ pub mod store;
 pub mod secrets;
 pub mod session;
 pub mod marks;
+pub mod variables;
 pub mod state;
 pub mod drive;

@@ -21,6 +21,7 @@ what the model gets, the call, and the state directory.
 
 The suite covers every command, and the Rust has all of them but `drive`. From here to 1.0:
 
+- **Tests for what only 1.0 promises of `drive`,** beside those of the other commands.
 - **The first alpha,** with every command but `drive`. Its versions are the first to write to
   a store that the Python reads too, so the Python is released as 0.1.0 before it.
 - **A beta,** once `drive` is in.

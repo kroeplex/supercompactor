@@ -1,5 +1,8 @@
 //! What 1.0 promises and the Python doesn't do.
 
+mod computer;
 mod decisions;
 mod doubt;
 mod git;
+mod holding;
+mod status;

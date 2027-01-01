@@ -66,6 +66,16 @@ impl Harness {
             .insert(name.to_owned(), value.to_owned());
     }
 
+    /// Undoes `set_env` for `name`.
+    pub fn unset_env(&self, name: &str) {
+        self.environment.borrow_mut().remove(name);
+    }
+
+    /// The path of the command under test.
+    pub fn binary(&self) -> &Path {
+        &self.binary
+    }
+
     /// The path of `name` in the scratch directory.
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)

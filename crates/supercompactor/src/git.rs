@@ -26,9 +26,9 @@ use crate::process;
 pub use write::Files;
 pub use write::NewCommit;
 
-/// The variables that would point git at another repo or index, or change which files a path
-/// stands for.
-pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
+/// The variables that would point git at another repo or index, change which files a path stands
+/// for, or have git refuse to move a branch.
+pub(crate) const IGNORED_VARIABLES: [&str; 13] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_DIR",
@@ -39,6 +39,7 @@ pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
     "GIT_NAMESPACE",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_OBJECT_DIRECTORY",
+    "GIT_QUARANTINE_PATH",
     "GIT_REFERENCE_BACKEND",
     "GIT_WORK_TREE",
 ];

@@ -16,6 +16,7 @@ use supercompactor_conformance::process::Running;
 use supercompactor_conformance::record;
 use supercompactor_conformance::secrets;
 use supercompactor_conformance::store::Store;
+use supercompactor_conformance::variables;
 
 /// A batch is one commit, whatever its subjects, and its cursor is that commit.
 #[test]
@@ -632,6 +633,23 @@ fn append_ignores_the_users_git_settings() {
 
         assert!(!log.contains('\r'), "{log:?}");
     });
+}
+
+/// Git sets some of these for the hooks that it runs, and a person could set any.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_ignores_variables_that_point_git_elsewhere() {
+    for (name, value) in [
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "elsewhere"),
+        ("GIT_COMMON_DIR", "elsewhere"),
+        ("GIT_DIR", "elsewhere"),
+        ("GIT_INDEX_FILE", "elsewhere/index"),
+        ("GIT_NAMESPACE", "elsewhere"),
+        ("GIT_OBJECT_DIRECTORY", "elsewhere"),
+        ("GIT_WORK_TREE", "elsewhere"),
+    ] {
+        variables::assert_ignored(name, value);
+    }
 }
 
 /// A directory inside another repo isn't a store, and that repo is left alone.

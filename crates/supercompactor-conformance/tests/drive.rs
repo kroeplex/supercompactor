@@ -698,7 +698,7 @@ fn drive_never_sends_a_failed_call_again() {
         ("echo 'the secret word'; exit 77", "1m"),
         ("echo 'the secret word'; exit 1", "1m"),
         ("echo 'the secret word'", "1m"),
-        ("echo 'the secret word'; sleep 30", TIME_TO_START),
+        ("echo 'the secret word'; sleep 100", TIME_TO_START),
         ("kill -KILL $$", "1m"),
         (&format!("echo '{reply}'; exit 77"), "1m"),
         (&format!("echo '{reply}'; exit 1"), "1m"),

@@ -1,116 +1,25 @@
-//! Whatever could hide a stop holds the session: no command gives out any of it, and `status` says
-//! that it's held.
+//! Whatever could hide a stop holds the session: `status` says so, and neither it nor `turns` gives
+//! out any of it. `snapshot` doesn't either once the session is marked.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use supercompactor_conformance::harness::Harness;
 use supercompactor_conformance::marks;
-use supercompactor_conformance::process::Finished;
 use supercompactor_conformance::record;
 use supercompactor_conformance::session;
 use supercompactor_conformance::session::Session;
-use supercompactor_conformance::state::States;
 use supercompactor_conformance::store::Store;
 
-/// What the session's own words have in them.
-const SECRET: &str = "Secret";
-
-/// What its transcripts start with: a turn that left a step open.
-fn entries() -> Vec<serde_json::Value> {
-    let plan = serde_json::json!({
-        "items": [{"content": "Secret step", "status": "in_progress"}],
-    });
-
-    vec![
-        session::prompt("p1", "12:00", "Secret plans"),
-        session::tool_call("m1", "12:01", "c1", "mcp__ccd_turn__update_plan", &plan),
-        session::tool_result("m2", "12:02", "c1", &serde_json::json!("Updated.")),
-        session::reply("m3", "12:03", "Secret answer"),
-    ]
-}
-
-/// The session `local_1`, its subject `alpha`, and the store that has a summary of it, on a computer
-/// that holds marked sessions.
-struct Computer<'a> {
-    harness: &'a Harness,
-    store: Store<'a>,
-    states: States<'a>,
-    session: Session<'a>,
-}
-
-impl<'a> Computer<'a> {
-    fn new(harness: &'a Harness) -> Self {
-        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
-
-        let computer = Self {
-            harness,
-            store: Store::new(harness),
-            states: States::new(harness),
-            session: Session::with_transcript(harness, "local_1", "t1", &entries()),
-        };
-
-        let summary = serde_json::json!({"title": "Secret work", "text": "Secret work."});
-        computer
-            .store
-            .append(&[record::with(marks::summary("work", "12:30"), &summary)]);
-        computer.states.add_driven("alpha", "local_1");
-        computer.states.write("alpha", "cursor", "m3");
-
-        computer
-    }
-
-    /// Writes this text in place of what the current transcript holds.
-    fn write(&self, text: &str) {
-        std::fs::write(self.session.path(), text).expect("writing a transcript");
-    }
-
-    /// Commits what `change` makes of the subject's log.
-    fn commit_log(&self, change: impl FnOnce(&str) -> String) {
-        let log = std::fs::read_to_string(self.store.log("alpha")).expect("reading a log");
-
-        self.store.commit_log("alpha", &change(&log));
-    }
-
-    fn turns(&self) -> Finished {
-        let arguments = ["local_1", "--subject", "alpha"];
-
-        self.store.run(&["claude-code", "turns"], &arguments)
-    }
-
-    /// What `status` says of the subject as JSON, and its table.
-    fn status(&self) -> (serde_json::Value, String) {
-        let states = self.harness.path("states");
-        let states = states.to_str().expect("a scratch path is UTF-8");
-        let table = self.store.succeed(&["status"], &["--states", states]);
-
-        (
-            self.states.status(&self.store, &[]).remove(0),
-            table.text().to_owned(),
-        )
-    }
-
-    /// Checks that `status` has the session held, and that neither it nor `turns` gives out
-    /// anything of it.
-    #[track_caller]
-    fn assert_held(&self, case: &str) {
-        let (status, table) = self.status();
-        let flags = status["flags"].as_array().expect("the flags are an array");
-        let is_held =
-            |flag: &serde_json::Value| flag["session"] == "local_1" && flag["held"] == true;
-
-        assert!(flags.iter().any(is_held), "{case}: {status}");
-
-        for printed in [&status.to_string(), &table, self.turns().text()] {
-            assert!(!printed.contains(SECRET), "{case}: {printed}");
-        }
-    }
-}
-
-/// What went wrong on a computer, and how to have it happen.
-type Fault = (&'static str, fn(&mut Computer<'_>));
+use crate::computer;
+use crate::computer::Computer;
+use crate::computer::SECRET;
 
 /// A line that can't be read.
 const BROKEN: &str = "{\"type\": \"assistant\", \n";
+
+/// What went wrong on a computer, and how to have it happen.
+type Fault = (&'static str, fn(&mut Computer<'_>));
 
 /// Puts a directory in the place of a file, which can't be read as one.
 fn replace(path: &Path) {
@@ -123,6 +32,19 @@ fn link(path: &Path) {
     std::os::unix::fs::symlink("unmounted/directory", path).expect("making a link");
 }
 
+/// The directory that's this many levels above the app's record of the session.
+fn directory_of_records(computer: &Computer<'_>, levels: usize) -> PathBuf {
+    let record = computer
+        .harness
+        .session_path("Claude", "account", "local_1");
+
+    record
+        .ancestors()
+        .nth(levels)
+        .expect("a record is in directories")
+        .to_owned()
+}
+
 /// Without this, the other tests would pass for a program that never prints anything.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -131,10 +53,11 @@ fn session_is_free_without_a_doubt() {
         let computer = Computer::new(harness);
 
         computer.store.scan("local_1", &[]).assert_code(0);
-        let (status, table) = computer.status();
+        let (status, table) = (computer.status("alpha"), computer.table());
 
         assert_eq!(status["flags"], serde_json::json!([]));
         assert_eq!(status["open_step"], "Secret step");
+        assert_eq!(status["waits_on"], serde_json::json!(["Bash: make Secret"]));
         assert_eq!(status["note"], serde_json::Value::Null);
         assert!(table.contains(SECRET), "{table}");
         assert!(computer.turns().text().contains(SECRET));
@@ -149,19 +72,22 @@ fn session_is_held_over_a_stop_that_is_not_recorded_yet() {
     Harness::test(|harness| {
         let computer = Computer::new(harness);
         let stopped = session::stopped("r1", "12:04");
-        computer.session.write(&[entries(), vec![stopped]].concat());
+        computer
+            .session
+            .write(&[computer::entries(), vec![stopped]].concat());
 
         computer.assert_held("not recorded");
 
-        let (status, _) = computer.status();
+        let status = computer.status("alpha");
 
         assert_eq!(status["open_step"], "(hidden)");
+        assert_eq!(status["waits_on"], serde_json::json!(["Bash: (hidden)"]));
         assert_eq!(status["flags"][0]["history"], serde_json::json!([]));
 
         assert!(computer.store.has_change("local_1"));
         computer.assert_held("recorded");
 
-        let (status, _) = computer.status();
+        let status = computer.status("alpha");
 
         assert_eq!(status["flags"][0]["history"][0]["state"], "flagged");
     });
@@ -173,21 +99,25 @@ fn session_is_held_over_a_stop_that_is_not_recorded_yet() {
 fn session_is_held_over_a_line_that_could_be_a_stop() {
     let faults: [Fault; 6] = [
         ("a broken line", |computer| {
-            computer.write(&format!("{}{BROKEN}", record::lines(&entries())));
+            computer.write(&format!("{}{BROKEN}", record::lines(&computer::entries())));
         }),
         ("a broken line at the start", |computer| {
-            computer.write(&format!("{BROKEN}{}", record::lines(&entries())));
+            computer.write(&format!("{BROKEN}{}", record::lines(&computer::entries())));
         }),
         ("a broken line that a rewind undid", |computer| {
-            computer.write(&format!("{}{BROKEN}", record::lines(&entries())));
-            computer.session.start_transcript("t2", &entries());
+            computer.write(&format!("{}{BROKEN}", record::lines(&computer::entries())));
+            computer
+                .session
+                .start_transcript("t2", &computer::entries());
         }),
         (
             "a line that was cut off before the session went on",
             |computer| {
-                let text = record::lines(&entries());
+                let text = record::lines(&computer::entries());
                 computer.write(&format!("{text}{}", BROKEN.trim_end()));
-                computer.session.start_transcript("t2", &entries());
+                computer
+                    .session
+                    .start_transcript("t2", &computer::entries());
             },
         ),
         ("a subagent's broken line", |computer| {
@@ -203,7 +133,9 @@ fn session_is_held_over_a_line_that_could_be_a_stop() {
                 &serde_json::json!({"uuid": null}),
             );
 
-            computer.session.write(&[entries(), vec![stopped]].concat());
+            computer
+                .session
+                .write(&[computer::entries(), vec![stopped]].concat());
         }),
     ];
 
@@ -227,7 +159,7 @@ fn session_is_held_over_a_line_that_could_be_a_stop() {
             assert!(!computer.store.has_change("local_1"), "{case}");
             assert!(!computer.store.is_held(), "{case}");
 
-            let (status, _) = computer.status();
+            let status = computer.status("alpha");
 
             assert_eq!(status["flags"][0]["held"], false, "{case}");
 
@@ -238,11 +170,61 @@ fn session_is_held_over_a_line_that_could_be_a_stop() {
     }
 }
 
+/// A clear covers the lines that were there, and no later one.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn session_is_held_over_another_line_that_could_be_a_stop() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let text = format!("{}{BROKEN}", record::lines(&computer::entries()));
+
+        computer.write(&text);
+
+        assert!(computer.store.has_change("local_1"));
+
+        computer.store.decide("clear", &[]).assert_code(0);
+
+        assert!(!computer.is_held());
+
+        computer.write(&format!("{text}{BROKEN}"));
+        computer.assert_held("before a scan");
+
+        assert!(computer.store.has_change("local_1"));
+        assert!(computer.store.is_held());
+        computer.assert_held("after a scan");
+    });
+}
+
+/// A line has no time that could be read, and it may be from after the switch-on.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn session_is_held_over_a_line_from_about_when_holding_was_switched_on() {
+    for (switched_on, is_held) in [
+        ("2026-12-01T12:02:30Z", true),
+        ("2026-12-01T12:03:30Z", false),
+    ] {
+        Harness::test(|harness| {
+            let computer = Computer::new(harness);
+            harness.set_env(marks::HOLDING, switched_on);
+            let entries = computer::entries();
+            let (last, earlier) = entries.split_last().expect("there are entries");
+            let last = record::lines(std::slice::from_ref(last));
+
+            computer.write(&format!("{}{BROKEN}{last}", record::lines(earlier)));
+
+            assert_eq!(computer.is_held(), is_held, "{switched_on}");
+            assert!(computer.store.has_change("local_1"));
+            assert_eq!(computer.store.is_held(), is_held, "{switched_on}");
+            assert_eq!(computer.is_held(), is_held, "{switched_on}");
+        });
+    }
+}
+
 /// There's nothing to mark then, so every command that needs it fails, and `status` says why.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn session_is_held_over_a_file_that_cant_be_read() {
-    let faults: [Fault; 6] = [
+    let faults: [Fault; 8] = [
         ("the transcript", |computer| {
             replace(&computer.session.path());
         }),
@@ -254,7 +236,9 @@ fn session_is_held_over_a_file_that_cant_be_read() {
         }),
         ("an earlier transcript", |computer| {
             let earlier = computer.session.path();
-            computer.session.start_transcript("t2", &entries());
+            computer
+                .session
+                .start_transcript("t2", &computer::entries());
             replace(&earlier);
         }),
         ("the app's record", |computer| {
@@ -262,16 +246,17 @@ fn session_is_held_over_a_file_that_cant_be_read() {
                 .harness
                 .write_session_text("Claude", "account", "local_1", "{");
         }),
-        ("a directory of the app's records", |computer| {
-            let record = computer
-                .harness
-                .session_path("Claude", "account", "local_1");
-            let accounts = record
-                .ancestors()
-                .nth(3)
-                .expect("an account is in a directory");
+        ("the directory of an organization", |computer| {
+            link(&directory_of_records(computer, 2).join("unmounted"));
+        }),
+        ("the directory of an account", |computer| {
+            link(&directory_of_records(computer, 3).join("unmounted"));
+        }),
+        ("the directory of a profile", |computer| {
+            let profiles = directory_of_records(computer, 5);
 
-            link(&accounts.join("unmounted"));
+            std::fs::create_dir(profiles.join("Claude-Work")).expect("making a profile");
+            link(&profiles.join("Claude-Work/claude-code-sessions"));
         }),
     ];
 
@@ -283,7 +268,7 @@ fn session_is_held_over_a_file_that_cant_be_read() {
 
             computer.assert_held(case);
 
-            let (status, _) = computer.status();
+            let status = computer.status("alpha");
 
             assert!(status["note"].is_string(), "{case}: {status}");
 
@@ -299,87 +284,126 @@ fn session_is_held_over_a_file_that_cant_be_read() {
 }
 
 /// A computer with two subjects, each with a session: `alpha` has `local_1`, and `beta` has
-/// `local_2`. In `alpha`'s log, there's also a mark on an earlier session that a person cleared.
+/// `local_2`. `alpha`'s log also has a mark on an earlier session that a person cleared, and a summary
+/// of one that never had any.
 fn with_two_subjects(harness: &Harness) -> Computer<'_> {
     let computer = Computer::new(harness);
-    let other = [session::prompt("p2", "12:00", "Secret, too")];
+    let other = [
+        session::prompt("p2", "12:00", "Secret, too"),
+        session::reply("m9", "12:01", "Secret answer"),
+    ];
     Session::new(harness, "local_2", &other);
     computer.states.add_driven("beta", "local_2");
+    computer.states.write("beta", "cursor", "m9");
 
     let earlier = serde_json::json!({"session": "local_0"});
     let cleared = serde_json::json!({"session": "local_0", "state": "cleared", "by": "Sam"});
     computer.store.append(&[
         marks::mark("12:01", &earlier),
         marks::mark("12:02", &cleared),
+        record::with(
+            marks::summary("unmarked", "12:30"),
+            &serde_json::json!({"source": {"session": "local_9", "transcript": "t9"}}),
+        ),
     ]);
 
     computer
 }
 
-/// Checks that `status` has every session of `subject` held, `session` among them, and says why.
-#[track_caller]
-fn assert_all_held(computer: &Computer<'_>, subject: &str, session: &str) {
-    let status = computer
-        .states
-        .status(&computer.store, &["--subject", subject])
-        .remove(0);
-    let flags = status["flags"].as_array().expect("the flags are an array");
+/// Else, the next test would pass for a program that always has all of them held.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn sessions_are_free_if_every_log_can_be_read() {
+    Harness::test(|harness| {
+        let computer = with_two_subjects(harness);
+        let (alpha, beta) = (computer.status("alpha"), computer.status("beta"));
 
-    assert!(
-        flags.iter().any(|flag| flag["session"] == session),
-        "{status}"
-    );
-    assert!(flags.iter().all(|flag| flag["held"] == true), "{status}");
-    assert!(status["note"].is_string(), "{status}");
-    assert!(!status.to_string().contains(SECRET), "{status}");
+        assert_eq!(computer::held(&alpha), [("local_0", false)]);
+        assert_eq!(computer::held(&beta), []);
+
+        for status in [alpha, beta] {
+            assert_eq!(status["note"], serde_json::Value::Null, "{status}");
+        }
+    });
 }
 
 /// A line that can't be read could have marked any session, whether holding is on or not.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn every_session_is_held_over_a_log_that_cant_be_read() {
-    let faults: [Fault; 6] = [
-        ("a broken line", |computer| {
-            computer.commit_log(|log| format!("{BROKEN}{log}"));
-        }),
-        ("a line that was cut off", |computer| {
-            computer.commit_log(|log| format!("{log}{}", BROKEN.trim_end()));
-        }),
-        ("a mark without its session", |computer| {
-            let nameless = marks::mark("12:00", &serde_json::json!({"session": null}));
+    let all = &["local_0", "local_1", "local_9"][..];
+    let current = &["local_1"][..];
 
-            computer.commit_log(|log| format!("{log}{nameless}\n"));
-        }),
-        ("a log that git has lost", |computer| {
-            let blob = computer.store.git(&["rev-parse", "main:alpha/log.jsonl"]);
-            let (directory, name) = blob.split_at(2);
-            let objects = computer.store.path().join(".git/objects");
+    // Beside each is which sessions of `alpha` can still be known.
+    let faults: [(Fault, &[&str]); 6] = [
+        (
+            ("a broken line", |computer| {
+                computer.commit_log(|log| format!("{BROKEN}{log}"));
+            }),
+            all,
+        ),
+        (
+            ("a line that was cut off", |computer| {
+                computer.commit_log(|log| format!("{log}{}", BROKEN.trim_end()));
+            }),
+            all,
+        ),
+        (
+            ("a mark without its session", |computer| {
+                let nameless = marks::mark("12:00", &serde_json::json!({"session": null}));
 
-            std::fs::remove_file(objects.join(directory).join(name))
-                .expect("removing a git object");
-        }),
-        ("another machine's branch", |computer| {
-            std::fs::write(
-                computer.store.path().join(".git/refs/heads/studio"),
-                "0123\n",
-            )
-            .expect("breaking a branch");
-        }),
-        ("the whole store", |computer| {
-            std::fs::rename(computer.store.path(), computer.harness.path("elsewhere"))
-                .expect("moving the store away");
-        }),
+                computer.commit_log(|log| format!("{log}{nameless}\n"));
+            }),
+            all,
+        ),
+        (
+            ("a log that git has lost", |computer| {
+                let blob = computer.store.git(&["rev-parse", "main:alpha/log.jsonl"]);
+                let (directory, name) = blob.split_at(2);
+                let objects = computer.store.path().join(".git/objects");
+
+                std::fs::remove_file(objects.join(directory).join(name))
+                    .expect("removing a git object");
+            }),
+            current,
+        ),
+        (
+            ("another machine's branch", |computer| {
+                std::fs::write(
+                    computer.store.path().join(".git/refs/heads/studio"),
+                    "0123\n",
+                )
+                .expect("breaking a branch");
+            }),
+            all,
+        ),
+        (
+            ("the whole store", |computer| {
+                std::fs::rename(computer.store.path(), computer.harness.path("elsewhere"))
+                    .expect("moving the store away");
+            }),
+            current,
+        ),
     ];
 
-    for (case, fault) in faults {
+    for ((case, fault), known) in faults {
         for setting in ["2026-12-01T00:00:00Z", ""] {
             Harness::test(|harness| {
                 let mut computer = with_two_subjects(harness);
                 harness.set_env(marks::HOLDING, setting);
                 fault(&mut computer);
 
-                for (subject, session) in [("alpha", "local_1"), ("beta", "local_2")] {
-                    assert_all_held(&computer, subject, session);
+                for (subject, session, known) in [
+                    ("alpha", "local_1", known),
+                    ("beta", "local_2", &["local_2"][..]),
+                ] {
+                    let status = computer.status(subject);
+                    let expected: Vec<(&str, bool)> =
+                        known.iter().map(|session| (*session, true)).collect();
+
+                    assert_eq!(computer::held(&status), expected, "{case}: {status}");
+                    assert!(status["note"].is_string(), "{case}: {status}");
+                    assert!(!status.to_string().contains(SECRET), "{case}: {status}");
 
                     let turns = computer.store.run(&["claude-code", "turns"], &[session]);
 
@@ -447,7 +471,9 @@ fn marked_session_is_held_over_a_setting_that_cant_be_read() {
 fn snapshot_fails_if_it_cant_tell_whose_a_summary_is() {
     Harness::test(|harness| {
         let mut computer = Computer::new(harness);
-        computer.session.start_transcript("t2", &entries());
+        computer
+            .session
+            .start_transcript("t2", &computer::entries());
         let nameless = serde_json::json!({
             "title": "Secret work",
             "source": {"transcript": "t2"},
@@ -464,5 +490,54 @@ fn snapshot_fails_if_it_cant_tell_whose_a_summary_is() {
 
         finished.assert_code(1);
         assert_eq!(finished.text(), "");
+    });
+}
+
+/// A mark holds the whole session, and only the app's record says which transcripts it had.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn contamination_list_fails_if_it_cant_tell_a_marked_sessions_transcripts() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        computer
+            .store
+            .append(&[marks::mark("12:02", &serde_json::json!({}))]);
+
+        assert_eq!(
+            computer.store.marks()[0]["transcripts"],
+            serde_json::json!(["t1"])
+        );
+
+        harness.write_session_text("Claude", "account", "local_1", "{");
+        let finished = computer.store.run(&["contamination", "list"], &["--json"]);
+
+        finished.assert_code(1);
+        assert_eq!(finished.text(), "");
+    });
+}
+
+/// On a computer that never had the session, nothing says that the transcript isn't of it.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_hides_a_summary_of_a_transcript_that_could_be_held() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let of_transcript = |topic: &str, transcript: &str| {
+            let fields = serde_json::json!({"source": {"transcript": transcript}});
+
+            record::with(marks::summary(topic, "12:30"), &fields)
+        };
+
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+        store.append(&[
+            of_transcript("marked", "t1"),
+            of_transcript("unknown", "t5"),
+        ]);
+
+        assert!(store.shows("marked") && store.shows("unknown"));
+
+        store.append(&[marks::mark("12:02", &serde_json::json!({}))]);
+
+        assert!(!store.shows("marked") && !store.shows("unknown"));
     });
 }
