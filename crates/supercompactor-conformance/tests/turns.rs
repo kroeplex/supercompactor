@@ -244,11 +244,11 @@ fn transcript_goes_by_the_latest_record() {
             harness.write_session(profile, "account", &record);
         };
 
-        write("Claude-Home", "t1", 2_000);
+        write("Claude", "t1", 2_000);
 
         assert_eq!(transcripts(harness, &[]), ["t1"]);
 
-        write("Claude", "t2", 3_000);
+        write("Claude-Home", "t2", 3_000);
 
         assert_eq!(transcripts(harness, &[]), ["t2"]);
 
