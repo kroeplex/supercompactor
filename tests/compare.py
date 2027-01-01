@@ -16,8 +16,7 @@ that holds a digest of its prompt. So the two stores match only if all the promp
 **The report is safe to share.** It says which command, subject and place differ, such
 as ``$[0].topics[2].state`` or ``line 14``, and quotes nothing unless asked to with
 ``--show``. JSON is compared by value, so its spacing and its keys' order don't count. A
-field that only ``NEW`` prints is no difference, as a consumer has to ignore what it
-doesn't know, but the report names it.
+field that only ``NEW`` prints or writes is a difference, unless ``--new-field`` names it.
 
 It exits 0 if everything matched, and 1 if anything didn't.
 """
@@ -47,15 +46,12 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from tests import _copies
+from tests import _differences
+from tests import _written
 from tests._copies import Inputs
 from tests._copies import Subject
-from tests._copies import copy_files
-from tests._copies import copy_inputs
-from tests._copies import list_files
-from tests._copies import run_git
 from tests._differences import Json
-from tests._differences import find_differences
-from tests._differences import parse
 from typing import IO
 
 _TIME = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)'
@@ -63,8 +59,9 @@ _TIME = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)'
 _STAND_IN = Path(__file__).with_name('_digesting_model.py')
 """What answers ``drive``'s calls."""
 
-_PUBLIC_OUTPUTS = frozenset({'exit status', 'caught up in time'})
-"""Outputs that hold nothing private, so a report can always quote them."""
+_PUBLIC_OUTPUTS = ('exit status', 'caught up in time')
+"""How the names end of outputs that hold nothing private, so that a report can always
+quote them."""
 
 _APPENDED: tuple[dict[str, Json], ...] = (
     {
@@ -91,9 +88,8 @@ _APPENDED: tuple[dict[str, Json], ...] = (
 _PERSON = 'compare'
 """Who clears and holds marks."""
 
-_DECIDED = ('subject', 'session', 'reason', 'state', 'held')
-"""What has to be the same of a mark once somebody has decided on it. The stops that a
-clear lists aren't, as ``NEW`` can know of more."""
+_JUDGED = ('subject', 'session', 'reason', 'state', 'held')
+"""What both versions have to make of a mark that either of them wrote."""
 
 _MAX_PLACES = 5
 """How many places a report names for each output that differs."""
@@ -132,6 +128,12 @@ class Outcome:
     outputs: dict[str, bytes] = field(default_factory=dict)
     """What it printed, how it exited and what it wrote, each by a name."""
 
+    stops: dict[str, set[str]] = field(default_factory=dict)
+    """The stops that each of its decisions lists. ``NEW`` can know of more than ``OLD``,
+    but a stop that isn't listed isn't decided on."""
+
+    had_nothing_to_do: bool = False
+
     seconds: float = 0
     """Processor time."""
 
@@ -162,19 +164,23 @@ class Case:
 # ------------------------------------------------------------------ Differences
 
 
-def _compare(old: Outcome, new: Outcome, show: bool, added: set[str]) -> list[str]:
-    """Each output that differs, with the places. The fields that only the new version
-    prints go in ``added``."""
+def _compare(
+    old: Outcome,
+    new: Outcome,
+    show: bool,
+    new_fields: Collection[str],
+) -> list[str]:
+    """Each output that differs, with the places."""
     lines = []
     for name in sorted(old.outputs.keys() | new.outputs.keys()):
         if name not in old.outputs or name not in new.outputs:
             places = ['only one version has it']
         else:
-            places = find_differences(
+            places = _differences.find_differences(
                 old.outputs[name],
                 new.outputs[name],
-                show or name in _PUBLIC_OUTPUTS,
-                added if name == 'stdout' else None,
+                show or name.endswith(_PUBLIC_OUTPUTS),
+                new_fields,
             )
         if places:
             more = len(places) - _MAX_PLACES
@@ -182,6 +188,10 @@ def _compare(old: Outcome, new: Outcome, show: bool, added: set[str]) -> list[st
                 f'{name}: {'; '.join(places[:_MAX_PLACES])}'
                 + (f'; and {more} more' if more > 0 else '')
             )
+    for name, stops in old.stops.items():
+        missing = stops - new.stops.get(name, set())
+        if missing:
+            lines.append(f'{name}: {len(missing)} of {len(stops)} are missing')
     return lines
 
 
@@ -203,7 +213,7 @@ def find_message(transcript: Path, back: float | int) -> Message | None:
     skipped = int(len(lines) * back) if isinstance(back, float) else back
     found = None
     for line in reversed(lines[: max(1, len(lines) - skipped)]):
-        entry = parse(line.decode('utf-8', 'replace'))
+        entry = _differences.parse(line.decode('utf-8', 'replace'))
         if (
             isinstance(entry, dict)
             and entry.get('type') in ('user', 'assistant')
@@ -254,6 +264,10 @@ def _read_group(group: int) -> dict[int, float]:
     return times
 
 
+class StoppedError(Exception):
+    """A command was to start after ``Bench.stop``."""
+
+
 @dataclass
 class Bench:
     """Runs either version on the copies."""
@@ -267,11 +281,18 @@ class Bench:
     running: set[int] = field(default_factory=set)
     """The process groups it has started that haven't ended."""
 
+    _is_stopped: bool = field(default=False, init=False)
+
+    _starting: threading.Lock = field(default_factory=threading.Lock, init=False)
+    """Taken to start a process, so that none can while ``stop`` ends them."""
+
     def stop(self) -> None:
-        """End whatever is running."""
-        for group in tuple(self.running):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(group, signal.SIGKILL)
+        """End whatever is running, and start nothing from then on."""
+        with self._starting:
+            self._is_stopped = True
+            for group in tuple(self.running):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, signal.SIGKILL)
 
     def start(
         self,
@@ -281,15 +302,18 @@ class Bench:
         stderr: IO[bytes] | int = subprocess.DEVNULL,
     ) -> subprocess.Popen[bytes]:
         """Start a process in a group of its own, for ``finish`` to wait for."""
-        process = subprocess.Popen(  # pylint: disable=consider-using-with
-            command,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            env=_make_environment(),
-            start_new_session=True,
-        )
-        self.running.add(process.pid)
+        with self._starting:
+            if self._is_stopped:
+                raise StoppedError
+            process = subprocess.Popen(  # pylint: disable=consider-using-with
+                command,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                env=_make_environment(),
+                start_new_session=True,
+            )
+            self.running.add(process.pid)
         return process
 
     def make_home(self, version: Version) -> Path:
@@ -331,7 +355,10 @@ class Bench:
         return process.returncode
 
     def _capture(
-        self, outcome: Outcome, command: Sequence[str], stdin: bytes = b''
+        self,
+        outcome: Outcome,
+        command: Sequence[str],
+        stdin: bytes = b'',
     ) -> tuple[int, bytes, bytes]:
         """Run a command to its end, counting what it used. Returns its exit status, and
         what it printed to stdout and stderr."""
@@ -386,34 +413,20 @@ class Bench:
                 if '.git' not in path.parts
             ]
             outcome.outputs['files'] = '\n'.join(sorted(map(str, files))).encode()
-            outcome.outputs['branch'] = run_git(store, 'symbolic-ref', 'HEAD').encode()
+            branch = _copies.run_git(store, 'symbolic-ref', 'HEAD')
+            outcome.outputs['branch'] = branch.encode()
         return outcome
 
-    def _add_appended(
-        self, outcome: Outcome, store: Path, base: str, prefix: str = ''
+    def _add_changes(
+        self,
+        outcome: Outcome,
+        store: Path,
+        before: Mapping[str, str],
+        prefix: str = '',
     ) -> None:
-        """Add the records a store got since a commit, by subject, and how its commits
-        and its asks name them. Which commit a record went in is a matter of timing."""
-        patch = run_git(store, 'diff', '--unified=0', base, 'HEAD')
-        records: dict[str, list[str]] = {}
-        subject = ''
-        for line in patch.splitlines():
-            if line.startswith('+++ b/'):
-                subject = line.removeprefix('+++ b/').split('/')[0]
-            elif line.startswith('+') and not line.startswith('+++'):
-                records.setdefault(subject, []).append(line[1:])
-            elif line.startswith('-') and not line.startswith('---'):
-                records.setdefault(subject, []).append('a record was removed')
-        for subject, lines in records.items():
-            name = f'{prefix}records of {subject}'
-            outcome.outputs[name] = self.normalize('\n'.join(lines).encode())
-        for name, log in (
-            ('commits', [f'{base}..HEAD']),
-            ('asks', ['--glob=refs/needs/*', f'--since={self.started.isoformat()}']),
-        ):
-            titles = run_git(store, 'log', '--format=%s', *log).replace('\n', '; ')
-            named = sorted(filter(None, titles.split('; ')))
-            outcome.outputs[f'{prefix}{name}'] = '\n'.join(named).encode()
+        """Add what a store got since its refs were as ``before``."""
+        for name, text in _written.describe_changes(store, before).items():
+            outcome.outputs[f'{prefix}{name}'] = self.normalize(text.encode())
 
     def _write(
         self,
@@ -429,24 +442,24 @@ class Bench:
         home = store.parent
         args = (*args, f'--store={store}')
         self.run(outcome, version, *args, prefix=prefix, home=home, stdin=stdin)
-        head = run_git(store, 'rev-parse', 'HEAD').strip().encode()
+        head = _copies.run_git(store, 'rev-parse', 'HEAD').strip().encode()
         printed = f'{prefix}stdout'
         outcome.outputs[printed] = outcome.outputs[printed].replace(head, b'$HEAD')
 
     def _copy_own_store(self, version: Version) -> Path:
         store = self.make_home(version) / 'store'
-        copy_files(self.inputs.store, store)
+        _copies.copy_files(self.inputs.store, store)
         return store
 
     def append(self, version: Version) -> Outcome:
         """Add two records at once."""
         outcome = Outcome()
         store = self._copy_own_store(version)
-        base = run_git(store, 'rev-parse', 'HEAD').strip()
+        before = _written.read_refs(store)
         subject = f'--subject={self.inputs.subjects[0].name}'
         lines = '\n'.join(map(json.dumps, _APPENDED)).encode()
         self._write(outcome, version, store, 'append', subject, stdin=lines)
-        self._add_appended(outcome, store, base)
+        self._add_changes(outcome, store, before)
         return outcome
 
     def scan(self, name: str, version: Version) -> Outcome:
@@ -455,7 +468,7 @@ class Bench:
         outcome = Outcome()
         store = self._copy_own_store(version)
         for subject in self.inputs.subjects:
-            base = run_git(store, 'rev-parse', 'HEAD').strip()
+            before = _written.read_refs(store)
             prefix = f'{subject.name}: '
             self._write(
                 outcome,
@@ -467,49 +480,70 @@ class Bench:
                 *self.inputs.where,
                 prefix=prefix,
             )
-            self._add_appended(outcome, store, base, prefix)
+            self._add_changes(outcome, store, before, prefix)
         return outcome
 
-    def _list_marks(self, version: Version, store: Path) -> list[dict[str, Json]]:
-        """The marks in a store, as a version reads them. What that takes isn't counted."""
-        command = [*version.command, 'contamination', 'list', '--json']
-        _, stdout, _ = self._capture(Outcome(), [*command, f'--store={store}'])
-        marks = parse(stdout.decode('utf-8', 'replace'))
-        return [
-            mark
-            for mark in (marks if isinstance(marks, list) else [])
-            if isinstance(mark, dict)
-        ]
+    def _add_marks(
+        self,
+        outcome: Outcome,
+        version: Version,
+        store: Path,
+        name: str,
+    ) -> list[dict[str, Json]]:
+        """Add what a version makes of the marks in a store. Returns all that it says of
+        them."""
+        # What this costs isn't part of what the case does.
+        status, stdout, _ = self._capture(
+            Outcome(),
+            [*version.command, 'contamination', 'list', '--json', f'--store={store}'],
+        )
+        listed = _differences.parse(stdout.decode('utf-8', 'replace'))
+        # The list has the latest first, and which that is can be a matter of timing.
+        marks = sorted(
+            (
+                mark
+                for mark in (listed if isinstance(listed, list) else [])
+                if isinstance(mark, dict)
+            ),
+            key=lambda mark: [str(mark.get(key)) for key in _JUDGED],
+        )
+        judged = [{key: mark.get(key) for key in _JUDGED} for mark in marks]
+        outcome.outputs[name] = json.dumps(judged).encode()
+        outcome.outputs[f'{name}: exit status'] = str(status).encode()
+        return marks
 
     def decide(self, name: str, version: Version) -> Outcome:
-        """Clear or hold every mark that stands, as a person, and say what each version
-        then makes of the store: both read what either wrote."""
+        """Clear or hold every mark that stands, as a person. Then both versions read
+        what this one wrote."""
         outcome = Outcome()
         store = self._copy_own_store(version)
-        decided = 0
-        for mark in self._list_marks(version, store):
-            if mark['state'] != 'cleared':
-                decided += 1
-                self._write(
-                    outcome,
-                    version,
-                    store,
-                    *('contamination', name, f'--by={_PERSON}'),
-                    *(
-                        f'--{key}={mark[key]}'
-                        for key in ('subject', 'session', 'since')
-                    ),
-                    prefix=f'mark {decided}: ',
-                )
+        marks = self._add_marks(outcome, version, store, 'the marks')
+        standing = [mark for mark in marks if mark.get('state') != 'cleared']
+        for i, mark in enumerate(standing, start=1):
+            prefix = f'mark {i}: '
+            before = _written.read_refs(store)
+            self._write(
+                outcome,
+                version,
+                store,
+                *('contamination', name, f'--by={_PERSON}'),
+                *(
+                    f'--{key}={mark.get(key)}'
+                    for key in ('subject', 'session', 'since')
+                ),
+                prefix=prefix,
+            )
+            self._add_changes(outcome, store, before, prefix)
+            _set_stops_apart(outcome, prefix)
         for reader in self.versions:
-            marks = [
-                {key: mark.get(key) for key in _DECIDED}
-                for mark in self._list_marks(reader, store)
-            ]
-            outcome.outputs[f'the marks as {reader.name} reads them'] = json.dumps(
-                marks
-            ).encode()
-        outcome.notes.append(f'{decided} marks')
+            who = (
+                'the version that wrote them'
+                if reader == version
+                else 'the other version'
+            )
+            self._add_marks(outcome, reader, store, f'the marks as {who} reads them')
+        outcome.had_nothing_to_do = not standing and not outcome.list_failures()
+        outcome.notes.append(f'{len(standing)} marks')
         return outcome
 
     def _rewind(self, states: Path) -> dict[str, int]:
@@ -543,7 +577,7 @@ class Bench:
             now, times = time.monotonic(), _read_group(process.pid)
             if process.pid not in times:
                 break
-            now_seen = (set(times), len(list_files(answers)))
+            now_seen = (set(times), len(_copies.list_files(answers)))
             now_used = sum(times.values())
             if now_seen != seen or now_used - used > _IDLE_SHARE * _IDLE_CHECK_SECONDS:
                 idle_since = now
@@ -555,10 +589,10 @@ class Bench:
         outcome = Outcome()
         home = self.make_home(version)
         store, states, answers = home / 'store', home / 'states', home / 'answers'
-        copy_files(self.inputs.store, store)
-        copy_files(self.inputs.states, states)
+        _copies.copy_files(self.inputs.store, store)
+        _copies.copy_files(self.inputs.states, states)
         logged = self._rewind(states)
-        base = run_git(store, 'rev-parse', 'HEAD').strip()
+        before = _written.read_refs(store)
         stand_in = [sys.executable, '-I', str(_STAND_IN), str(answers)]
         process = self.start(
             [
@@ -579,7 +613,7 @@ class Bench:
             self._add_state(outcome, states / subject.name, logged[subject.name], home)
         self._add_answers(outcome, answers, home)
         _add_notes(outcome)
-        self._add_appended(outcome, store, base)
+        self._add_changes(outcome, store, before)
         return outcome
 
     def _add_answers(self, outcome: Outcome, answers: Path, home: Path) -> None:
@@ -612,6 +646,23 @@ class Bench:
             )
 
 
+def _set_stops_apart(outcome: Outcome, prefix: str) -> None:
+    """Take the stops that a decision lists out of its records."""
+    stops = outcome.stops.setdefault(f'{prefix}stops', set())
+    for name, output in outcome.outputs.items():
+        if name.startswith(f'{prefix}records of '):
+            lines = []
+            for line in output.decode('utf-8', 'surrogateescape').splitlines():
+                record = _differences.parse(line)
+                if isinstance(record, dict) and isinstance(
+                    evidence := record.get('evidence'), list
+                ):
+                    stops.update(json.dumps(stop, sort_keys=True) for stop in evidence)
+                    line = json.dumps({**record, 'evidence': []})
+                lines.append(line)
+            outcome.outputs[name] = '\n'.join(lines).encode('utf-8', 'surrogateescape')
+
+
 def _add_notes(outcome: Outcome) -> None:
     """Say how much ``drive`` did."""
     errors = sum(name.endswith(': driver-error') for name in outcome.outputs)
@@ -627,7 +678,9 @@ def _add_notes(outcome: Outcome) -> None:
 def _list_store_cases(bench: Bench) -> Iterator[Case]:
     store = f'--store={bench.inputs.store}'
     states = f'--states={bench.inputs.states}'
-    middle = run_git(bench.inputs.store, 'rev-list', '--max-count=200', 'HEAD').split()
+    middle = _copies.run_git(
+        bench.inputs.store, 'rev-list', '--max-count=200', 'HEAD'
+    ).split()
     for args in (
         ('status', store, states),
         ('status', '--json', '--all', store, states),
@@ -711,24 +764,25 @@ class Report:
         old: Outcome,
         new: Outcome,
         tries: Sequence[Sequence[str]],
-        added: Collection[str],
     ) -> None:
-        """Print what one or two tries of a case found to differ, and the fields that
-        are new."""
+        """Print what one or two tries of a case found to differ."""
         totals = self.costs.setdefault(case.command, (Outcome(), Outcome()))
         for total, outcome in zip(totals, (old, new)):
             total.seconds += outcome.seconds
             total.memory = max(total.memory, outcome.memory)
         failures = [] if tries[-1] else old.list_failures()
-        verdict = 'DIFFERS' if tries[-1] else 'same   '
+        if tries[-1]:
+            verdict = 'DIFFERS'
+        elif old.had_nothing_to_do:
+            verdict = 'NOTHING'
+        else:
+            verdict = 'same   '
         self.counts[verdict] += 1
         self.counts['failed'] += bool(failures)
         self.counts['second'] += len(tries) > 1 and not tries[-1]
         where = f' ({case.subject})' if case.subject else ''
         size = sum(map(len, old.outputs.values()))
         notes = [f'{size:,} bytes', *old.notes]
-        if added:
-            notes.append(f'with new fields: {' '.join(sorted(added))}')
         if len(tries) > 1 and not tries[-1]:
             notes.append('same on the second try')
         print(f'{verdict} {case.command}{where}: {', '.join(notes)}')
@@ -752,6 +806,8 @@ class Report:
         ):
             if count:
                 print(f'Of those, {count} {what}.')
+        if self.counts['NOTHING']:
+            print(f'Another {self.counts['NOTHING']} had nothing to do.')
 
 
 @contextlib.contextmanager
@@ -763,7 +819,12 @@ def _stopping(bench: Bench) -> Iterator[None]:
         bench.stop()
 
 
-def compare(bench: Bench, only: re.Pattern[str], show: bool) -> bool:
+def compare(
+    bench: Bench,
+    only: re.Pattern[str],
+    show: bool,
+    new_fields: Collection[str],
+) -> bool:
     """Run every case that ``only`` matches with both versions. Returns whether
     everything matched.
 
@@ -771,17 +832,16 @@ def compare(bench: Bench, only: re.Pattern[str], show: bool) -> bool:
     the two.
     """
     report = Report()
-    before = list_files(bench.inputs.store, bench.inputs.states)
+    before = _copies.list_files(bench.inputs.store, bench.inputs.states)
     with ThreadPoolExecutor(len(bench.versions)) as pool, _stopping(bench):
         for case in list_cases(bench):
             if only.search(case.command):
                 tries: list[list[str]] = []
-                added: set[str] = set()
                 while len(tries) < 2 and (not tries or tries[-1]):
                     old, new = pool.map(case.perform, bench.versions)
-                    tries.append(_compare(old, new, show, added))
-                report.add(case, old, new, tries, added)
-    changed = before ^ list_files(bench.inputs.store, bench.inputs.states)
+                    tries.append(_compare(old, new, show, new_fields))
+                report.add(case, old, new, tries)
+    changed = before ^ _copies.list_files(bench.inputs.store, bench.inputs.states)
     if changed:
         print(f'DIFFERS a command that only reads changed {len(changed)} files')
     report.print_totals()
@@ -814,6 +874,13 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         '--show', action='store_true', help='quote what differs, private text included'
     )
+    parser.add_argument(
+        '--new-field',
+        action='append',
+        default=[],
+        metavar='NAME',
+        help='a field that only NEW has, and is meant to (repeatable)',
+    )
     parser.add_argument('--sessions-dir', type=Path)
     parser.add_argument(
         '--projects-dir', type=Path, default=Path.home() / '.claude' / 'projects'
@@ -838,11 +905,12 @@ def main(argv: Sequence[str], environment: Mapping[str, str] = os.environ) -> in
     ) as name:
         root = Path(name).resolve()
         (root / 'inputs').mkdir()
-        inputs = copy_inputs(args, root / 'inputs')
+        inputs = _copies.copy_inputs(args, root / 'inputs')
         matched = compare(
             Bench(inputs, root, args.timeout, versions, args.botwatch),
             args.only,
             args.show,
+            args.new_field,
         )
     return 0 if matched else 1
 

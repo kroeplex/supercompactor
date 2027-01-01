@@ -151,58 +151,142 @@ async def test_main__says_where_a_version_differs(
     assert 'DIFFERS claude-code turns (alpha): ' in report
     assert 'stdout: line 2; line 3; ' in report
     assert 'DIFFERS claude-code drive: ' in report
-    (records,) = re.findall('records of alpha: (.*)', report)
+    (records,) = re.findall('records of alpha/log.jsonl: (.*)', report)
     assert '$.text' in records.split('; ')
     assert 'the call\'s alpha/prompt 1: line ' in report
     assert _SECRET[:10] not in report
     assert 'beta' not in report
 
 
-@pytest.mark.timeout(60)
-async def test_main__names_a_new_field_without_calling_it_a_difference(
-    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    arguments = await _make_arguments(tmp_path, store_dir)
-    altered = _make_altered(
-        tmp_path,
+def _alter_marks(change: str) -> str:
+    """The code to change each mark, a dict, that ``contamination list`` prints."""
+    return (
         'from supercompactor import _status\n'
         'to_json = _status.mark_to_json\n'
-        '_status.mark_to_json = lambda *args, **kwargs: (\n'
-        '    to_json(*args, **kwargs) | {"digest": "1f"}\n'
-        ')',
+        'def altered(*args, **kwargs):\n'
+        '    mark = to_json(*args, **kwargs)\n'
+        f'    {change}\n'
+        '    return mark\n'
+        '_status.mark_to_json = altered'
     )
-    only = '--only=^contamination list --json$'
-    assert compare.main([_CURRENT, altered, *arguments, only]) == 0
-    assert re.search(
-        'same    contamination list --json: .*, with new fields: digest\n',
-        capsys.readouterr().out,
+
+
+def _alter_records(records: str) -> str:
+    """The code to append these ``records`` in place of those."""
+    return (
+        'from supercompactor import GitStore\n'
+        'append = GitStore.append\n'
+        f'GitStore.append = lambda self, records: append(self, {records})'
     )
-    assert compare.main([altered, _CURRENT, *arguments, only]) == 1
-    assert '$[0].digest is missing' in capsys.readouterr().out
 
 
 @pytest.mark.timeout(60)
-async def test_main__says_where_a_decision_or_a_record_differs(
+async def test_main__allows_a_new_field_only_if_it_s_named(
+    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    altered = _make_altered(tmp_path, _alter_marks('mark["digest"] = "1f"'))
+    arguments.append('--only=^contamination list --json$')
+    assert compare.main([_CURRENT, altered, *arguments]) == 1
+    assert 'stdout: $[0].digest is new\n' in capsys.readouterr().out
+    allowed = '--new-field=digest'
+    assert compare.main([_CURRENT, altered, *arguments, allowed]) == 0
+    assert compare.main([altered, _CURRENT, *arguments, allowed]) == 1
+    assert 'stdout: $[0].digest is missing\n' in capsys.readouterr().out
+
+
+@pytest.mark.timeout(60)
+async def test_main__says_where_a_record_differs(
     tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     arguments = await _make_arguments(tmp_path, store_dir)
     altered = _make_altered(
         tmp_path,
-        'from supercompactor import GitStore, _flagging\n'
-        'append, make_record = GitStore.append, _flagging.make_record\n'
-        'GitStore.append = lambda self, records: append(\n'
-        '    self, [x.model_copy(update={"title": "T"}) for x in records]\n'
-        ')\n'
-        '_flagging.make_record = lambda subject, session, state, *args, **kwargs: (\n'
-        '    make_record(subject, session, "looks_clean", *args, **kwargs)\n'
-        ')',
+        _alter_records('[x.model_copy(update={"title": "T"}) for x in records]'),
     )
-    only = '--only=^(append|contamination clear)$'
+    assert compare.main([_CURRENT, altered, *arguments, '--only=^append$']) == 1
+    found = 'records of alpha/log.jsonl: line 1: $.title; line 2: $.title\n'
+    assert found in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ('change', 'found'),
+    [
+        (
+            _alter_records('[*records, records[-1]]'),
+            'mark 1: records of alpha/log.jsonl: 2 lines, not 1',
+        ),
+        (
+            _alter_records('[x.model_copy(update={"evidence": ()}) for x in records]'),
+            'mark 1: stops: 1 of 1 are missing',
+        ),
+        (
+            _alter_marks('assert mark["state"] != "cleared"'),
+            'the marks as the version that wrote them reads them: exit status: $: 0 -> 1',
+        ),
+        (
+            _alter_marks('mark["held"] = mark["state"] == "cleared"'),
+            'the marks as the version that wrote them reads them: $[0].held',
+        ),
+        (_alter_marks('del mark["since"]'), 'mark 1: exit status: $: 0 -> 2'),
+    ],
+)
+@pytest.mark.timeout(60)
+async def test_main__finds_a_wrong_decision(
+    tmp_path: Path,
+    store_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    change: str,
+    found: str,
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    altered = _make_altered(tmp_path, change)
+    only = '--only=^contamination clear$'
     assert compare.main([_CURRENT, altered, *arguments, only]) == 1
+    assert f'          {found}\n' in capsys.readouterr().out
+
+
+@pytest.mark.timeout(60)
+async def test_main__does_without_the_order_of_decisions(
+    tmp_path: Path, store_dir: Path
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    stop = _record.Evidence(message='a1', time=_STOPPED, transcript='t2')
+    mark = _flagging.make_record('alpha', 'local_2', 'contaminated', [stop], 'team')
+    await GitStore(store_dir).append([mark])
+    slow = _make_altered(
+        tmp_path,
+        'import sys, time\n' 'time.sleep(1.1 if "clear" in sys.argv else 0)',
+    )
+    only = '--only=^contamination clear$'
+    assert compare.main([_CURRENT, slow, *arguments, only]) == 0
+
+
+@pytest.mark.timeout(60)
+async def test_main__says_if_neither_version_can_list_marks(
+    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    altered = _make_altered(tmp_path, _alter_marks('raise SystemExit(7)'))
+    only = '--only=^contamination clear$'
+    assert compare.main([altered, altered, *arguments, only]) == 0
     report = capsys.readouterr().out
-    assert 'records of alpha: line 1: $.title; line 2: $.title\n' in report
-    for reader in ('old', 'new'):
-        assert f'the marks as {reader} reads them: $[0].state\n' in report
+    assert '          the marks: exit status: 7\n' in report
+    assert 'Of those, 1 failed the same way in both versions.\n' in report
+
+
+@pytest.mark.timeout(60)
+async def test_main__says_when_there_was_nothing_to_decide(
+    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    clear = _flagging.make_record('alpha', 'local_1', 'cleared', [], 'team', by='Ada')
+    await GitStore(store_dir).append([clear])
+    only = '--only=^contamination (clear|hold)$'
+    assert compare.main([_CURRENT, _CURRENT, *arguments, only]) == 0
+    report = capsys.readouterr().out
+    assert 'NOTHING contamination clear: ' in report
+    assert '0 of 0 the same.\nAnother 2 had nothing to do.\n' in report
 
 
 @pytest.mark.timeout(60)
@@ -273,6 +357,14 @@ def test_Bench__normalize__keeps_a_time_s_format(tmp_path: Path) -> None:
         b'2027-01-01T07:30:00Z 2027-01-01T07:31:02.345+00:00 2027-01-01T07:29:59Z'
     ) == (b'0000-00-00T00:00:00Z 0000-00-00T00:00:00.000+00:00 2027-01-01T07:29:59Z')
     assert bench.normalize(b'2027-99-01T07:30:00Z') == b'2027-99-01T07:30:00Z'
+
+
+def test_Bench__stop__lets_nothing_start_later(tmp_path: Path) -> None:
+    inputs = _copies.Inputs(tmp_path, tmp_path, tmp_path, tmp_path, ())
+    bench = compare.Bench(inputs, tmp_path, 1)
+    bench.stop()
+    with pytest.raises(compare.StoppedError):
+        bench.start(['true'])
 
 
 @pytest.mark.timeout(60)
