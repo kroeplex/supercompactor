@@ -14,6 +14,8 @@ pub mod record;
 pub mod git;
 pub mod log;
 pub mod store;
+pub mod holding;
+pub mod marks;
 pub mod index;
 pub mod history;
 

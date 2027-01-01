@@ -15,6 +15,7 @@ use crate::record::Evidence;
 use crate::record::Extra;
 use crate::record::Invalid;
 use crate::record::Kind;
+use crate::record::LegibleMark;
 use crate::record::Mark;
 use crate::record::OneLine;
 use crate::record::Record;
@@ -23,6 +24,7 @@ use crate::record::State;
 use crate::record::Text;
 use crate::record::Type;
 use crate::record::UnreadableRecord;
+use crate::time;
 use crate::time::Moment;
 
 /// The type of a mark from before marks had reasons, and its state where that's
@@ -407,15 +409,65 @@ fn as_current(line: &str) -> Cow<'_, str> {
     })
 }
 
+/// What `read` makes of a field of `object`, if it can be read.
+fn legible<'a, T>(
+    object: &Object<'a>,
+    name: &str,
+    read: impl Fn(Value<'a>) -> Result<T, Problem>,
+) -> Option<T> {
+    object.get(name).and_then(|value| read(value).ok())
+}
+
+/// What can be read of an item of a mark's evidence.
+fn legible_evidence(item: Value<'_>) -> Evidence {
+    let object = item.object().unwrap_or_default();
+    let known = |name| legible(&object, name, text).unwrap_or_else(Text::unknown);
+
+    evidence(&Fields::of(&object)).unwrap_or_else(|_| Evidence {
+        message: known("message"),
+        time: known("time"),
+        transcript: known("transcript"),
+        kind: legible(&object, "kind", slug).unwrap_or(Slug::UNKNOWN),
+        extra: Extra::default(),
+    })
+}
+
+/// What can be read of a mark's record, or `None` if it doesn't name its session. A reason that
+/// can't be read is taken for a stopped reply's, so that what clears such a mark clears this one.
+fn legible_mark(object: &Object<'_>) -> Option<LegibleMark> {
+    Some(LegibleMark {
+        time: legible(object, "time", text).and_then(|time| time::parse_as_utc(time.as_str())),
+        mark: Mark {
+            session: legible(object, "session", text)?,
+            reason: legible(object, "reason", slug).unwrap_or(Slug::REFUSAL),
+            state: State::Contaminated,
+            evidence: object
+                .get("evidence")
+                .and_then(Value::items)
+                .unwrap_or_default()
+                .into_iter()
+                .map(legible_evidence)
+                .collect(),
+            by: None,
+        },
+    })
+}
+
 /// The record that a line of a store's log is.
 pub fn stored(line: &[u8]) -> Result<Record, UnreadableRecord> {
     let line = std::str::from_utf8(line).map_err(|_| UnreadableRecord::Line)?;
     let line = as_current(line);
     let object = Object::parse(line.as_bytes()).ok_or(UnreadableRecord::Line)?;
 
-    let of_type = Fields::of(&object)
-        .required("type", record_type)
-        .map_err(UnreadableRecord::Type)?;
-
-    record(&object, None, None).map_err(|invalid| UnreadableRecord::Fields { of_type, invalid })
+    record(&object, None, None).map_err(|invalid| match object.get("type").map(record_type) {
+        Some(Ok(Type::Contaminated)) => match legible_mark(&object) {
+            Some(legible) => UnreadableRecord::Mark {
+                legible: Box::new(legible),
+                invalid,
+            },
+            None => UnreadableRecord::Nameless(invalid),
+        },
+        Some(Ok(Type::Holding)) => UnreadableRecord::Holding(invalid),
+        _ => UnreadableRecord::Other(invalid),
+    })
 }

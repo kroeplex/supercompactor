@@ -51,6 +51,12 @@ impl Slug {
     /// The kind of a stopped reply, and of evidence that doesn't say.
     pub const REPLY: Self = Self(Cow::Borrowed("reply"));
 
+    /// The kind of a stopped call of `drive`'s.
+    pub const CALL: Self = Self(Cow::Borrowed("call"));
+
+    /// What stands for a slug that can't be read.
+    pub const UNKNOWN: Self = Self(Cow::Borrowed("unknown"));
+
     /// The slug that `text` is, or `None` if it isn't one.
     pub fn parse(text: &str) -> Option<Self> {
         let is_slug = text.len() <= LENGTH
