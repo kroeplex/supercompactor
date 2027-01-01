@@ -212,6 +212,16 @@ def test_read_turns__leaves_out_what_the_harness_adds(tmp_path: Path) -> None:
     ]
 
 
+def test_read_turns__replaces_half_characters(tmp_path: Path) -> None:
+    """Text cut in the middle of an emoji reads from JSON, but couldn't be
+    printed."""
+    transcript = write_transcript(
+        tmp_path, 'a', [prompt('p1', 'Cut \ud83d here, whole \U0001f600 there')]
+    )
+    _, line = claude_code.read_turns([transcript]).lines
+    assert 'Cut \ufffd here, whole \U0001f600 there' in line
+
+
 def test_read_turns__labels_prompts_by_origin(tmp_path: Path) -> None:
     transcript = write_transcript(
         tmp_path,
