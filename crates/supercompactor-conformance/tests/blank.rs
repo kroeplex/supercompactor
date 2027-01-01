@@ -122,6 +122,12 @@ fn blank_ends_a_private_key() {
                 r#"{"private_key": "[redacted private_key]\n", "id": 1}"#,
             ),
             (
+                format!(
+                    r#"{{"text": "{{\"private_key\": \"{BEGIN}\\nMIIEvQIBADANBg\\n{END}\\n\"}}"}}"#
+                ),
+                r#"{"text": "{\"private_key\": \"[redacted private_key]\\n\"}"}"#,
+            ),
+            (
                 format!("cat key.pem\n{BEGIN}\nMIIEvQIB"),
                 "cat key.pem\n[redacted private_key]",
             ),

@@ -533,7 +533,9 @@ fn write_hooks(harness: &Harness, directory: &str) -> [&'static str; 8] {
 }
 
 /// No git hook runs, whether it's in the user's own directory, git's config, or the repo: it
-/// could stop an append or wait for an answer, and nobody is there to give one.
+/// could stop an append or wait for an answer, and nobody is there to give one. Hooks in git's
+/// config need git 2.54. In 2.54 itself, an event can't be switched off, so some run there,
+/// and the Python fails this too.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_runs_no_hooks() {
@@ -557,10 +559,19 @@ fn append_runs_no_hooks() {
 
     Harness::test(|harness| {
         let store = Store::new(harness);
-        write_hooks(harness, "store/.git/hooks");
         store.append(std::slice::from_ref(&ask));
 
-        assert_eq!(store.read(&[]).len(), 1);
+        // Undoing what a crash left is a checkout, which has a hook of its own.
+        std::fs::File::options()
+            .append(true)
+            .open(store.log("alpha"))
+            .and_then(|mut log| log.write_all(b"{\"time\": "))
+            .expect("writing what a crash leaves");
+
+        write_hooks(harness, "store/.git/hooks");
+        store.append(&[record::with(ask, &serde_json::json!({"topic": "rollout"}))]);
+
+        assert_eq!(store.read(&[]).len(), 2);
         assert!(!harness.path("ran").exists());
     });
 }
