@@ -276,8 +276,6 @@ def test_an_unreadable_flag_holds_its_session_until_cleared(
     [
         pytest.param([{'kind': 'tool-result'}], '2026-12-01T11:10:00Z', id='kind'),
         pytest.param([{'transcript': None}], '2026-12-01T11:10:00Z', id='transcript'),
-        pytest.param([{'message': 'r\ud83d'}], '2026-12-01T11:10:00Z', id='half'),
-        pytest.param([{'time': '\ud83d'}], '1970-01-01T00:00:00Z', id='half-a-time'),
         pytest.param([{'time': None}], '1970-01-01T00:00:00Z', id='no-time'),
         pytest.param([{'time': 'soon'}], '1970-01-01T00:00:00Z', id='not-a-time'),
         pytest.param([{}, 'r2'], '1970-01-01T00:00:00Z', id='one-of-two'),
@@ -331,12 +329,15 @@ def test_an_unreadable_flag__its_clear_covers_a_stop_without_a_message() -> None
     )
     history = [read, clear]
     assert _flagging.update('alpha', 'local_1', found, history, 'team') is None
-    later = claude_code.Flags(
-        (claude_code.Refusal('r1', '2026-12-01T12:40:00Z', 'a'),), 'contaminated'
-    )
-    marked = _flagging.update('alpha', 'local_1', later, history, 'team')
-    assert marked is not None
-    assert _flagging.is_held([*history, marked], SWITCH_ON)
+    for time, transcript in (
+        ('2026-12-01T12:40:00Z', 'a'),
+        ('2026-12-01T12:10:00Z', 'b'),
+    ):
+        other = claude_code.Flags(
+            (claude_code.Refusal('r1', time, transcript),), 'contaminated'
+        )
+        marked = _flagging.update('alpha', 'local_1', other, history, 'team')
+        assert marked is not None and len(marked.evidence) == 2
 
 
 @pytest.mark.parametrize(

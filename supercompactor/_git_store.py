@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import time
+from . import _json
 from . import _record
 from . import _store
 from collections.abc import AsyncIterator
@@ -114,7 +115,7 @@ def _describe(
 
 def _parse_record(line: str | bytes, where: str) -> dict[str, object]:
     try:
-        record = json.loads(line if isinstance(line, str) else line.decode())
+        record = _json.parse(line if isinstance(line, str) else line.decode())
     except ValueError as error:
         raise _store.StoreError(f'{where} isn\'t JSON') from error
     if not isinstance(record, dict):

@@ -618,6 +618,21 @@ def test_main__contamination_list__shows_an_unreadable_mark_as_held(
     )
 
 
+@pytest.mark.parametrize('field', ['message', 'time', 'transcript', 'note'])
+def test_main__contamination_clear__with_half_a_character(
+    run: Run, store_dir: Path, field: str
+) -> None:
+    stop = {'message': 'r1', 'time': '2026-12-01T12:01:00Z', 'transcript': 'a'}
+    _commit_log(store_dir, {**_LEGACY_FLAG, 'refusals': [{**stop, field: 'x\ud83d'}]})
+    command = ('contamination', 'clear', '--store', str(store_dir))
+    run(*command, '--subject', 'alpha', '--session', 'local_1', '--by', 'portal')
+    (mark,) = json.loads(
+        run('contamination', 'list', '--store', str(store_dir), '--json')
+    )
+    assert mark['state'] == 'cleared'
+    assert mark['evidence'][0][field] == 'x\ufffd'
+
+
 def test_main__contamination_list__fails_on_a_mark_without_a_session(
     run: Run, store_dir: Path
 ) -> None:

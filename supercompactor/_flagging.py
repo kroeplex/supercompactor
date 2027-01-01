@@ -184,11 +184,8 @@ _UNKNOWN = 'unknown'
 
 
 def _get_text(raw: dict[str, object], key: str, default: str = _UNKNOWN) -> str:
-    """A field's text, or ``default`` if it has none or one that can't be printed,
-    such as half of a character."""
     value = raw.get(key)
-    text = value.strip() if isinstance(value, str) else ''
-    return text if text and text.isprintable() else default
+    return value.strip() if isinstance(value, str) and value.strip() else default
 
 
 def _read_stop(raw: object) -> _record.Evidence:
