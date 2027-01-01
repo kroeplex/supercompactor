@@ -641,8 +641,9 @@ def list_transcript_ids(
     raw_records: Sequence[dict[str, object]],
     sessions_dir: Path | None = None,
 ) -> list[str]:
-    """A session's transcripts' IDs, as its record on this machine, its flag's
-    stops and the records drive read from it name them, sorted."""
+    """A session's transcripts' IDs, as its records on this machine, its flag's
+    stops and the records drive read from it name them, sorted. A record of the
+    session's that can't be read is left out."""
     return sorted(
         {
             *_list_named_transcripts(session, sessions_dir),

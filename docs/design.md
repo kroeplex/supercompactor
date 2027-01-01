@@ -151,8 +151,7 @@ are listed last, apart, with their type, since they may be stale.
   directory beside it, such as one started with its own `--user-data-dir`. If
   there's more than one, such as after an account switch, the one with the
   latest `lastActivityAt` wins. One that can't be read or parsed, or whose
-  transcript IDs aren't IDs, is an error, since it could be the latest. Only what
-  a hold covers goes by every record that can be read.
+  transcript IDs aren't IDs, is an error, since it could be the latest.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
@@ -243,13 +242,13 @@ are listed last, apart, with their type, since they may be stale.
   stop, or from 1970 if a stop's time can't be read, until the clear that ends
   it. A record read from one of the session's transcripts and written during a
   hold stays out of view for good: out of `snapshot` and drive's prompts, even
-  after the clear. The session's transcripts are those that its record on this
-  machine names, even ones whose files can't be found, its flag's stops'
-  transcripts, and those its records name as read from it. While a flag holds its session, `claude-code turns` prints only
-  when it was first stopped, and once it's cleared, nothing from before the
-  clear. It reads the
-  flag from the subject's records in the store (`--subject`, and `--store` or
-  `$SUPERCOMPACTOR_STORE`). Without them, while holding is on, any stop holds
+  after the clear. The session's transcripts are those that its records on this
+  machine name, as far as they can be read, even ones whose files can't be found,
+  its flag's stops' transcripts, and those its records name as read from it.
+  While a flag holds its session, `claude-code turns` prints only when it was
+  first stopped, and once it's cleared, nothing from before the clear. It reads
+  the flag from the subject's records in the store (`--subject`, and `--store`
+  or `$SUPERCOMPACTOR_STORE`). Without them, while holding is on, any stop holds
   the session, since a person's decisions aren't known.
 - **Context** is how large a session's context was at its latest main-thread
   model request: the `input_tokens`, `cache_creation_input_tokens` and
@@ -342,7 +341,8 @@ exits 75 (`EX_TEMPFAIL`), naming that transcript, for the summarizer to wake
 and re-arm. Events the ended run reported stay unacknowledged, so the next run
 reports them again. A config with no transcript source, one it can't read, or a
 session or current transcript it can't find, isn't stale; any other error in
-the check ends the wait with it.
+the check, such as on a session's record that can't be read, ends the wait with
+it.
 
 A run's output is printed as it is and its exit status passed on, a signal's as
 128 plus its number, unless `--skip` is given and the run ended normally,
