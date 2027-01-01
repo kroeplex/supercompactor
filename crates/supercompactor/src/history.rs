@@ -6,6 +6,7 @@
 
 pub mod times;
 pub mod stops;
+pub mod files;
 pub mod work;
 
 use std::collections::BTreeSet;
@@ -76,6 +77,7 @@ impl<'a> Part<'a> {
 pub struct Unread<'a> {
     pub index: &'a Index,
     pub message: &'a Message,
+    pub id: &'a MessageId,
 }
 
 /// A message that isn't in any of a session's transcripts.
@@ -111,6 +113,17 @@ impl<'a> History<'a> {
         Self(parts)
     }
 
+    /// The session's current transcript by itself, in which nothing was undone.
+    pub fn current(&self) -> Self {
+        let current = self.0.last().map(|part| Part {
+            index: part.index,
+            end: None,
+            cut_line: None,
+        });
+
+        Self(current.into_iter().collect())
+    }
+
     /// The messages to read after this one, or all of them without one, in order: the first
     /// copy of each that no rewind undid.
     pub fn unread(&self, after: Option<&MessageId>) -> Result<Vec<Unread<'a>>, UnknownMessage> {
@@ -120,16 +133,17 @@ impl<'a> History<'a> {
 
         for part in &self.0 {
             for message in part.live_messages() {
-                let is_first = message.id.as_ref().is_some_and(|id| seen.insert(id));
+                let id = message.id.as_ref().filter(|id| seen.insert(*id));
 
-                if is_first && is_found {
+                if let Some(id) = id.filter(|_| is_found) {
                     unread.push(Unread {
                         index: part.index,
                         message,
+                        id,
                     });
                 }
 
-                is_found = is_found || (is_first && message.id.as_ref() == after);
+                is_found = is_found || (id.is_some() && id == after);
             }
         }
 
@@ -175,11 +189,9 @@ mod tests {
         let after = after.map(MessageId::of);
         let unread = session.history().unread(after.as_ref()).ok()?;
 
-        let names = unread.iter().map(|unread| {
-            let id = unread.message.id.as_ref().unwrap();
-
-            format!("{} {id}", unread.index.id())
-        });
+        let names = unread
+            .iter()
+            .map(|unread| format!("{} {}", unread.index.id(), unread.id));
 
         Some(names.collect())
     }
