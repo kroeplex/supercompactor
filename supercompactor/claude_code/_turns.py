@@ -20,6 +20,7 @@ import json
 import os
 import re
 from .. import _blanking
+from .. import _json
 from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -189,26 +190,13 @@ def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
     return lines
 
 
-_HALF_CHARACTER = re.compile('[\ud800-\udfff]')
-"""Half of a character that takes two escapes, such as an emoji: what's left when
-a text is cut between them. It can be read from JSON, but not written as UTF-8."""
-
-
-def _replace_halves(entry: object) -> object:
-    """``entry`` with each half character in it as U+FFFD."""
-    text = json.dumps(entry, ensure_ascii=False)
-    return json.loads(_HALF_CHARACTER.sub('\ufffd', text))
-
-
 def parse_line(raw: str) -> dict[str, object]:
     """The JSON object in a transcript line or a session record, with U+FFFD for
     each half character, or nothing for one still being written."""
     try:
-        entry = json.loads(raw)
-    except json.JSONDecodeError:
+        entry = _json.parse(raw)
+    except ValueError:
         entry = {}
-    if '\\ud' in raw or '\\uD' in raw:
-        entry = _replace_halves(entry)
     return entry if isinstance(entry, dict) else {}
 
 

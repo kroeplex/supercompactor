@@ -117,7 +117,8 @@ this one. A cursor is opaque to readers.
   they were written, each branch keeping its own order, with ties going to the
   branch first by name. A record on several branches, as when one began as a
   copy of another, is kept as many times as one branch has it. One
-  `git cat-file --batch` reads a subject's log on every branch.
+  `git cat-file --batch` reads a subject's log on every branch. A branch whose
+  ref is broken is an error, though git only warns as it leaves it out.
 - **Commits** skip hooks and signing, since nobody is there to answer a prompt,
   and logs are added even if an excludes pattern matches them.
 
@@ -221,9 +222,15 @@ are listed last, apart, with their type, since they may be stale.
   records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
-  before the switch-on holds nothing until a person decides. Each hold runs
-  from an hour before the first stop that started it until the clear that
-  ends it. A record read from one of the session's transcripts and written
+  before the switch-on holds nothing until a person decides. A `contaminated`
+  record that can't be read, such as one from a newer version, stands, and holds
+  its session until a person clears it. One that doesn't name its session makes
+  the subject's records unreadable, as a line that isn't JSON does. To repair
+  that, commit the log without the line or the record that the error names:
+  `read --since` that commit works, while a read from before it still fails. Two
+  records list the same stop when its message is the same or, if a message can't
+  be read, its time and transcript. Each hold runs from an hour before its first stop, or from 1970 if a stop's time can't be
+  read, until the clear that ends it. A record read from one of the session's transcripts and written
   during a hold stays out of view for good: out of `snapshot` and drive's
   prompts, even after the clear. The session's transcripts are its files on
   this machine, its flag's stops' transcripts, and those its records name as
@@ -271,7 +278,11 @@ without waiting and releasing it. For each:
   latest first, with its state, its session, the times of its first and last
   stop, how many there are, when it was written, whether it holds the session,
   its holds, its history of decisions, and the session's transcripts: a reader
-  leaves out a record read from one and written during a hold. The text output notes each that stands. Neither changes the state.
+  leaves out a record read from one and written during a hold. `unreadable` says
+  that a record of the flag can't be read, so it may say more than is shown. When
+  the subject's records can't all be read, the session in `session`, and each that
+  the readable ones name, is shown as held since 1970, whether holding is on or
+  not, and a note says why. The text output notes each that stands. Neither changes the state.
 - **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
   `summarizer`, as the adapter reads it, unless the subject is driven; none,

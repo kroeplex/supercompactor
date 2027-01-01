@@ -1,3 +1,5 @@
+import json
+from supercompactor import _flagging
 from supercompactor import _snapshot
 from tests._records import make_record
 
@@ -363,3 +365,16 @@ def test_build__leaves_out_the_switch_on() -> None:
     assert snapshot is not None
     assert [topic.slug for topic in snapshot.topics] == ['notes']
     assert snapshot.skipped == 0
+
+
+def test_build__an_unreadable_flag_stands() -> None:
+    cleared = _flagging.make_record('alpha', 'local_1', 'cleared', (), 'team')
+    raw = json.loads(cleared.to_json())
+    unreadable = {**raw, 'state': 'quarantined'}
+    snapshot = _snapshot.build('alpha', [raw, unreadable])
+    assert snapshot is not None
+    assert snapshot.skipped == 0
+    (topic,) = snapshot.topics
+    assert topic.slug == cleared.topic
+    assert topic.state == 'needs_user'
+    assert 'can\'t be read' in topic.latest.text

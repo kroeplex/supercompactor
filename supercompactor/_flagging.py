@@ -14,6 +14,9 @@ when a stop in it is at or after that time and no clear covers it, or a person
 held it since its last clear. A held session's turns are summarized by no call,
 its summaries go into no later call, and ``turns`` prints none of it. Flags from
 before the switch-on are recorded and listed, and wait for a person's decision.
+
+A flag that can't be read counts as standing: while holding is on, it holds its
+session until a person clears it.
 """
 
 import asyncio
@@ -22,8 +25,10 @@ import dataclasses
 import json
 import logging
 import os
+import pydantic
 from . import _process
 from . import _record
+from . import _store
 from . import claude_code
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -64,11 +69,14 @@ def find_enforce_file() -> Path:
 
 
 def _parse_time(text: str) -> datetime | None:
+    """The time ``text`` names, in UTC, which it's in if it names no timezone;
+    None if it isn't a time."""
     try:
         time = datetime.fromisoformat(text.strip())
-    except ValueError:
-        time = None
-    return time.replace(tzinfo=time.tzinfo or UTC) if time is not None else None
+        utc = time.replace(tzinfo=time.tzinfo or UTC).astimezone(UTC)
+    except ValueError, OverflowError:
+        utc = None
+    return utc
 
 
 def find_local_enforce_from() -> datetime | None:
@@ -161,15 +169,112 @@ def record_switch_on(
     )
 
 
+UNKNOWN_TIME = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time of a flag whose own can't be read: before everything a session
+did."""
+
+
+class UnreadableFlag(_record.Record):
+    """What stands in for a ``contaminated`` record that can't be read, such as
+    one from a newer version: a flag that stands, with what can be read of it."""
+
+
+_UNKNOWN = 'unknown'
+"""What a flag or a stop holds in place of a field that can't be read."""
+
+
+def _get_text(raw: dict[str, object], key: str, default: str = _UNKNOWN) -> str:
+    value = raw.get(key)
+    return value.strip() if isinstance(value, str) and value.strip() else default
+
+
+def _read_stop(raw: object) -> _record.Evidence:
+    """A stop in a record's ``evidence``, with :data:`_UNKNOWN` for what can't be
+    read of it."""
+    try:
+        stop = _record.Evidence.model_validate(raw)
+    except pydantic.ValidationError:
+        fields = raw if isinstance(raw, dict) else {}
+        stop = _record.Evidence(
+            message=_get_text(fields, 'message'),
+            time=_get_text(fields, 'time'),
+            transcript=_get_text(fields, 'transcript'),
+            kind=_UNKNOWN,
+        )
+    return stop
+
+
+def _stand_in(raw: dict[str, object], earliest: datetime) -> UnreadableFlag:
+    """The flag that stands in for ``raw``, at ``earliest`` if its time can't be
+    read.
+
+    Raises:
+        StoreError: It doesn't name its session, so there's no telling what it
+            holds.
+    """
+    read = _record.read_legacy(raw)
+    session = _get_text(read, 'session', '')
+    if not session:
+        named = ', '.join(
+            f'{key} {_get_text(read, key)}' for key in ('subject', 'time', 'topic')
+        )
+        raise _store.StoreError(
+            f'a contaminated record doesn\'t name its session: {named}'
+        )
+    evidence = read.get('evidence')
+    return UnreadableFlag.model_construct(
+        time=_parse_time(_get_text(read, 'time')) or earliest,
+        subject=_get_text(read, 'subject'),
+        type='contaminated',
+        # FIXME: not its own reason's, since a clear is always of ``refusal``, and
+        # goes on that topic. See :func:`read_history`.
+        topic=_record.name_topic(session, _record.REFUSAL),
+        title=_TITLE,
+        text='This mark can\'t be read. It may be from a newer version of'
+        ' supercompactor. It stands until a person clears it.',
+        audience=_get_text(read, 'audience'),
+        session=session,
+        reason=_get_text(read, 'reason', _record.REFUSAL),
+        state='contaminated',
+        evidence=tuple(
+            map(_read_stop, evidence if isinstance(evidence, list | tuple) else ())
+        ),
+    )
+
+
+def _is_flag(raw: dict[str, object]) -> bool:
+    return raw.get('type') in ('contaminated', _record.LEGACY_TYPE)
+
+
+def parse_records(
+    raw_records: Iterable[dict[str, object]],
+) -> list[_record.Record | None]:
+    """Each stored record, with an :class:`UnreadableFlag` for a ``contaminated``
+    one that can't be read, and None for any other.
+
+    Raises:
+        StoreError: A ``contaminated`` record can't be read and doesn't name its
+            session.
+    """
+    records: list[_record.Record | None] = []
+    latest = UNKNOWN_TIME
+    for raw in raw_records:
+        record = _record.parse_stored(raw)
+        if _is_flag(raw):
+            record = record or _stand_in(raw, latest)
+            latest = max(latest, record.happened)
+        records.append(record)
+    return records
+
+
 def _parse_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
-    """The ``contaminated`` records, in the order they happened."""
-    parsed = (_record.parse_stored(raw) for raw in raw_records)
-    flags = [
-        record
-        for record in parsed
-        if record is not None and record.type == 'contaminated'
-    ]
-    return sorted(flags, key=lambda record: record.happened)
+    """The ``contaminated`` records, in the order they happened, as
+    :func:`parse_records` reads them."""
+    flags = parse_records(raw for raw in raw_records if _is_flag(raw))
+    return sorted(
+        (flag for flag in flags if flag is not None),
+        key=lambda record: record.happened,
+    )
 
 
 def list_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
@@ -195,33 +300,71 @@ def _find_last_clear(history: Sequence[_record.Record]) -> int:
     )
 
 
+def _is_same_stop(one: _record.Evidence, other: _record.Evidence) -> bool:
+    """Whether two records list the same stop: by its message or, if either's can't
+    be read, by its time and transcript. Without a time there's no telling, so
+    they're two."""
+    time = _parse_time(one.time)
+    return (
+        one.message == other.message
+        if _UNKNOWN not in (one.message, other.message)
+        else time is not None
+        and time == _parse_time(other.time)
+        and one.transcript == other.transcript
+    )
+
+
+def _leave_out_known(
+    stops: Iterable[_record.Evidence], known: Sequence[_record.Evidence]
+) -> list[_record.Evidence]:
+    """The stops that ``known`` doesn't list."""
+    return [
+        stop for stop in stops if not any(_is_same_stop(stop, other) for other in known)
+    ]
+
+
+def _list_uncovered(
+    history: Sequence[_record.Record], record: _record.Record
+) -> list[datetime | None]:
+    """The time of each of ``record``'s stops that the last clear in ``history``
+    doesn't cover, or None for one that can't be read."""
+    index = _find_last_clear(history)
+    cleared = history[index].evidence if index >= 0 else ()
+    return [
+        _parse_time(stop.time) for stop in _leave_out_known(record.evidence, cleared)
+    ]
+
+
 def find_clear_time(history: Sequence[_record.Record]) -> datetime | None:
     """When a person last cleared the session's flag, if one did."""
     index = _find_last_clear(history)
     return history[index].time if index >= 0 else None
 
 
+def has_unreadable(history: Sequence[_record.Record]) -> bool:
+    """Whether a record of the session's flag since its last clear can't be
+    read."""
+    return any(
+        isinstance(flag, UnreadableFlag)
+        for flag in history[_find_last_clear(history) + 1 :]
+    )
+
+
 def is_held(history: Sequence[_record.Record], enforce_from: datetime | None) -> bool:
     """Whether a session's flag holds it: holding is on, the flag stands, and a
-    stop no clear covers is from after the switch-on, or a person held it."""
+    stop no clear covers is from after the switch-on, or since the last clear, a
+    person held it or a record of it can't be read."""
     latest = history[-1] if history else None
-    index = _find_last_clear(history)
-    cleared = (
-        {refused.message for refused in history[index].evidence}
-        if index >= 0
-        else set()
-    )
-    stops = [
-        _parse_time(refused.time)
-        for refused in (latest.evidence if latest is not None else ())
-        if refused.message not in cleared
-    ]
+    stops = _list_uncovered(history, latest) if latest is not None else []
     return (
         enforce_from is not None
         and latest is not None
         and latest.state in _record.STANDING_STATES
         and (
-            any(flag.by is not None for flag in history[index + 1 :])
+            has_unreadable(history)
+            or any(
+                flag.by is not None for flag in history[_find_last_clear(history) + 1 :]
+            )
             or any(stop is None or stop >= enforce_from for stop in stops)
         )
     )
@@ -275,26 +418,15 @@ def _merge_refusals(
 ) -> list[_record.Evidence]:
     """The stops the latest record lists, then those found that it doesn't: a
     stop stays listed when its transcript goes."""
-    kept = list(latest.evidence) if latest else []
-    known = {refused.message for refused in kept}
-    return [*kept, *(refused for refused in found if refused.message not in known)]
-
-
-def _get_time_key(time: str) -> datetime:
-    return _parse_time(time) or datetime.min.replace(tzinfo=UTC)
+    kept = latest.evidence if latest else ()
+    return [*kept, *_leave_out_known(found, kept)]
 
 
 def sort_stop_times(refusals: Sequence[_record.Evidence]) -> list[str]:
-    """The stops' times, oldest first, by the time each names."""
-    return sorted((refused.time for refused in refusals), key=_get_time_key)
-
-
-def _is_covered(latest: _record.Record, refusals: Sequence[_record.Evidence]) -> bool:
-    """Whether a clear covers every stop: none is new since."""
-    cleared = {refused.message for refused in latest.evidence}
-    return latest.state == 'cleared' and all(
-        refused.message in cleared for refused in refusals
-    )
+    """The stops' times, oldest first, by the time each names, without those
+    that name none."""
+    times = [(_parse_time(refused.time), refused.time) for refused in refusals]
+    return [text for _, text in sorted((time, text) for time, text in times if time)]
 
 
 def update(
@@ -311,9 +443,10 @@ def update(
     calls = _carry_calls(latest)
     refusals = _merge_refusals(latest, [*map(_to_refused, flags.refusals)])
     state: _record.ContaminationState | None = 'contaminated' if calls else flags.state
-    unchanged = latest is not None and (
-        _is_covered(latest, refusals)
-        or (latest.state == state and tuple(refusals) == latest.evidence)
+    unchanged = (
+        latest is not None
+        and latest.state in ('cleared', state)
+        and tuple(refusals) == latest.evidence
     )
     return (
         make_record(subject, session, state, refusals, audience)
@@ -460,36 +593,23 @@ class Hold:
     end: datetime | None
 
 
-def _find_first_uncovered(
-    history: Sequence[_record.Record], record: _record.Record
-) -> datetime | None:
-    """The time of ``record``'s first stop the clears before it don't
-    cover."""
-    index = _find_last_clear(history)
-    cleared = (
-        {refused.message for refused in history[index].evidence}
-        if index >= 0
-        else set()
-    )
-    stops = [
-        stop
-        for refused in record.evidence
-        if refused.message not in cleared
-        and (stop := _parse_time(refused.time)) is not None
-    ]
-    return min(stops, default=None)
-
-
 def find_first_stop(history: Sequence[_record.Record]) -> datetime | None:
     """The time of the first stop that holds a session whose latest record is
     ``history``'s last: the first its last clear doesn't cover."""
-    return _find_first_uncovered(history[:-1], history[-1]) if history else None
+    stops = _list_uncovered(history[:-1], history[-1]) if history else []
+    return min((stop for stop in stops if stop is not None), default=None)
 
 
 def _start_hold(history: Sequence[_record.Record], record: _record.Record) -> datetime:
-    """When a hold that ``record`` starts begins: :data:`HOLD_LEAD` before its
-    first stop the clears before it don't cover, or before it, with none."""
-    return (_find_first_uncovered(history, record) or record.time) - HOLD_LEAD
+    """When a hold over ``record`` begins: :data:`HOLD_LEAD` before its first
+    stop the clears before it don't cover, or before it, with none; and at
+    :data:`UNKNOWN_TIME` if there's no telling when its first stop was."""
+    stops = _list_uncovered(history, record)
+    times = [stop for stop in stops if stop is not None]
+    unknown = len(times) < len(stops) or (
+        not stops and isinstance(record, UnreadableFlag)
+    )
+    return UNKNOWN_TIME if unknown else min(times, default=record.time) - HOLD_LEAD
 
 
 def find_holds(
@@ -500,8 +620,9 @@ def find_holds(
     start: datetime | None = None
     for index, record in enumerate(history):
         held = is_held(history[: index + 1], enforce_from)
-        if held and start is None:
-            start = _start_hold(history[:index], record)
+        if held:
+            begun = _start_hold(history[:index], record)
+            start = min(begun, start or begun)
         elif not held and start is not None:
             holds.append(Hold(start, record.time))
             start = None
@@ -517,7 +638,7 @@ def list_local_transcripts(
     try:
         found = claude_code.find_session(session, sessions_dir)
         paths = claude_code.list_transcripts(found, projects_dir)
-    except LookupError, OSError:
+    except LookupError, ValueError, OSError:
         paths = []
     return paths
 
@@ -538,6 +659,7 @@ def list_transcript_ids(
                 refused.transcript
                 for flag in read_history(raw_records, session)
                 for refused in flag.evidence
+                if refused.transcript != _UNKNOWN
             ),
             *(
                 str(source['transcript'])
@@ -546,6 +668,30 @@ def list_transcript_ids(
             ),
         }
     )
+
+
+def leave_out_nameless(
+    raw_records: Iterable[dict[str, object]],
+) -> list[dict[str, object]]:
+    """The records but those of a flag that doesn't name its session, on which
+    every function here that reads flags raises."""
+    return [
+        raw for raw in raw_records if not _is_flag(raw) or _get_text(raw, 'session', '')
+    ]
+
+
+def list_sessions(raw_records: Iterable[dict[str, object]]) -> set[str]:
+    """The sessions that the records name: a flag's, or the one that ``drive``
+    read a record from."""
+    return {
+        session
+        for raw in raw_records
+        if (
+            session := _get_text(
+                raw if _is_flag(raw) else _read_source(raw), 'session', ''
+            )
+        )
+    }
 
 
 def _is_in(raw: dict[str, object], holds: Sequence[Hold]) -> bool:
@@ -596,7 +742,7 @@ def describe(flag: _record.Record, *, legacy: bool = False) -> dict[str, object]
         'session': flag.session,
         **named,
         'state': state,
-        'count': len(times),
+        'count': len(flag.evidence),
         'first': times[0] if times else None,
         'last': times[-1] if times else None,
     }
@@ -604,9 +750,11 @@ def describe(flag: _record.Record, *, legacy: bool = False) -> dict[str, object]
 
 def _adds_stop(flag: _record.Record, history: Sequence[_record.Record]) -> bool:
     """Whether a new ``contaminated`` record lists a stop the session's records
-    before it don't."""
-    known = {refused.message for record in history for refused in record.evidence}
-    return any(refused.message not in known for refused in flag.evidence)
+    before it don't. One that's carried over is the same, even if nothing in it
+    tells which reply it was."""
+    known = [refused for record in history for refused in record.evidence]
+    unlisted = [refused for refused in flag.evidence if refused not in known]
+    return bool(_leave_out_known(unlisted, known))
 
 
 _REPORT_SECONDS = 60

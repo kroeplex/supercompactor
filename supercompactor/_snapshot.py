@@ -5,8 +5,9 @@ The latest record on a topic wins, by when what it describes happened (its
 override a newer one. A topic whose latest record is ``needs_user`` needs the
 user until a later record on it says otherwise, and one whose latest record is
 ``topic_dormant`` is parked until another arrives. A ``contaminated`` topic needs
-the user while its flag stands, and is dormant once it ends. A topic whose latest record
-is backfilled is history: it's listed apart, not as current.
+the user while its flag stands, and is dormant once it ends; one that can't be
+read stands. A topic whose latest record is backfilled is history: it's listed
+apart, not as current.
 
 A view limited to some audiences shows a topic only while its latest record is
 in one of them, so neither a record's content nor the state it set reaches a
@@ -14,6 +15,7 @@ broader view than its own.
 """
 
 import re
+from . import _flagging
 from . import _record
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -91,10 +93,14 @@ def build(
 
     Returns:
         None if no topic is shown.
+
+    Raises:
+        StoreError: A ``contaminated`` record can't be read and doesn't name its
+            session.
     """
-    parsed = [
-        _record.parse_stored(raw) for raw in raw_records if raw.get('type') != 'holding'
-    ]
+    parsed = _flagging.parse_records(
+        raw for raw in raw_records if raw.get('type') != 'holding'
+    )
     latest = _record.find_latest(record for record in parsed if record is not None)
     skipped = parsed.count(None)
     topics = tuple(

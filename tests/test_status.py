@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import dataclasses
 import fcntl
+import json
 import os
 import pytest
 import pytest_mock
@@ -282,11 +283,215 @@ async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> 
             'transcripts': ['b', 'local_1-0'],
             'holds': [],
             'history': None,
+            'unreadable': False,
         }
     ]
     assert [(entry['state'], entry['by']) for entry in flags[0]['history']] == [
         ('looks_clean', None)
     ]
+
+
+async def _append_raw(store: GitStore, line: str) -> None:
+    """Commit ``line`` to ``alpha``'s log, as another program would."""
+    await store.append([make_record()])
+    with open(store.path / 'alpha' / 'log.jsonl', 'a', encoding='utf-8') as file:
+        file.write(f'{line}\n')
+    subprocess.run(
+        ['git', '-C', store.path, 'commit', '-qam', 'Change the log'], check=True
+    )
+
+
+async def test_check_subject__an_unreadable_flag_is_held(
+    tmp_path: Path, options: _status.Options, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:00:00Z')
+    flag = _flagging.make_record('alpha', 'local_1', 'contaminated', (), 'team')
+    store = await GitStore.init(tmp_path / 'store')
+    await _append_raw(
+        store, json.dumps({**json.loads(flag.to_json()), 'state': 'quarantined'})
+    )
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert [(flag.session, flag.held) for flag in status.flags] == [('local_1', True)]
+    assert status.note is not None
+    assert 'a flag on local_1 can\'t be read' in status.note
+    assert status.last_record is not None
+
+
+@pytest.mark.parametrize('has_store', [True, False])
+async def test_check_subject__unreadable_records_hold_the_session(
+    tmp_path: Path, options: _status.Options, has_store: bool
+) -> None:
+    store = GitStore(tmp_path / 'store')
+    if has_store:
+        await GitStore.init(store.path)
+        await _append_raw(store, '{"not json')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert status.note is not None and 'records can\'t be read: ' in status.note
+    (shown,) = _status.to_json([status])
+    assert shown['flags'] == [
+        {
+            'state': 'flagged',
+            'session': 'local_1',
+            'first': None,
+            'last': None,
+            'count': 0,
+            'since': '1970-01-01T00:00:00Z',
+            'held': True,
+            'transcripts': ['local_1-0'],
+            'holds': [{'start': '1970-01-01T00:00:00Z', 'end': None}],
+            'history': [],
+            'unreadable': True,
+        }
+    ]
+
+
+def _mark(session: str, **changes: object) -> str:
+    """A mark on ``session`` as a line of a log, with ``changes``."""
+    stop = _record.Evidence(
+        message='r1', time='2026-12-01T12:01:00Z', transcript=f'{session}-old'
+    )
+    mark = _flagging.make_record('alpha', session, 'contaminated', (stop,), 'team')
+    return json.dumps({**json.loads(mark.to_json()), **changes})
+
+
+@pytest.mark.parametrize(
+    'fault',
+    [
+        pytest.param('{"not json', id='not-json'),
+        pytest.param(
+            _mark('local_9').replace('local_9"', '"'), id='mark-without-a-session'
+        ),
+    ],
+)
+async def test_check_subject__unreadable_records_hold_every_session(
+    tmp_path: Path, options: _status.Options, fault: str
+) -> None:
+    store = await GitStore.init(tmp_path / 'store')
+    source = _record.Source(transcript='t3', session='local_3')
+    await store.append([make_record(source=source)])
+    cleared = _mark('local_4', state='cleared', by='karl')
+    await _append_raw(store, '\n'.join([_mark('local_2'), cleared, fault]))
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert {flag.session: flag.transcripts for flag in status.flags} == {
+        'local_1': ('local_1-0',),
+        'local_2': ('local_2-old',),
+        'local_3': ('t3',),
+        'local_4': ('local_4-old',),
+    }
+    assert {flag.state for flag in status.flags} == {'contaminated'}
+    start = _flagging.UNKNOWN_TIME
+    for flag in status.flags:
+        assert flag.held and flag.unreadable
+        assert flag.holds == (_flagging.Hold(start, None),)
+    (count,) = [flag.count for flag in status.flags if flag.session == 'local_2']
+    assert count == 1
+
+
+@pytest.mark.parametrize('session', ['local_1', 'not/an ID'])
+async def test_check_subject__a_line_cut_within_a_character(
+    tmp_path: Path, options: _status.Options, session: str
+) -> None:
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record()])
+    with open(store.path / 'alpha' / 'log.jsonl', 'ab') as file:
+        file.write('{"text": "é'.encode()[:-1] + b'\n')
+    subprocess.run(['git', '-C', store.path, 'commit', '-qam', 'Cut'], check=True)
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    (state_dir / 'session').write_text(f'{session}\n')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert [(flag.session, flag.held) for flag in status.flags] == [(session, True)]
+    assert status.note is not None
+    assert 'line 2 of alpha/log.jsonl on main isn\'t JSON' in status.note
+
+
+@pytest.mark.parametrize('lost', [True, False])
+async def test_check_subject__a_log_git_cant_read(
+    tmp_path: Path, options: _status.Options, lost: bool
+) -> None:
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record()])
+    blob = subprocess.run(
+        ['git', '-C', store.path, 'rev-parse', 'HEAD:alpha/log.jsonl'],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    path = store.path / '.git' / 'objects' / blob[:2] / blob[2:]
+    path.unlink()
+    if not lost:
+        path.write_bytes(b'')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert [(flag.session, flag.held) for flag in status.flags] == [('local_1', True)]
+
+
+@pytest.mark.parametrize('empty', [True, False])
+@pytest.mark.parametrize(
+    'lost', ['{}', '{}^{{tree}}', '{}:alpha', '{}:alpha/log.jsonl']
+)
+async def test_check_subject__a_branch_git_cant_read(
+    tmp_path: Path, options: _status.Options, lost: str, empty: bool
+) -> None:
+    """What the other branches say is still shown."""
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record()])
+    git = ['git', '-C', str(store.path)]
+    subprocess.run([*git, 'checkout', '-q', '-b', 'other'], check=True)
+    await _append_raw(store, _mark('local_2'))
+    name = subprocess.run(
+        [*git, 'rev-parse', lost.format('main')],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    path = store.path / '.git' / 'objects' / name[:2] / name[2:]
+    path.unlink()
+    if empty:
+        path.write_bytes(b'')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert {flag.session: flag.held for flag in status.flags} == {
+        'local_1': True,
+        'local_2': True,
+    }
+
+
+async def test_check_subject__a_broken_branch(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    """git leaves such a branch out with no more than a warning."""
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record()])
+    subprocess.run(
+        ['git', '-C', str(store.path), 'checkout', '-q', '-b', 'other'], check=True
+    )
+    await _append_raw(store, _mark('local_2'))
+    (store.path / '.git' / 'refs' / 'heads' / 'main').write_text('broken')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert {flag.session: flag.held for flag in status.flags} == {
+        'local_1': True,
+        'local_2': True,
+    }
+    assert status.note is not None
+    assert 'refs/heads/main' in status.note
+
+
+async def test_check_subject__an_unreadable_flag_that_was_cleared(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    store = await GitStore.init(tmp_path / 'store')
+    unreadable = _mark('local_1', state='quarantined', time='2026-12-01T12:02:00Z')
+    cleared = _mark('local_1', state='cleared', time='2026-12-01T12:03:00Z')
+    readable = _mark('local_1', time='2026-12-01T12:04:00Z')
+    await _append_raw(store, '\n'.join([unreadable, cleared, readable]))
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert [flag.unreadable for flag in status.flags] == [False]
+    assert 'can\'t be read' not in (status.note or '')
 
 
 async def test_check_subject__open_step(
