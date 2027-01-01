@@ -453,6 +453,18 @@ mod tests {
     }
 
     #[test]
+    fn stops_by_turn_gives_a_line_that_cant_be_read_in_its_own_turn() {
+        let start = testing::prompt("m1", 1);
+        let name = format!("t1 t1:{}", start.len() + 1);
+        let session = Session::new(&[&[start, broken(), testing::prompt("m2", 1)]]);
+
+        assert_eq!(
+            turns(&session, 9),
+            [(vec![name], true), (Vec::new(), false)]
+        );
+    }
+
+    #[test]
     fn stops_by_turn_starts_one_with_a_reply_only_before_the_first_prompt() {
         let summary = r#"{"type": "summary", "uuid": "m0"}"#.to_owned();
         let call = testing::call("m1", "1", "Read", "");

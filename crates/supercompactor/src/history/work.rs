@@ -1,7 +1,8 @@
 //! What a session's latest turn left open: the step it means to carry on with, unless it
 //! wrapped up, and the background tasks and scheduled prompts that will wake it. Unlike the
-//! rest, this takes in what a rewind undid, as a task started there goes on all the same. So
-//! does the list of steps, though nothing here tells whether the app keeps that.
+//! rest, this takes in what a rewind undid, as a task started there goes on all the same. The
+//! step comes from there too, though nothing here tells whether the app keeps its list through
+//! a rewind.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

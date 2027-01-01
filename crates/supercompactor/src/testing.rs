@@ -18,6 +18,9 @@ use crate::line::Line;
 use crate::line::Lines;
 use crate::projects::Transcript;
 
+/// Ends a transcript in the middle of a line.
+pub const CUT: &str = "<cut>";
+
 /// What `read` gives for the entry that `json`, on one line, is.
 pub fn with_entry<T>(json: &str, read: impl FnOnce(&Entry<'_>) -> T) -> T {
     let mut lines = Lines::new(json.as_bytes(), 0);
@@ -102,9 +105,6 @@ pub fn last_reply(id: &str, day: u32) -> String {
 pub fn stopped_reply(id: &str, day: u32) -> String {
     message("assistant", id, day, r#""stop_reason": "refusal""#)
 }
-
-/// Ends a transcript in the middle of a line.
-pub const CUT: &str = "<cut>";
 
 /// A session with these transcripts, whose IDs are `t1`, `t2` and so on. Each of its
 /// subagents' has the ID of its transcript, a hyphen and its number.
