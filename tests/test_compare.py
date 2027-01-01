@@ -10,6 +10,9 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from supercompactor import GitStore
+from supercompactor import _flagging
+from supercompactor import _record
+from tests import _copies
 from tests import _differences
 from tests import _digesting_model
 from tests import compare
@@ -19,6 +22,8 @@ from tests._claude_code import write_history
 from tests._records import make_record
 
 _SECRET = 'the launch is on Tuesday'
+
+_STOPPED = '2026-12-01T12:00:00Z'
 
 
 @pytest.mark.parametrize(
@@ -75,7 +80,9 @@ async def _make_arguments(tmp_path: Path, store_dir: Path) -> list[str]:
     ]
     sessions_dir, projects_dir, _, _ = write_history(tmp_path, entries)
     store = await GitStore.init(store_dir)
-    await store.append([make_record(), make_record(subject='beta')])
+    stop = _record.Evidence(message='a0', time=_STOPPED, transcript='t1')
+    mark = _flagging.make_record('alpha', 'local_1', 'contaminated', [stop], 'team')
+    await store.append([make_record(), make_record(subject='beta'), mark])
     for name in ('alpha', 'beta'):
         state = tmp_path / 'states' / name
         state.mkdir(parents=True)
@@ -114,13 +121,17 @@ async def test_main__finds_a_version_the_same_as_itself(
     tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     arguments = await _make_arguments(tmp_path, store_dir)
-    before = compare.list_files(tmp_path)
+    before = _copies.list_files(tmp_path)
     assert compare.main([_CURRENT, _CURRENT, *arguments]) == 0
-    assert compare.list_files(tmp_path) == before
+    assert _copies.list_files(tmp_path) == before
     report = capsys.readouterr().out
     assert 'DIFFERS' not in report
-    for command in ('status', 'claude-code turns (beta)', 'flag scan'):
+    for command in ('status', 'claude-code turns (beta)', 'append', 'flag scan'):
         assert f'same    {command}: ' in report
+    for command in ('clear', 'hold'):
+        assert re.search(
+            f'same    contamination {command}: .* bytes, 1 marks\n', report
+        )
     assert re.search(
         'same    claude-code drive: .* bytes, 2 windows answered\n', report
     )
@@ -148,6 +159,53 @@ async def test_main__says_where_a_version_differs(
 
 
 @pytest.mark.timeout(60)
+async def test_main__names_a_new_field_without_calling_it_a_difference(
+    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    altered = _make_altered(
+        tmp_path,
+        'from supercompactor import _status\n'
+        'to_json = _status.mark_to_json\n'
+        '_status.mark_to_json = lambda *args, **kwargs: (\n'
+        '    to_json(*args, **kwargs) | {"digest": "1f"}\n'
+        ')',
+    )
+    only = '--only=^contamination list --json$'
+    assert compare.main([_CURRENT, altered, *arguments, only]) == 0
+    assert re.search(
+        'same    contamination list --json: .*, with new fields: digest\n',
+        capsys.readouterr().out,
+    )
+    assert compare.main([altered, _CURRENT, *arguments, only]) == 1
+    assert '$[0].digest is missing' in capsys.readouterr().out
+
+
+@pytest.mark.timeout(60)
+async def test_main__says_where_a_decision_or_a_record_differs(
+    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    altered = _make_altered(
+        tmp_path,
+        'from supercompactor import GitStore, _flagging\n'
+        'append, make_record = GitStore.append, _flagging.make_record\n'
+        'GitStore.append = lambda self, records: append(\n'
+        '    self, [x.model_copy(update={"title": "T"}) for x in records]\n'
+        ')\n'
+        '_flagging.make_record = lambda subject, session, state, *args, **kwargs: (\n'
+        '    make_record(subject, session, "looks_clean", *args, **kwargs)\n'
+        ')',
+    )
+    only = '--only=^(append|contamination clear)$'
+    assert compare.main([_CURRENT, altered, *arguments, only]) == 1
+    report = capsys.readouterr().out
+    assert 'records of alpha: line 1: $.title; line 2: $.title\n' in report
+    for reader in ('old', 'new'):
+        assert f'the marks as {reader} reads them: $[0].state\n' in report
+
+
+@pytest.mark.timeout(60)
 async def test_main__leaves_what_a_link_leads_to_alone(
     tmp_path: Path, store_dir: Path
 ) -> None:
@@ -157,9 +215,9 @@ async def test_main__leaves_what_a_link_leads_to_alone(
     for path in (store_dir, tmp_path / 'states' / 'alpha'):
         path.rename(real / path.name)
         path.symlink_to(real / path.name)
-    before = compare.list_files(real)
+    before = _copies.list_files(real)
     assert compare.main([_CURRENT, _CURRENT, *arguments, '--only=scan|drive']) == 0
-    assert compare.list_files(real) == before
+    assert _copies.list_files(real) == before
 
 
 async def test_main__refuses_a_store_that_is_part_of_another_repo(
@@ -208,12 +266,13 @@ async def test_main__says_when_only_the_second_try_matched(
 
 
 def test_Bench__normalize__keeps_a_time_s_format(tmp_path: Path) -> None:
-    inputs = compare.Inputs(tmp_path, tmp_path, tmp_path, tmp_path, ())
+    inputs = _copies.Inputs(tmp_path, tmp_path, tmp_path, tmp_path, ())
     started = datetime(2027, 1, 1, 7, 30, tzinfo=UTC)
     bench = compare.Bench(inputs, tmp_path, 1, started=started)
     assert bench.normalize(
         b'2027-01-01T07:30:00Z 2027-01-01T07:31:02.345+00:00 2027-01-01T07:29:59Z'
     ) == (b'0000-00-00T00:00:00Z 0000-00-00T00:00:00.000+00:00 2027-01-01T07:29:59Z')
+    assert bench.normalize(b'2027-99-01T07:30:00Z') == b'2027-99-01T07:30:00Z'
 
 
 @pytest.mark.timeout(60)

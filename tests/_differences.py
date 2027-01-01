@@ -21,22 +21,26 @@ def _describe(old: object, new: object, show: bool) -> str:
     return f': {repr(old)[:_SHOWN_CHARS]} -> {repr(new)[:_SHOWN_CHARS]}' if show else ''
 
 
-def _walk(old: Json, new: Json, place: str, show: bool) -> Iterator[str]:
+def _walk(
+    old: Json, new: Json, place: str, show: bool, added: set[str] | None
+) -> Iterator[str]:
     """Each place where two JSON values part."""
     if isinstance(old, dict) and isinstance(new, dict):
         for key in {**old, **new}:
             inner = f'{place}{_show_key(key)}'
             if key not in new:
                 yield f'{inner} is missing{_describe(old[key], None, show)}'
-            elif key not in old:
+            elif key in old:
+                yield from _walk(old[key], new[key], inner, show, added)
+            elif added is None:
                 yield f'{inner} is new{_describe(None, new[key], show)}'
             else:
-                yield from _walk(old[key], new[key], inner, show)
+                added.add(_show_key(key).removeprefix('.'))
     elif isinstance(old, list) and isinstance(new, list):
         if len(old) != len(new):
             yield f'{place} has {len(new)} items, not {len(old)}'
         for i, (old_item, new_item) in enumerate(zip(old, new)):
-            yield from _walk(old_item, new_item, f'{place}[{i}]', show)
+            yield from _walk(old_item, new_item, f'{place}[{i}]', show, added)
     elif old != new or isinstance(old, bool) != isinstance(new, bool):
         yield f'{place}{_describe(old, new, show)}'
 
@@ -50,7 +54,9 @@ def parse(text: str) -> Json | ValueError:
     return value
 
 
-def _compare_lines(old: str, new: str, show: bool) -> Iterator[str]:
+def _compare_lines(
+    old: str, new: str, show: bool, added: set[str] | None
+) -> Iterator[str]:
     """Each line where two texts part, by its fields if both are JSON there."""
     old_lines, new_lines = old.splitlines(), new.splitlines()
     if len(old_lines) != len(new_lines):
@@ -59,23 +65,29 @@ def _compare_lines(old: str, new: str, show: bool) -> Iterator[str]:
         if old_line != new_line:
             old_value, new_value = parse(old_line), parse(new_line)
             if isinstance(old_value, dict) and isinstance(new_value, dict):
-                yield from _walk(old_value, new_value, f'line {i}: $', show)
+                yield from _walk(old_value, new_value, f'line {i}: $', show, added)
             else:
                 yield f'line {i}{_describe(old_line, new_line, show)}'
 
 
-def find_differences(old: bytes, new: bytes, show: bool = False) -> list[str]:
-    """Where two outputs part, quoting neither unless ``show``."""
+def find_differences(
+    old: bytes, new: bytes, show: bool = False, added: set[str] | None = None
+) -> list[str]:
+    """Where two outputs part, quoting neither unless ``show``.
+
+    With ``added``, a field that only the new output has isn't a difference, and its
+    name goes in there.
+    """
     places: list[str] = []
     if old != new:
         old_text, new_text = (text.decode('utf-8', 'replace') for text in (old, new))
         old_value, new_value = parse(old_text), parse(new_text)
         if isinstance(old_value, ValueError) or isinstance(new_value, ValueError):
-            places = list(_compare_lines(old_text, new_text, show))
+            places = list(_compare_lines(old_text, new_text, show, added))
             if not places and not _is_json_lines(old_text):
                 places = ['the line endings']
         else:
-            places = list(_walk(old_value, new_value, '$', show))
+            places = list(_walk(old_value, new_value, '$', show, added))
     return places
 
 

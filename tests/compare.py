@@ -15,7 +15,9 @@ that holds a digest of its prompt. So the two stores match only if all the promp
 
 **The report is safe to share.** It says which command, subject and place differ, such
 as ``$[0].topics[2].state`` or ``line 14``, and quotes nothing unless asked to with
-``--show``. JSON is compared by value, so its spacing and its keys' order don't count.
+``--show``. JSON is compared by value, so its spacing and its keys' order don't count. A
+field that only ``NEW`` prints is no difference, as a consumer has to ignore what it
+doesn't know, but the report names it.
 
 It exits 0 if everything matched, and 1 if anything didn't.
 """
@@ -28,7 +30,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from collections.abc import Collection
 from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -45,6 +47,12 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from tests._copies import Inputs
+from tests._copies import Subject
+from tests._copies import copy_files
+from tests._copies import copy_inputs
+from tests._copies import list_files
+from tests._copies import run_git
 from tests._differences import Json
 from tests._differences import find_differences
 from tests._differences import parse
@@ -57,6 +65,35 @@ _STAND_IN = Path(__file__).with_name('_digesting_model.py')
 
 _PUBLIC_OUTPUTS = frozenset({'exit status', 'caught up in time'})
 """Outputs that hold nothing private, so a report can always quote them."""
+
+_APPENDED: tuple[dict[str, Json], ...] = (
+    {
+        'time': '2026-12-01T12:00:00+05:30',
+        'type': 'summary',
+        'topic': 'compared',
+        'title': 'Compare',
+        'text': 'Café 🚀',
+        'audience': 'team',
+        'links': ['https://example.com/1'],
+    },
+    {
+        'type': 'needs_user',
+        'topic': 'compared',
+        'title': 'Compare',
+        'text': 'Which one?',
+        'audience': 'team',
+        'action': 'Say which one.',
+        'blocking': False,
+    },
+)
+"""The records for ``append``, one of them without a time."""
+
+_PERSON = 'compare'
+"""Who clears and holds marks."""
+
+_DECIDED = ('subject', 'session', 'reason', 'state', 'held')
+"""What has to be the same of a mark once somebody has decided on it. The stops that a
+clear lists aren't, as ``NEW`` can know of more."""
 
 _MAX_PLACES = 5
 """How many places a report names for each output that differs."""
@@ -81,42 +118,11 @@ _IDLE_SHARE = 0.1
 _STOP_SECONDS = 30
 """How long ``drive`` can take to stop."""
 
-_COPY_TRIES = 10
-
 
 @dataclass(frozen=True)
 class Version:
     name: str
     command: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class Subject:
-    """A subject with a session, and the copies of its transcripts."""
-
-    name: str
-    session: str
-    transcripts: tuple[Path, ...]
-    """The current one last."""
-
-
-@dataclass(frozen=True)
-class Inputs:
-    """The copies that both versions read."""
-
-    store: Path
-    states: Path
-    sessions: Path
-    projects: Path
-    subjects: tuple[Subject, ...]
-
-    @property
-    def where(self) -> tuple[str, ...]:
-        """The options that point a ``claude-code`` command at the copies."""
-        return (
-            f'--sessions-dir={self.sessions}',
-            f'--projects-dir={self.projects}',
-        )
 
 
 @dataclass
@@ -156,15 +162,19 @@ class Case:
 # ------------------------------------------------------------------ Differences
 
 
-def _compare(old: Outcome, new: Outcome, show: bool) -> list[str]:
-    """Each output that differs, with the places."""
+def _compare(old: Outcome, new: Outcome, show: bool, added: set[str]) -> list[str]:
+    """Each output that differs, with the places. The fields that only the new version
+    prints go in ``added``."""
     lines = []
     for name in sorted(old.outputs.keys() | new.outputs.keys()):
         if name not in old.outputs or name not in new.outputs:
             places = ['only one version has it']
         else:
             places = find_differences(
-                old.outputs[name], new.outputs[name], show or name in _PUBLIC_OUTPUTS
+                old.outputs[name],
+                new.outputs[name],
+                show or name in _PUBLIC_OUTPUTS,
+                added if name == 'stdout' else None,
             )
         if places:
             more = len(places) - _MAX_PLACES
@@ -173,162 +183,6 @@ def _compare(old: Outcome, new: Outcome, show: bool) -> list[str]:
                 + (f'; and {more} more' if more > 0 else '')
             )
     return lines
-
-
-# ----------------------------------------------------------------------- Copies
-
-
-def _run_git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ['git', '-C', str(repo), *args],
-        capture_output=True,
-        check=True,
-        encoding='utf-8',
-        env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'},
-    ).stdout
-
-
-def _copy(source: Path, target: Path) -> None:
-    """Copy a file or directory with its times, sharing its blocks with the original
-    where the file system can, so that gigabytes of transcripts cost nothing.
-
-    Links are followed, so that nothing in the copy leads back to the original.
-    """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    command = (
-        ['/bin/cp', '-cRLp']
-        if sys.platform == 'darwin'
-        else ['cp', '-RLp', '--reflink=auto']
-    )
-    subprocess.run([*command, str(source), str(target)], check=True)
-
-
-def _check_apart(store: Path) -> None:
-    """Check that git, run in a copied store, would write only inside it, which isn't
-    so for a worktree of another repo."""
-    places = _run_git(
-        store,
-        'rev-parse',
-        '--path-format=absolute',
-        '--git-dir',
-        '--git-common-dir',
-        '--show-toplevel',
-    ).splitlines()
-    if not all(Path(place).resolve().is_relative_to(store) for place in places):
-        raise SystemExit('compare: the store shares its git directory with another')
-
-
-def _copy_store(source: Path, target: Path) -> None:
-    """Copy a store that may be in use: again, if an append was under way."""
-    for _ in range(_COPY_TRIES):
-        refs = _run_git(source, 'for-each-ref')
-        with contextlib.suppress(subprocess.CalledProcessError):
-            _copy(source, target)
-            _check_apart(target)
-            if (
-                _run_git(target, 'for-each-ref') == refs
-                and not _run_git(target, 'status', '--porcelain')
-                and not (target / '.git' / 'index.lock').exists()
-            ):
-                break
-        shutil.rmtree(target, ignore_errors=True)
-        time.sleep(0.5)
-    else:
-        raise SystemExit(f'compare: {source} kept changing while it was copied')
-
-
-def _list_sessions_dirs() -> list[Path]:
-    base = (
-        Path.home() / 'Library' / 'Application Support'
-        if sys.platform == 'darwin'
-        else Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
-    )
-    return sorted(base.glob('Claude*/claude-code-sessions'))
-
-
-def _get_activity(record: dict[str, Json]) -> float:
-    value = record.get('lastActivityAt')
-    return value if isinstance(value, int | float) else 0
-
-
-def _copy_records(
-    session: str, sessions_dirs: Sequence[Path], target: Path
-) -> list[str]:
-    """Copy a session's record in each profile that has one, and return the IDs of its
-    transcripts, the current one last."""
-    newest: dict[str, Json] = {}
-    for i, sessions_dir in enumerate(sessions_dirs):
-        for path in sessions_dir.glob(f'*/*/{session}.json'):
-            account, organization = path.parts[-3:-1]
-            copy = target / f'{i}-{account}' / organization / path.name
-            _copy(path, copy)
-            record = json.loads(copy.read_bytes())
-            if _get_activity(record) >= _get_activity(newest):
-                newest = record
-    prior = newest.get('priorCliSessionIds')
-    names = [*(prior if isinstance(prior, list) else []), newest.get('cliSessionId')]
-    return [name for name in names if isinstance(name, str)]
-
-
-def _copy_transcripts(
-    names: Sequence[str], projects: Path, target: Path
-) -> tuple[Path, ...]:
-    """Copy the transcripts with these IDs that still exist, with their subagents'."""
-    copies = []
-    for path in (path for name in names for path in projects.glob(f'*/{name}.jsonl')):
-        copy = target / path.parent.name / path.name
-        if not copy.exists():
-            _copy(path, copy)
-            subagents = path.with_suffix('') / 'subagents'
-            if subagents.is_dir():
-                _copy(subagents, copy.with_suffix('') / 'subagents')
-        copies.append(copy)
-    return tuple(copies)
-
-
-def copy_inputs(args: argparse.Namespace, root: Path) -> Inputs:
-    """Copy everything that the chosen subjects need.
-
-    A subject whose session or transcript is gone stays in, since how that's reported
-    counts too, but gets no case of its own.
-    """
-    _copy_store(args.store, root / 'store')
-    (root / 'states').mkdir()
-    for name in ('sessions', 'projects'):
-        (root / name).mkdir()
-    subjects = []
-    for path in sorted(args.states.glob('*/session')):
-        name = path.parent.name
-        if not args.subject or name in args.subject:
-            _copy(path.parent, root / 'states' / name)
-            session = path.read_text(encoding='utf-8').strip()
-            names = _copy_records(
-                session,
-                [args.sessions_dir] if args.sessions_dir else _list_sessions_dirs(),
-                root / 'sessions',
-            )
-            transcripts = _copy_transcripts(names, args.projects_dir, root / 'projects')
-            if transcripts:
-                subjects.append(Subject(name, session, transcripts))
-    if not subjects:
-        raise SystemExit('compare: none of these subjects has a transcript')
-    return Inputs(
-        store=root / 'store',
-        states=root / 'states',
-        sessions=root / 'sessions',
-        projects=root / 'projects',
-        subjects=tuple(subjects),
-    )
-
-
-def list_files(*directories: Path) -> set[tuple[str, int, int]]:
-    """Each file, with its size and time, to see whether any has changed."""
-    return {
-        (str(path), path.stat().st_size, path.stat().st_mtime_ns)
-        for directory in directories
-        for path in directory.rglob('*')
-        if path.is_file()
-    }
 
 
 # ---------------------------------------------------------------------- Running
@@ -407,6 +261,7 @@ class Bench:
     inputs: Inputs
     root: Path
     timeout: float
+    versions: tuple[Version, ...] = ()
     botwatch: str | None = None
     started: datetime = field(default_factory=lambda: datetime.now(UTC))
     running: set[int] = field(default_factory=set)
@@ -442,7 +297,12 @@ class Bench:
         return Path(tempfile.mkdtemp(prefix=f'{version.name}-', dir=self.root))
 
     def _hide_now(self, match: re.Match[str]) -> str:
-        is_new = datetime.fromisoformat(match[0]) >= self.started.replace(microsecond=0)
+        try:
+            stamp = datetime.fromisoformat(match[0])
+        except ValueError:
+            # It only looks like a time, as in a session about parsing them.
+            stamp = datetime.min.replace(tzinfo=UTC)
+        is_new = stamp >= self.started.replace(microsecond=0)
         return re.sub(r'\d', '0', match[0]) if is_new else match[0]
 
     def normalize(self, output: bytes, home: Path | None = None) -> bytes:
@@ -512,7 +372,7 @@ class Bench:
                 if '.git' not in path.parts
             ]
             outcome.outputs['files'] = '\n'.join(sorted(map(str, files))).encode()
-            outcome.outputs['branch'] = _run_git(store, 'symbolic-ref', 'HEAD').encode()
+            outcome.outputs['branch'] = run_git(store, 'symbolic-ref', 'HEAD').encode()
         return outcome
 
     def _add_appended(
@@ -520,7 +380,7 @@ class Bench:
     ) -> None:
         """Add the records a store got since a commit, by subject, and how its commits
         and its asks name them. Which commit a record went in is a matter of timing."""
-        patch = _run_git(store, 'diff', '--unified=0', base, 'HEAD')
+        patch = run_git(store, 'diff', '--unified=0', base, 'HEAD')
         records: dict[str, list[str]] = {}
         subject = ''
         for line in patch.splitlines():
@@ -537,34 +397,106 @@ class Bench:
             ('commits', [f'{base}..HEAD']),
             ('asks', ['--glob=refs/needs/*', f'--since={self.started.isoformat()}']),
         ):
-            titles = _run_git(store, 'log', '--format=%s', *log).replace('\n', '; ')
+            titles = run_git(store, 'log', '--format=%s', *log).replace('\n', '; ')
             named = sorted(filter(None, titles.split('; ')))
             outcome.outputs[f'{prefix}{name}'] = '\n'.join(named).encode()
+
+    def _write(
+        self,
+        outcome: Outcome,
+        version: Version,
+        store: Path,
+        *args: str,
+        prefix: str = '',
+        stdin: bytes = b'',
+    ) -> None:
+        """Run a command that adds to a store of the version's own, and prints the
+        store's new commit."""
+        home = store.parent
+        args = (*args, f'--store={store}')
+        self.run(outcome, version, *args, prefix=prefix, home=home, stdin=stdin)
+        head = run_git(store, 'rev-parse', 'HEAD').strip().encode()
+        printed = f'{prefix}stdout'
+        outcome.outputs[printed] = outcome.outputs[printed].replace(head, b'$HEAD')
+
+    def _copy_own_store(self, version: Version) -> Path:
+        store = self.make_home(version) / 'store'
+        copy_files(self.inputs.store, store)
+        return store
+
+    def append(self, version: Version) -> Outcome:
+        """Add two records at once."""
+        outcome = Outcome()
+        store = self._copy_own_store(version)
+        base = run_git(store, 'rev-parse', 'HEAD').strip()
+        subject = f'--subject={self.inputs.subjects[0].name}'
+        lines = '\n'.join(map(json.dumps, _APPENDED)).encode()
+        self._write(outcome, version, store, 'append', subject, stdin=lines)
+        self._add_appended(outcome, store, base)
+        return outcome
 
     def scan(self, name: str, version: Version) -> Outcome:
         """Record every subject's mark, by the command's current name or its earlier
         one."""
         outcome = Outcome()
-        home = self.make_home(version)
-        store = home / 'store'
-        _copy(self.inputs.store, store)
+        store = self._copy_own_store(version)
         for subject in self.inputs.subjects:
-            base = _run_git(store, 'rev-parse', 'HEAD').strip()
+            base = run_git(store, 'rev-parse', 'HEAD').strip()
             prefix = f'{subject.name}: '
-            self.run(
+            self._write(
                 outcome,
                 version,
-                *(name, 'scan', f'--store={store}'),
+                store,
+                *(name, 'scan'),
                 f'--subject={subject.name}',
                 f'--session={subject.session}',
                 *self.inputs.where,
                 prefix=prefix,
-                home=home,
             )
-            head = _run_git(store, 'rev-parse', 'HEAD').strip().encode()
-            printed = f'{prefix}stdout'
-            outcome.outputs[printed] = outcome.outputs[printed].replace(head, b'$HEAD')
             self._add_appended(outcome, store, base, prefix)
+        return outcome
+
+    def _list_marks(self, version: Version, store: Path) -> list[dict[str, Json]]:
+        outcome = Outcome()
+        self.run(
+            outcome, version, 'contamination', 'list', '--json', f'--store={store}'
+        )
+        marks = parse(outcome.outputs['stdout'].decode('utf-8', 'replace'))
+        return [
+            mark
+            for mark in (marks if isinstance(marks, list) else [])
+            if isinstance(mark, dict)
+        ]
+
+    def decide(self, name: str, version: Version) -> Outcome:
+        """Clear or hold every mark that stands, as a person, and say what each version
+        then makes of the store: both read what either wrote."""
+        outcome = Outcome()
+        store = self._copy_own_store(version)
+        decided = 0
+        for mark in self._list_marks(version, store):
+            if mark['state'] != 'cleared':
+                decided += 1
+                self._write(
+                    outcome,
+                    version,
+                    store,
+                    *('contamination', name, f'--by={_PERSON}'),
+                    *(
+                        f'--{key}={mark[key]}'
+                        for key in ('subject', 'session', 'since')
+                    ),
+                    prefix=f'mark {decided}: ',
+                )
+        for reader in self.versions:
+            marks = [
+                {key: mark.get(key) for key in _DECIDED}
+                for mark in self._list_marks(reader, store)
+            ]
+            outcome.outputs[f'the marks as {reader.name} reads them'] = json.dumps(
+                marks
+            ).encode()
+        outcome.notes.append(f'{decided} marks')
         return outcome
 
     def _rewind(self, states: Path) -> dict[str, int]:
@@ -610,10 +542,10 @@ class Bench:
         outcome = Outcome()
         home = self.make_home(version)
         store, states, answers = home / 'store', home / 'states', home / 'answers'
-        _copy(self.inputs.store, store)
-        _copy(self.inputs.states, states)
+        copy_files(self.inputs.store, store)
+        copy_files(self.inputs.states, states)
         logged = self._rewind(states)
-        base = _run_git(store, 'rev-parse', 'HEAD').strip()
+        base = run_git(store, 'rev-parse', 'HEAD').strip()
         stand_in = [sys.executable, '-I', str(_STAND_IN), str(answers)]
         process = self.start(
             [
@@ -682,7 +614,7 @@ def _add_notes(outcome: Outcome) -> None:
 def _list_store_cases(bench: Bench) -> Iterator[Case]:
     store = f'--store={bench.inputs.store}'
     states = f'--states={bench.inputs.states}'
-    middle = _run_git(bench.inputs.store, 'rev-list', '--max-count=200', 'HEAD').split()
+    middle = run_git(bench.inputs.store, 'rev-list', '--max-count=200', 'HEAD').split()
     for args in (
         ('status', store, states),
         ('status', '--json', '--all', store, states),
@@ -742,8 +674,11 @@ def list_cases(bench: Bench) -> Iterator[Case]:
     for subject in bench.inputs.subjects:
         yield from _list_subject_cases(bench, subject)
     yield Case('init', bench.init)
+    yield Case('append', bench.append)
     for name in ('contamination', 'flag'):
         yield Case(f'{name} scan', functools.partial(bench.scan, name))
+    for name in ('clear', 'hold'):
+        yield Case(f'contamination {name}', functools.partial(bench.decide, name))
     yield Case('claude-code drive', bench.drive)
 
 
@@ -758,9 +693,15 @@ class Report:
     counts: collections.Counter[str] = field(default_factory=collections.Counter)
 
     def add(
-        self, case: Case, old: Outcome, new: Outcome, tries: Sequence[Sequence[str]]
+        self,
+        case: Case,
+        old: Outcome,
+        new: Outcome,
+        tries: Sequence[Sequence[str]],
+        added: Collection[str],
     ) -> None:
-        """Print what one or two tries of a case found to differ."""
+        """Print what one or two tries of a case found to differ, and the fields that
+        are new."""
         totals = self.costs.setdefault(case.command, (Outcome(), Outcome()))
         for total, outcome in zip(totals, (old, new)):
             total.seconds += outcome.seconds
@@ -773,6 +714,8 @@ class Report:
         where = f' ({case.subject})' if case.subject else ''
         size = sum(map(len, old.outputs.values()))
         notes = [f'{size:,} bytes', *old.notes]
+        if added:
+            notes.append(f'with new fields: {' '.join(sorted(added))}')
         if len(tries) > 1 and not tries[-1]:
             notes.append('same on the second try')
         print(f'{verdict} {case.command}{where}: {', '.join(notes)}')
@@ -807,9 +750,7 @@ def _stopping(bench: Bench) -> Iterator[None]:
         bench.stop()
 
 
-def compare(
-    bench: Bench, versions: Sequence[Version], only: re.Pattern[str], show: bool
-) -> bool:
+def compare(bench: Bench, only: re.Pattern[str], show: bool) -> bool:
     """Run every case that ``only`` matches with both versions. Returns whether
     everything matched.
 
@@ -818,14 +759,15 @@ def compare(
     """
     report = Report()
     before = list_files(bench.inputs.store, bench.inputs.states)
-    with ThreadPoolExecutor(len(versions)) as pool, _stopping(bench):
+    with ThreadPoolExecutor(len(bench.versions)) as pool, _stopping(bench):
         for case in list_cases(bench):
             if only.search(case.command):
                 tries: list[list[str]] = []
+                added: set[str] = set()
                 while len(tries) < 2 and (not tries or tries[-1]):
-                    old, new = pool.map(case.perform, versions)
-                    tries.append(_compare(old, new, show))
-                report.add(case, old, new, tries)
+                    old, new = pool.map(case.perform, bench.versions)
+                    tries.append(_compare(old, new, show, added))
+                report.add(case, old, new, tries, added)
     changed = before ^ list_files(bench.inputs.store, bench.inputs.states)
     if changed:
         print(f'DIFFERS a command that only reads changed {len(changed)} files')
@@ -877,6 +819,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
 def main(argv: Sequence[str], environment: Mapping[str, str] = os.environ) -> int:
     """Run the comparison. Returns the exit status."""
     args = _parse_args(argv)
+    versions = (Version('old', tuple(args.old)), Version('new', tuple(args.new)))
     with tempfile.TemporaryDirectory(
         prefix='compare-', dir=environment.get('TMPDIR')
     ) as name:
@@ -884,8 +827,7 @@ def main(argv: Sequence[str], environment: Mapping[str, str] = os.environ) -> in
         (root / 'inputs').mkdir()
         inputs = copy_inputs(args, root / 'inputs')
         matched = compare(
-            Bench(inputs, root, args.timeout, args.botwatch),
-            (Version('old', tuple(args.old)), Version('new', tuple(args.new))),
+            Bench(inputs, root, args.timeout, versions, args.botwatch),
             args.only,
             args.show,
         )
