@@ -864,6 +864,40 @@ fn an_unreadable_mark_holds() {
     }
 }
 
+/// Two stops that don't say which message they are of are two, so a clear of one leaves the
+/// other holding the session.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn a_stop_without_a_message_is_its_own() {
+    Harness::test(|harness| {
+        harness.set_env(HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        let stopped = |clock: &str| {
+            let stop = serde_json::json!({"time": session::at(clock), "transcript": "t1"});
+
+            mark(clock, &serde_json::json!({"evidence": [stop]}))
+        };
+        let cleared = serde_json::json!({
+            "state": "cleared",
+            "by": "Sam",
+            "evidence": [{"message": "unknown", "time": session::at("12:00"), "transcript": "t1"}],
+        });
+        store.commit_log(
+            "alpha",
+            &record::lines(&[stopped("12:00"), mark("13:00", &cleared), stopped("15:00")]),
+        );
+
+        assert_eq!(
+            list(&store)[0]["holds"],
+            serde_json::json!([
+                {"start": "2026-12-01T11:00:00Z", "end": "2026-12-01T13:00:00Z"},
+                {"start": "2026-12-01T14:00:00Z", "end": null},
+            ])
+        );
+    });
+}
+
 /// A mark can have fields from a newer version, which are kept.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
