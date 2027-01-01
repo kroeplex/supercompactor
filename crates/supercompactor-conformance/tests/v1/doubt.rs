@@ -161,6 +161,7 @@ fn session_is_held_over_a_line_that_could_be_a_stop() {
             // What came before the clear stays unread.
             assert!(!computer.turns().text().contains(SECRET), "{case}");
             assert!(!computer.store.shows("work"), "{case}");
+            computer.readable(&["local_1"]).assert_code(4);
         });
     }
 }
@@ -207,10 +208,17 @@ fn session_is_held_over_a_line_from_about_when_holding_was_switched_on() {
 
             computer.write(&format!("{}{BROKEN}{last}", record::lines(earlier)));
 
-            assert_eq!(computer.is_held(), is_held, "{switched_on}");
+            let assert_judged = || {
+                assert_eq!(computer.is_held(), is_held, "{switched_on}");
+                computer
+                    .readable(&["local_1"])
+                    .assert_code(if is_held { 3 } else { 0 });
+            };
+
+            assert_judged();
             assert!(computer.store.has_change("local_1"));
             assert_eq!(computer.store.is_held(), is_held, "{switched_on}");
-            assert_eq!(computer.is_held(), is_held, "{switched_on}");
+            assert_judged();
         });
     }
 }
@@ -438,6 +446,11 @@ fn every_session_is_held_over_a_log_that_cant_be_read() {
 
                     turns.assert_code(1);
                     assert_eq!(turns.text(), "", "{case}");
+
+                    let readable = computer.readable(&[session, "--json"]);
+
+                    readable.assert_code(1);
+                    assert!(readable.json()[0]["readable"].is_null(), "{case}");
                 }
 
                 for command in [

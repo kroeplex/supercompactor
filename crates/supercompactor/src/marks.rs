@@ -324,6 +324,16 @@ fn state(entries: &[Entry<'_>]) -> State {
     state.unwrap_or(State::Contaminated)
 }
 
+/// The first stop that holds a session.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct FirstStop {
+    pub time: DateTime<Utc>,
+
+    /// Whether it's only a line that can't be read, and so could be a stop. The time is another
+    /// message's then, or the switch-on's.
+    pub is_line: bool,
+}
+
 /// A time over which a session is held. What was recorded of it then stays out of view for
 /// good.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -671,8 +681,8 @@ impl<'a> Marks<'a> {
         overviews
     }
 
-    /// When the first stop on `session` was that nobody cleared, as far as that can be read.
-    pub fn first_stop(&self, session: &Text) -> Option<DateTime<Utc>> {
+    /// The first stop on `session` that nobody cleared, of those whose time can be read.
+    pub fn first_stop(&self, session: &Text) -> Option<FirstStop> {
         self.of(session)
             .filter_map(|entries| {
                 let standing = Standing::of(entries);
@@ -680,7 +690,12 @@ impl<'a> Marks<'a> {
 
                 stops
                     .filter(|stop| !stop.is_hold)
-                    .filter_map(|stop| stop.time)
+                    .filter_map(|stop| {
+                        Some(FirstStop {
+                            time: stop.time?,
+                            is_line: stop.is_line,
+                        })
+                    })
                     .min()
             })
             .min()
@@ -1556,10 +1571,16 @@ mod tests {
         ];
 
         let first_stop = |lines: &[String]| marks_from(0, lines).first_stop(&text("local_1"));
+        let reply = |hour| {
+            Some(FirstStop {
+                time: moment(hour),
+                is_line: false,
+            })
+        };
 
-        assert_eq!(first_stop(&lines[..1]), Some(moment(13)));
+        assert_eq!(first_stop(&lines[..1]), reply(13));
         assert_eq!(first_stop(&lines[..2]), None);
-        assert_eq!(first_stop(&lines), Some(moment(17)));
+        assert_eq!(first_stop(&lines), reply(17));
 
         // A person's hold isn't a stop.
         let hold = [stop("m-5", &at(13)).replace('}', r#","kind":"hold"}"#)];
@@ -1644,14 +1665,20 @@ mod tests {
             mark(15, "contaminated", &[&line(12)], ""),
         ];
         let first_stop = |hour| marks_from(hour, &corrected).first_stop(&text("local_1"));
+        let line = |hour| {
+            Some(FirstStop {
+                time: moment(hour),
+                is_line: true,
+            })
+        };
         let holds = |hour| marks_from(hour, &corrected).holds(&text("local_1"));
 
         assert_eq!(holds(12), [hold(11, None)]);
-        assert_eq!(first_stop(12), Some(moment(12)));
+        assert_eq!(first_stop(12), line(12));
 
         // For a machine that has holding on for longer, both times count.
         assert_eq!(holds(9), [hold(9, None)]);
-        assert_eq!(first_stop(9), Some(moment(10)));
+        assert_eq!(first_stop(9), line(10));
     }
 
     #[test]

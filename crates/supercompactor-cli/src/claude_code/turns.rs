@@ -9,6 +9,7 @@ use chrono::Utc;
 use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
+use supercompactor::holding::Holding;
 use supercompactor::index::message::MessageId;
 use supercompactor::name::Subject;
 use supercompactor::readable;
@@ -65,9 +66,18 @@ impl TurnsArguments {
         environment: &Environment,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
-        let readable = self.store.judge(environment, |logs, holding| {
-            readable::readable(logs, holding, &self.session.id, history)
-        })?;
+        let session = &self.session.id;
+
+        let readable = if let Some(store) = self.store.open_any(environment)? {
+            let logs = store.all_logs()?;
+            let holding = usage::read_holding(environment, &logs);
+
+            readable::readable(Some(&logs), &holding, session, history)
+        } else {
+            let holding = Holding::without_store(&usage::read_setting(environment));
+
+            readable::readable(None, &holding, session, history)
+        };
 
         Ok(readable?)
     }
@@ -104,7 +114,9 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
             render(&turns::read(permit, &request)?)
         }
         Readable::Nothing(stopped) => {
-            let stopped = stopped.map_or("an unknown time".to_owned(), |time| time.to_rfc3339());
+            let stopped = stopped.map_or("an unknown time".to_owned(), |first| {
+                first.time.to_rfc3339()
+            });
 
             format!(
                 "[flagged: stopped at {stopped}; nothing of this session is printed until a person \

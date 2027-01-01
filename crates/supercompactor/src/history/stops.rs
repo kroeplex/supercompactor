@@ -171,6 +171,10 @@ pub struct SessionStops {
     /// Whether one is a reply that's still in what a model reads: in the session's context, or in
     /// a subagent's. That's not known of a line.
     pub is_reply_live: bool,
+
+    /// Whether one is a reply that's still in the session's own context, or `None` if there's no
+    /// telling, as for a line.
+    pub is_in_context: Option<bool>,
 }
 
 impl History<'_> {
@@ -215,11 +219,14 @@ impl History<'_> {
         let delegated = self.delegated_stops();
 
         let is_line = |stop: &StopIn| stop.stop.id.is_none();
-        let is_reply_live = self.has_live_reply(&own) || !delegated.iter().all(is_line);
+        let is_in_context = self.has_live_reply(&own);
+        let is_reply_live = is_in_context || !delegated.iter().all(is_line);
+        let is_known = is_in_context || !own.iter().any(is_line);
 
         SessionStops {
             stops: own.into_iter().chain(delegated).collect(),
             is_reply_live,
+            is_in_context: is_known.then_some(is_in_context),
         }
     }
 

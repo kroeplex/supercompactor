@@ -39,10 +39,17 @@ pub enum Command {
 
     /// Say whether sessions may be read.
     ///
-    /// One that a mark in the store holds may not, nor one with a stop in its transcripts that no
-    /// person has cleared. It exits with 0 if all of them may be read, with 3 if one may not, and
-    /// with 1 if there's no telling for one, like any other failure. Nothing is recorded, and no
-    /// scan has to come before it.
+    /// While holding is switched on, one that was stopped may not, until a person clears it. From
+    /// then on, only what came since may be read, except for a compaction's summary, as it can
+    /// retell what came before. That's judged by the marks in the store and by the transcripts.
+    /// Nothing is recorded, and no scan has to come before it.
+    ///
+    /// It exits with 0 only if all of every session may be read. Else, the worst answer counts: 1
+    /// if there's no telling, as for any other failure, then 3 if nothing of a session may be
+    /// read, and then 4 if only what came since a clear may be.
+    ///
+    /// The answer can change as soon as the session goes on. A program that only needs what was
+    /// said can use claude-code turns instead, which leaves out what may not be read.
     Readable(readable::ReadableArguments),
 
     /// Make drive's model call with Claude Code in print mode.

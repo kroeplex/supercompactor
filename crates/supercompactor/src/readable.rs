@@ -10,6 +10,7 @@ use crate::id::Id;
 use crate::log::AllLogs;
 use crate::log::Log;
 use crate::marks::Doubt;
+use crate::marks::FirstStop;
 use crate::marks::Marks;
 use crate::marks::Verdict;
 use crate::record::Text;
@@ -48,8 +49,8 @@ pub enum Readable<'a> {
     /// All that came since a person last cleared it, if that was ever needed.
     Free(Permit<'a>),
 
-    /// Nothing, as it's held. The time is that of its first stop, if it's known.
-    Nothing(Option<DateTime<Utc>>),
+    /// Nothing, as it's held, for this stop first, if that's known.
+    Nothing(Option<FirstStop>),
 }
 
 /// A log that can't be read could have a mark on any session.
@@ -205,7 +206,7 @@ mod tests {
         Ok(
             match readable(Some(store), &holding, &id, &session.history())? {
                 Readable::Free(permit) => Ok(permit.cleared()),
-                Readable::Nothing(stopped) => Err(stopped),
+                Readable::Nothing(first) => Err(first.map(|first| first.time)),
             },
         )
     }
@@ -217,7 +218,7 @@ mod tests {
 
         match readable(None, &holding, &id, &session.history()).unwrap() {
             Readable::Free(permit) => Ok(permit.cleared()),
-            Readable::Nothing(stopped) => Err(stopped),
+            Readable::Nothing(first) => Err(first.map(|first| first.time)),
         }
     }
 

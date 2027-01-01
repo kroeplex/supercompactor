@@ -120,12 +120,7 @@ impl<'a> Computer<'a> {
     fn assert_unreadable(&self, case: &str) {
         let finished = self.readable(&["local_1", "--json"]);
 
-        // If there's no telling for any session, it only prints an error.
-        let answer = if finished.text().is_empty() {
-            serde_json::Value::Null
-        } else {
-            finished.json()[0]["readable"].clone()
-        };
+        let answer = finished.json()[0]["readable"].clone();
 
         finished.assert_code(if answer == false { 3 } else { 1 });
         assert_ne!(answer, true, "{case}");
