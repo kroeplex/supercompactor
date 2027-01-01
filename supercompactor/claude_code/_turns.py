@@ -201,8 +201,8 @@ def _replace_halves(entry: object) -> object:
 
 
 def parse_line(raw: str) -> dict[str, object]:
-    """A transcript line, with U+FFFD for each half character, or nothing for a
-    line still being written."""
+    """The JSON object in a transcript line or a session record, with U+FFFD for
+    each half character, or nothing for one still being written."""
     try:
         entry = json.loads(raw)
     except json.JSONDecodeError:

@@ -61,6 +61,14 @@ def test_find_session__unknown_or_malformed(tmp_path: Path, session_id: str) -> 
         claude_code.find_session(session_id, tmp_path)
 
 
+def test_find_session__reads_a_record_with_half_a_character(tmp_path: Path) -> None:
+    """A title cut in the middle of an emoji leaves the record readable."""
+    write_session(
+        tmp_path, 'account', sessionId='local_1', cliSessionId='a', title='Cut \ud83d'
+    )
+    assert claude_code.find_session('local_1', tmp_path).cli_session_id == 'a'
+
+
 def test_find_session__skips_unreadable_records(tmp_path: Path) -> None:
     write_session(tmp_path, 'good', sessionId='local_1', cliSessionId='b')
     broken = tmp_path / 'broken' / 'org' / 'local_1.json'
