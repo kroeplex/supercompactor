@@ -27,6 +27,35 @@ use crate::process::Ends;
 /// The variable that says where the calls' config directory is.
 const CONFIG: &str = "SUPERCOMPACTOR_CLAUDE_CONFIG_DIR";
 
+/// Settings over those of the config directory. A reply that the model's safeguards stop
+/// isn't run again on another model.
+const SETTINGS: &str = r#"{"switchModelsOnFlag": false}"#;
+
+/// What the names of variables start with that a call doesn't get: those of Claude Code and
+/// the API, and others that change what a call answers or costs. With those of a Claude Code
+/// session, or the user's own for theirs, it would depend on where `drive` was started.
+const DROPPED: [&str; 6] = [
+    "ANTHROPIC_",
+    "CLAUDE",
+    "DEBUG",
+    "DISABLE_PROMPT_CACHING",
+    "MAX_STRUCTURED_OUTPUT_RETRIES",
+    "MAX_THINKING_TOKENS",
+];
+
+/// How an error of Claude Code's own starts, on any of its lines, if it's the account's or
+/// the service's, or if a connection was dropped. All of these pass. Anything else may not.
+static PASSING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?m)^\s*(?:API Error: (?:401|403|429|502|503|529)\b",
+        r"|API Error: (?:Connection error",
+        r"|.*\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up)\b)",
+        r"|Not logged in|Invalid API key|Credit balance is too low",
+        r"|Claude AI usage limit reached|OAuth token (?:has expired|revoked))",
+    ))
+    .unwrap()
+});
+
 /// Where the calls' config directory is by default.
 pub fn config_directory(environment: &Environment) -> Result<PathBuf, NoHome> {
     match environment.path(CONFIG) {
@@ -63,20 +92,7 @@ pub enum CallError {
     },
 }
 
-/// How an error of Claude Code's own starts, on any of its lines, if it's the account's or
-/// the service's, or if a connection was dropped. All of these pass. Anything else may not.
-static PASSING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?m)^\s*(?:API Error: (?:401|403|429|502|503|529)\b",
-        r"|API Error: (?:Connection error",
-        r"|.*\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up)\b)",
-        r"|Not logged in|Invalid API key|Credit balance is too low",
-        r"|Claude AI usage limit reached|OAuth token (?:has expired|revoked))",
-    ))
-    .unwrap()
-});
-
-/// The line of a text that's such an error. What's around it may be the model's words.
+/// The line of a text that's an error that passes. What's around it may be the model's words.
 fn passing(text: &str) -> Option<&str> {
     let start = PASSING.find(text)?.start();
 
@@ -93,11 +109,7 @@ fn is_stopped(envelope: &Object<'_>) -> bool {
 }
 
 /// The tokens that a call took, by the names that an answer has, as far as they're known.
-fn usage(envelope: &Object<'_>) -> Json {
-    let Some(usage) = envelope.get("usage").and_then(Value::object) else {
-        return Json::null();
-    };
-
+fn tokens(usage: &Object<'_>) -> Json {
     let mut tokens = Builder::default();
 
     for (name, key) in [
@@ -147,7 +159,7 @@ fn answer(stdout: &[u8]) -> Result<Json, CallError> {
 
         // Anything else that the result says may be the model's.
         return Err(match passing(&result) {
-            Some(error) => CallError::Passing(format!("{message}: {}", process::end(error))),
+            Some(error) => CallError::Passing(format!("{message}: {}", process::tail(error))),
             None => CallError::Failed(message),
         });
     }
@@ -166,22 +178,11 @@ fn answer(stdout: &[u8]) -> Result<Json, CallError> {
         answer.add(key, &value.to_log());
     }
 
-    answer.add("usage", &usage(&envelope));
+    let usage = field("usage").and_then(Value::object);
+    answer.add("usage", &usage.as_ref().map_or_else(Json::null, tokens));
 
     Ok(answer.finish())
 }
-
-/// What the names of variables start with that a call doesn't get: those of Claude Code and
-/// the API, and others that change what a call answers or costs. With those of a Claude Code
-/// session, or the user's own for theirs, it would depend on where `drive` was started.
-const DROPPED: [&str; 6] = [
-    "ANTHROPIC_",
-    "CLAUDE",
-    "DEBUG",
-    "DISABLE_PROMPT_CACHING",
-    "MAX_STRUCTURED_OUTPUT_RETRIES",
-    "MAX_THINKING_TOKENS",
-];
 
 fn is_dropped(variable: &str) -> bool {
     DROPPED.iter().any(|start| variable.starts_with(start))
@@ -196,10 +197,6 @@ fn program(path: &Path) -> io::Result<PathBuf> {
         std::path::absolute(path)
     }
 }
-
-/// Settings over those of the config directory. A reply that the model's safeguards stop
-/// isn't run again on another model.
-const SETTINGS: &str = r#"{"switchModelsOnFlag": false}"#;
 
 /// How to call the model.
 #[derive(Clone, Debug)]
@@ -258,8 +255,9 @@ fn command(
         }
     }
 
-    // Claude Code also reads the instructions in the directories above the one that it's in,
-    // which anyone may be able to write to.
+    // By its documentation, Claude Code also reads the instructions in the directories above
+    // the one that it's in, which anyone may be able to write to, unless this is set. In
+    // version 2.1.347, such a file had no effect either way.
     command
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
         .env("CLAUDE_CONFIG_DIR", config);
@@ -299,11 +297,13 @@ pub fn call(
     let outcome = finished.outcome("claude");
 
     if !finished.status.success() && finished.stdout.trim_ascii().is_empty() {
+        // All of it is looked at, as where it's cut could look like the start of a line.
         let error = finished.error();
+        let describe = |error| format!("{outcome}: {}", process::tail(error));
 
         return Err(match passing(&error) {
-            Some(error) => CallError::Passing(format!("{outcome}: {error}")),
-            None => CallError::Failed(format!("{outcome}: {error}")),
+            Some(error) => CallError::Passing(describe(error)),
+            None => CallError::Failed(describe(&error)),
         });
     }
 
@@ -389,6 +389,7 @@ mod tests {
             r#""safety_stops": 1.0"#,
             r#""safety_stops": true"#,
             r#""stop_reason": "refusal", "usage": "many", "subtype": 3"#,
+            r#""safety_stops": 1, "stop_reason": ["new"]"#,
             r#""stop_reason": "refusal", "result": "API Error: 429", "is_error": true"#,
         ] {
             let stdout =
@@ -426,6 +427,14 @@ mod tests {
                 assert!(!message.contains("Secret"), "{message}");
             }
         }
+
+        let proxy =
+            r#""is_error": true, "result": "API Error: read ECONNRESET http://ada:hunter22@proxy""#;
+
+        assert_eq!(
+            failure(&envelope(proxy)).1,
+            "claude failed (success): API Error: read ECONNRESET http://ada:[redacted url_password]@proxy"
+        );
 
         // None of these is known to pass, and what it says may be the model's.
         for result in [
@@ -485,6 +494,8 @@ mod tests {
             "CLAUDE_CODE_ENTRYPOINT",
             "CLAUDE_EFFORT",
             "ANTHROPIC_API_KEY",
+            "DEBUG",
+            "MAX_STRUCTURED_OUTPUT_RETRIES",
             "DISABLE_PROMPT_CACHING_SONNET",
             "MAX_THINKING_TOKENS",
         ] {
@@ -594,6 +605,14 @@ mod tests {
             (
                 "echo 'API Error: 529 overloaded' >&2; exit 1",
                 ("passing", "claude exited 1: API Error: 529 overloaded"),
+            ),
+            // Where it's cut is no start of a line.
+            (
+                "printf 'He said: API Error: 429 %0485d' 1 >&2; exit 1",
+                (
+                    "failed",
+                    &format!("claude exited 1: API Error: 429 {:0485}", 1),
+                ),
             ),
             (
                 "echo 'no such option' >&2; exit 2",

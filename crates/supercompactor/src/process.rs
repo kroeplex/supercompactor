@@ -1,5 +1,6 @@
 //! Runs other programs, and ends them early if asked.
 
+use std::borrow::Cow;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -21,13 +22,6 @@ use crate::secrets;
 /// one's pipes open for as long as it runs.
 pub(crate) static STARTING: Mutex<()> = Mutex::new(());
 
-/// Starts a program. Every one that has a pipe has to be started by this.
-pub fn start(command: &mut Command) -> io::Result<Child> {
-    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-
-    command.spawn()
-}
-
 /// How often a program is looked at while it runs.
 const INTERVAL: Duration = Duration::from_millis(20);
 
@@ -41,6 +35,15 @@ const REST: Duration = if cfg!(test) {
 
 /// How many characters are kept of what a program says went wrong, from the end.
 const ERROR: usize = 500;
+
+/// Starts a program. Every one has to be started by this, also one without a pipe, as it
+/// would hold the others' open.
+pub fn start(command: &mut Command) -> io::Result<Child> {
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    #[expect(clippy::disallowed_methods, reason = "this has the lock")]
+    command.spawn()
+}
 
 /// What ends with a program that's ended early.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,12 +167,13 @@ impl Drop for Running {
     }
 }
 
-/// The end of a text that says what went wrong.
-pub fn end(text: &str) -> &str {
-    let text = text.trim();
+/// The end of a text that says what went wrong, without keys and tokens. Those are blanked
+/// first, as a part of one isn't known for what it is.
+pub fn tail(text: &str) -> String {
+    let text = secrets::blank(text.trim());
     let start = text.char_indices().rev().nth(ERROR - 1);
 
-    start.map_or(text, |(start, _)| &text[start..])
+    text[start.map_or(0, |(start, _)| start)..].to_owned()
 }
 
 /// What a program that ended left.
@@ -189,9 +193,9 @@ impl Finished {
         )
     }
 
-    /// The end of what it wrote to stderr, without keys and tokens.
-    pub fn error(&self) -> String {
-        end(&secrets::blank(&String::from_utf8_lossy(&self.stderr))).to_owned()
+    /// What it wrote to stderr. [`tail`] makes it fit for an error.
+    pub fn error(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.stderr)
     }
 }
 
@@ -416,26 +420,21 @@ mod tests {
     }
 
     #[test]
-    fn end_keeps_whole_characters() {
-        assert_eq!(end(" short \n"), "short");
-        assert_eq!(end(&"\u{e9}".repeat(501)), "\u{e9}".repeat(500));
+    fn tail_keeps_whole_characters() {
+        assert_eq!(tail(" short \n"), "short");
+        assert_eq!(tail(&"\u{e9}".repeat(501)), "\u{e9}".repeat(500));
     }
 
     #[test]
-    fn error_has_no_keys_even_where_its_cut() {
+    fn tail_has_no_keys_even_where_its_cut() {
         let token = format!("ghp_{}", "a1B2".repeat(9));
-        let finished = |text: String| Finished {
-            status: ExitStatus::default(),
-            stdout: Vec::new(),
-            stderr: text.into_bytes(),
-        };
 
         assert_eq!(
-            finished(format!("Invalid key {token}\n")).error(),
+            tail(&format!("Invalid key {token}\n")),
             "Invalid key [redacted github_token]"
         );
 
-        let cut = finished(format!("{token} {}", "a".repeat(480))).error();
+        let cut = tail(&format!("{token} {}", "a".repeat(480)));
 
         assert!(!cut.contains("a1B2"), "{cut}");
     }

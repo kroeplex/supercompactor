@@ -3,3 +3,11 @@ disallowed-types = [
     { path = "std::collections::HashSet", reason = "use BTreeSet (Rust style guide §9)" },
 ]
 allow-panic-in-tests = true
+
+# macOS lets a program that starts beside another one hold that one's pipes open, so none may start
+# without a lock.
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "use `process::start`" },
+    { path = "std::process::Command::spawn", reason = "use `process::start`" },
+    { path = "std::process::Command::status", reason = "use `process::start`" },
+]

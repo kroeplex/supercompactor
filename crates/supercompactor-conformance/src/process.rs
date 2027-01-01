@@ -111,6 +111,7 @@ impl Running {
         let mut child = {
             let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
 
+            #[expect(clippy::disallowed_methods, reason = "this has the lock")]
             command.spawn().expect("starting a command")
         };
 
