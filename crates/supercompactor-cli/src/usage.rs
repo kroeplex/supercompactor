@@ -77,6 +77,24 @@ impl StoreArguments {
             .ok_or_else(|| UsageError(format!("no store: pass --store or set ${STORE}")))
     }
 
+    /// Runs `judge` on what sessions are judged by: the logs in the store, if there's one, and since
+    /// when marked sessions are held.
+    pub fn judge<T>(
+        &self,
+        environment: &Environment,
+        judge: impl FnOnce(Option<&AllLogs>, &Holding) -> T,
+    ) -> anyhow::Result<T> {
+        Ok(if let Some(store) = self.open_any(environment)? {
+            let logs = store.all_logs()?;
+
+            judge(Some(&logs), &read_holding(environment, &logs))
+        } else {
+            let holding = Holding::without_store(&read_setting(environment));
+
+            judge(None, &holding)
+        })
+    }
+
     pub fn open(&self, environment: &Environment) -> anyhow::Result<Store> {
         Ok(Store::open(&self.find(environment)?)?)
     }

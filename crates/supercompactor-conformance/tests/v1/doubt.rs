@@ -1,5 +1,5 @@
-//! Whatever could hide a stop holds the session: `status` says so, and neither it nor `turns` gives
-//! out any of it. `snapshot` doesn't either once the session is marked.
+//! Whatever could hide a stop holds the session: `status` and `readable` say so, and neither they nor
+//! `turns` give out any of it. `snapshot` doesn't either once the session is marked.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -56,6 +56,7 @@ fn session_is_free_without_a_doubt() {
         assert!(table.contains(SECRET), "{table}");
         assert!(computer.turns().text().contains(SECRET));
         assert!(computer.store.shows("work"));
+        computer.readable(&["local_1"]).assert_code(0);
     });
 }
 

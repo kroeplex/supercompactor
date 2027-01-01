@@ -4,6 +4,7 @@ pub mod session;
 pub mod transcript;
 pub mod stops;
 pub mod turns;
+pub mod readable;
 pub mod call;
 
 use std::process::ExitCode;
@@ -36,6 +37,14 @@ pub enum Command {
     /// a person decided, so any stop holds the session, if holding is switched on here.
     Turns(turns::TurnsArguments),
 
+    /// Say whether sessions may be read.
+    ///
+    /// One that a mark in the store holds may not, nor one with a stop in its transcripts that no
+    /// person has cleared. It exits with 0 if all of them may be read, with 3 if one may not, and
+    /// with 1 if there's no telling for one, like any other failure. Nothing is recorded, and no
+    /// scan has to come before it.
+    Readable(readable::ReadableArguments),
+
     /// Make drive's model call with Claude Code in print mode.
     ///
     /// It runs claude -p with no tools, the instructions as the system prompt and the schema for
@@ -51,6 +60,7 @@ pub fn run(command: &Command, environment: &Environment) -> anyhow::Result<ExitC
         Command::Transcript(arguments) => transcript::run(arguments, environment),
         Command::Stops(arguments) => stops::run(arguments, environment),
         Command::Turns(arguments) => turns::run(arguments, environment),
+        Command::Readable(arguments) => readable::run(arguments, environment),
         Command::Call(arguments) => call::run(arguments, environment),
     }
 }
