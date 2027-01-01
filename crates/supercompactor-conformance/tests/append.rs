@@ -34,6 +34,10 @@ fn append_commits_a_batch_at_once() {
         assert_eq!(store.git(&["rev-parse", "main"]), cursor);
         assert_eq!(store.git(&["rev-list", "--count", "main"]), "1");
         assert_eq!(
+            store.git(&["log", "--format=%an <%ae>, %cn <%ce>"]),
+            "Sam Writer <sam@example.com>, Sam Writer <sam@example.com>"
+        );
+        assert_eq!(
             store.git(&["log", "--format=%s"]),
             "alpha: summary release_notes; beta: needs_user deploy"
         );
@@ -73,6 +77,11 @@ fn append_writes_a_line_for_each_record() {
             log.trim_end_matches('\n')
         );
         assert_eq!(store.git(&["status", "--porcelain"]), "");
+
+        // A plain file, which nobody can run.
+        let entry = store.git(&["ls-tree", "main", "alpha/log.jsonl"]);
+
+        assert!(entry.starts_with("100644 blob "), "{entry}");
     });
 }
 
@@ -163,7 +172,8 @@ fn append_fills_in_the_subject_and_the_time() {
         harness.set_env("TZ", "Asia/Tokyo");
         let partial = record::record(&serde_json::json!({"subject": null, "time": null}));
         let before = now();
-        let finished = store.append_input(&format!("\n{partial}\n\n"), &["--subject", "gamma"]);
+        let finished =
+            store.append_input(&format!("\n{partial}\n \t\n\n"), &["--subject", "gamma"]);
         let after = now();
 
         finished.assert_code(0);
@@ -428,16 +438,27 @@ fn append_clears_a_dead_git_lock() {
 }
 
 /// A newer lock is another git process's, which may still be writing, so the append fails
-/// and leaves it.
+/// and leaves it. So is one from the future, made before the clock was set back.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_respects_a_live_git_lock() {
-    for name in ["index.lock", "refs/heads/main.lock"] {
+    let half_a_minute = Duration::from_secs(30);
+    let times = [
+        SystemTime::now() - half_a_minute,
+        SystemTime::now() + half_a_minute * 10,
+    ];
+
+    for (name, time) in ["index.lock", "refs/heads/main.lock"]
+        .into_iter()
+        .zip(times)
+    {
         Harness::test(|harness| {
             let store = Store::new(harness);
             store.append(&[record::record(&serde_json::json!({}))]);
             let lock = store.path().join(".git").join(name);
-            File::create(&lock).expect("creating a git lock");
+            File::create(&lock)
+                .and_then(|lock| lock.set_modified(time))
+                .expect("making a git lock");
 
             store
                 .append_input(
@@ -634,6 +655,47 @@ fn append_needs_a_store() {
             repo.git(&["status", "--porcelain", "--untracked-files=all"]),
             ""
         );
+    });
+}
+
+/// Git packs a store now and then, as it does for any repo, so that it doesn't slow down.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_lets_git_pack_the_store() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+
+        // As soon as there's anything to pack, and before the append is done.
+        for (setting, value) in [
+            ("maintenance.gc.enabled", "false"),
+            ("maintenance.loose-objects.enabled", "true"),
+            ("maintenance.loose-objects.auto", "1"),
+            ("maintenance.autoDetach", "false"),
+        ] {
+            store.git(&["config", setting, value]);
+        }
+
+        store.append(&[record::record(&serde_json::json!({}))]);
+
+        let counts = store.git(&["count-objects", "-v"]);
+
+        assert!(!counts.contains("\nin-pack: 0\n"), "{counts}");
+    });
+}
+
+/// A store is a directory like any other, and can be moved.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn init_makes_a_store_that_can_be_moved() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[record::record(&serde_json::json!({}))]);
+
+        std::fs::rename(store.path(), harness.path("moved")).expect("moving the store");
+        let moved = Store::at(harness, "moved");
+
+        assert_eq!(moved.git(&["status", "--porcelain"]), "");
+        assert_eq!(moved.read(&[]).len(), 1);
     });
 }
 

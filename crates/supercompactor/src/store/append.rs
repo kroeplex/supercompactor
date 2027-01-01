@@ -103,10 +103,10 @@ impl<'a> Latest<'a> {
         }
     }
 
-    /// Whether the topic of `ask` already waits for the same.
-    fn has(&self, ask: &Record) -> bool {
-        self.0.get(&ask.topic).is_some_and(|latest| {
-            is_ask(latest) && latest.kind.record_type() == ask.kind.record_type()
+    /// Whether the topic of `record` already waits for what it asks for.
+    fn has(&self, record: &Record) -> bool {
+        self.0.get(&record.topic).is_some_and(|latest| {
+            is_ask(latest) && latest.kind.record_type() == record.kind.record_type()
         })
     }
 }
@@ -312,10 +312,9 @@ impl Store {
             let views = views.get_mut(&record.subject);
 
             are_repeated.push(
-                is_ask(record)
-                    && views
-                        .as_ref()
-                        .is_some_and(|views| views.iter().all(|view| view.has(record))),
+                views
+                    .as_ref()
+                    .is_some_and(|views| views.iter().all(|view| view.has(record))),
             );
 
             for view in views.into_iter().flatten() {
@@ -622,7 +621,17 @@ mod tests {
             "alpha/log.jsonl on main doesn't end in a newline, so it can't be added to"
         );
 
-        repo.git(&["rm", "-q", "alpha/log.jsonl"]);
+        // Nor is a log replaced that can't be read.
+        repo.commit("alpha/log.jsonl", "{}\n");
+        repo.lose("main:alpha/log.jsonl");
+
+        assert_eq!(
+            refusal(&repo, &records),
+            "git can't read alpha/log.jsonl on main"
+        );
+
+        repo.git(&["rm", "-q", "--cached", "alpha/log.jsonl"]);
+        std::fs::remove_dir_all(repo.path().join("alpha")).unwrap();
         repo.commit("alpha", "Mine");
 
         assert_eq!(

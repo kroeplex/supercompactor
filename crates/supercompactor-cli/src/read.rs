@@ -7,7 +7,6 @@ use clap::Args;
 use supercompactor::json::Builder;
 use supercompactor::json::Value;
 use supercompactor::name::Subject;
-use supercompactor::secrets;
 use supercompactor::store::Query;
 use supercompactor::stream::Entry;
 
@@ -33,31 +32,13 @@ pub struct ReadArguments {
     subject: Vec<Subject>,
 }
 
-/// JSON with an escape for each character that isn't ASCII, as some of them end a line for some
-/// programs.
-fn escape(json: &str) -> String {
-    let mut escaped = String::with_capacity(json.len());
-
-    for character in json.chars() {
-        if character.is_ascii() {
-            escaped.push(character);
-        } else {
-            for unit in character.encode_utf16(&mut [0; 2]) {
-                escaped.push_str(&format!("\\u{unit:04x}"));
-            }
-        }
-    }
-
-    escaped
-}
-
 /// A line of output for a record that was added, or `None` if it isn't JSON.
 fn render(entry: &Entry) -> Option<String> {
     let mut line = Builder::default();
     line.text("cursor", &entry.cursor);
     line.add("record", &Value::parse(&entry.line.text)?.to_log());
 
-    Some(escape(&secrets::blank(line.finish().as_str())) + "\n")
+    Some(output::render_json(line.finish().as_str()))
 }
 
 pub fn run(arguments: &ReadArguments) -> anyhow::Result<ExitCode> {
