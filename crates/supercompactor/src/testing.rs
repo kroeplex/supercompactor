@@ -434,16 +434,19 @@ fn set_mode(path: &Path, mode: u32) {
 
 /// Writes a shell script that can be run. None starts meanwhile, since Linux runs no file that
 /// another program has open for writing, and one that starts has all that this process has open.
+/// It's always a new file, since macOS kills a program at times if its file was written to after
+/// it ran.
 #[cfg(unix)]
 pub fn write_program(path: &Path, script: &str) -> PathBuf {
     let _starting = process::STARTING
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
 
-    let path = write(path, &format!("#!/bin/sh\n{script}"));
-    set_mode(&path, 0o755);
+    let new = write(&path.with_extension("new"), &format!("#!/bin/sh\n{script}"));
+    set_mode(&new, 0o755);
+    std::fs::rename(new, path).unwrap();
 
-    path
+    path.to_path_buf()
 }
 
 /// A file or a directory that can't be read until this is dropped.

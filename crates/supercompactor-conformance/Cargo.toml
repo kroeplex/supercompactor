@@ -12,6 +12,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-nix = { version = "0.32.0", features = ["fs"] }
+nix = { version = "0.32.0", features = ["fs", "signal"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tempfile = "3.27.0"

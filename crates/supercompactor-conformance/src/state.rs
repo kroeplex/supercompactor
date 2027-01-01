@@ -32,6 +32,14 @@ impl<'a> States<'a> {
             .write(&format!("states/{subject}/{name}"), format!("{contents}\n"));
     }
 
+    /// What `name` in `subject`'s directory holds, without its last newline, or `None` if it
+    /// isn't there.
+    pub fn read(&self, subject: &str, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.path(subject, name))
+            .ok()
+            .map(|contents| contents.trim_end().to_owned())
+    }
+
     /// Writes what has `subject` driven, with the session `session`.
     pub fn add_driven(&self, subject: &str, session: &str) {
         self.write(subject, "session", session);

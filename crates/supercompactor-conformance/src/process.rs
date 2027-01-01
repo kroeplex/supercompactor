@@ -1,9 +1,12 @@
 //! Running a command to its end, with its input given and its output kept, never for longer
 //! than [`TIMEOUT`].
 
+use std::fs::Permissions;
 use std::io::Read;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
@@ -13,6 +16,9 @@ use std::sync::PoisonError;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
+
+use nix::sys::signal::Signal;
+use nix::unistd::Pid;
 
 /// The longest a command or a wait may take: generous, for a loaded machine.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
@@ -47,7 +53,7 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
 }
 
 /// Whether `condition` comes to hold by `deadline`, checked at least once.
-fn holds_by(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
+pub fn holds_by(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
     let mut holds = condition();
 
     while !holds && Instant::now() < deadline {
@@ -56,6 +62,29 @@ fn holds_by(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
     }
 
     holds
+}
+
+/// Waits until `condition` holds, or fails the test, saying that `what` didn't happen.
+#[track_caller]
+pub fn wait_until(what: &str, condition: impl FnMut() -> bool) {
+    assert!(
+        holds_by(Instant::now() + TIMEOUT, condition),
+        "waited in vain until {what}"
+    );
+}
+
+/// Writes `script` to `path`, to be run as a program. Linux refuses to run a file that's
+/// still open for writing, as a command that another thread starts meanwhile would have it. And
+/// macOS kills a program at times if its file was written to after it ran, so each takes the
+/// place of the one before as a new file.
+pub fn write_program(path: &Path, script: &str) {
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let new = path.with_extension("new");
+
+    std::fs::write(&new, script).expect("writing a program");
+    std::fs::set_permissions(&new, Permissions::from_mode(0o755)).expect("making it a program");
+    std::fs::rename(&new, path).expect("putting a program in place");
 }
 
 /// How a command ended, and what it printed.
@@ -137,6 +166,13 @@ impl Running {
     /// Whether it's still running `duration` from now.
     pub fn outlasts(&mut self, duration: Duration) -> bool {
         !holds_by(Instant::now() + duration, || self.status().is_some())
+    }
+
+    /// Sends it `signal`.
+    pub fn signal(&self, signal: Signal) {
+        let id = i32::try_from(self.child.id()).expect("a process ID fits");
+
+        nix::sys::signal::kill(Pid::from_raw(id), signal).expect("signalling a command");
     }
 
     /// Waits for it to end, and for every process it started to let go of its output.
