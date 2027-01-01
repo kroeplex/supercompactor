@@ -83,6 +83,7 @@ _main() {
   _cargo_clippy
   _cargo_test
   ./scripts/conformance
+  ./scripts/conformance_rust
   _render_issues
 
   base::show_banner 'Done.'
