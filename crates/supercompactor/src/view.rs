@@ -18,7 +18,6 @@ use crate::log::UnreadableLog;
 use crate::marks::Marks;
 use crate::name::Slug;
 use crate::name::Subject;
-use crate::record::Extra;
 use crate::record::Kind;
 use crate::record::LegibleMark;
 use crate::record::Record;
@@ -155,17 +154,6 @@ fn is_mark(line: &LogLine) -> bool {
     }
 }
 
-/// The title of a mark for this reason.
-fn title(reason: &Slug) -> Text {
-    let title = if *reason == Slug::REFUSAL {
-        "Stopped by the model's safeguards"
-    } else {
-        reason.as_str()
-    };
-
-    Text::parse(title).unwrap_or_else(Text::unknown)
-}
-
 /// The record that's shown in place of the mark's on `line`, which can't be read. If that goes
 /// for its time too, it's from `latest`.
 fn stand_in(subject: &Subject, line: &LogLine, legible: &LegibleMark, latest: Moment) -> Record {
@@ -174,23 +162,15 @@ fn stand_in(subject: &Subject, line: &LogLine, legible: &LegibleMark, latest: Mo
     let audience =
         Object::parse(&line.text).and_then(|record| Text::parse(&record.get("audience")?.text()?));
 
-    Record {
-        time: time.and_then(Moment::new).unwrap_or(latest),
-        subject: subject.clone(),
-        kind: Kind::Contaminated(mark.clone()),
-        topic: Slug::of_marks(mark.session.as_str(), &mark.reason),
-        title: title(&mark.reason),
-        text: Text::parse(UNREADABLE).unwrap_or_else(Text::unknown),
-        audience: audience.unwrap_or_else(Text::unknown),
-        status: None,
-        links: Vec::new(),
-        continues: None,
-        related: Vec::new(),
-        source: None,
-        as_of: None,
-        backfill: false,
-        extra: Extra::default(),
-    }
+    Record::new(
+        subject,
+        Kind::Contaminated(mark.clone()),
+        Slug::of_marks(mark.session.as_str(), &mark.reason),
+        mark.title(),
+        Text::parse(UNREADABLE).unwrap_or_else(Text::unknown),
+        &audience.unwrap_or_else(Text::unknown),
+        time.and_then(Moment::new).unwrap_or(latest),
+    )
 }
 
 /// Why there's no telling what may be shown.

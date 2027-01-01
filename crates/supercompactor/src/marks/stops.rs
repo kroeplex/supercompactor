@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chrono::DateTime;
 use chrono::Utc;
 
+use crate::name::Slug;
 use crate::record::Evidence;
 use crate::record::Text;
 use crate::time;
@@ -13,7 +14,7 @@ use crate::time;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Stop<'a> {
     /// The ID of its message, if that can be read.
-    message: Option<&'a Text>,
+    pub message: Option<&'a Text>,
     transcript: &'a Text,
 
     /// When it was, if that can be read.
@@ -22,6 +23,10 @@ pub struct Stop<'a> {
     /// If neither can be read, which one it is of those that its record has of its transcript,
     /// as nothing else tells them apart.
     number: Option<usize>,
+
+    /// Whether it's a line that can't be read, and its name is known. Its time can be another
+    /// message's then, or the switch-on's, so it tells it from nothing.
+    pub is_line: bool,
 }
 
 /// The stops that are this evidence, each in its place.
@@ -47,6 +52,7 @@ pub fn read(evidence: &[Evidence]) -> Vec<Stop<'_>> {
                 transcript,
                 time,
                 number,
+                is_line: stop.kind == Slug::LINE && message.is_some(),
             }
         })
         .collect()
@@ -80,7 +86,7 @@ impl<'a> Known<'a> {
                 self.messages.entry(message).or_insert(recorded);
             }
 
-            if let Some(time) = stop.time {
+            if let Some(time) = stop.time.filter(|_| !stop.is_line) {
                 self.places.entry((transcript, time)).or_insert(recorded);
 
                 if stop.message.is_none() {
@@ -98,7 +104,10 @@ impl<'a> Known<'a> {
 
     /// When `stop` was first recorded, or `None` if it isn't known.
     pub fn recorded(&self, stop: &Stop<'a>) -> Option<DateTime<Utc>> {
-        let place = stop.time.map(|time| (stop.transcript, time));
+        let place = stop
+            .time
+            .filter(|_| !stop.is_line)
+            .map(|time| (stop.transcript, time));
 
         let by_name = stop.message.and_then(|message| self.messages.get(message));
 

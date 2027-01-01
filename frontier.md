@@ -74,6 +74,8 @@ is mostly to write to a store, and `drive`. From here to 1.0:
   `snapshot` and `blank`, and `claude-code`'s `transcript`, `stops`, `turns` and `call`.
   `turns` holds back a session that was stopped. The suite also runs against all of them but
   `transcript` and `turns`.
+- It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
+  like a stopped reply's. The suite has no test of such a line yet, as only 1.0 promises that.
 - It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
   it tells whether all that came since is routine.
 - It tells the model what a window is about, with the subject's topics, makes the call by

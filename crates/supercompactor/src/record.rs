@@ -6,6 +6,7 @@
 mod text;
 mod read;
 mod write;
+mod mark;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -54,20 +55,25 @@ pub struct Ask {
     pub refused: Option<OneLine>,
 }
 
-/// Where a mark's reason was noticed, but never what was.
+/// Where a mark's reason was noticed, but never what was. For a `line`, which can't be read or
+/// has no ID, some of this is only what stands in for what nobody knows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Evidence {
-    /// The message's ID.
+    /// The message's ID. A `line` is named by its transcript's ID and the byte where it starts,
+    /// such as `t1:104`.
     pub message: Text,
 
-    /// Its time, as the transcript has it, or `unknown` if it has none.
+    /// Its time, as the transcript has it, or `unknown` if it has none. A `line` that has
+    /// none has that of the message before it, or else of the one after it. But if it can be from
+    /// after marked sessions came to be held, and that message isn't, it has the time when they
+    /// did.
     pub time: Text,
 
     /// The ID of the transcript that it's in.
     pub transcript: Text,
 
-    /// What it is, in the reason's words: for a stop, a `reply`, or a `call` of `drive`'s,
-    /// which goes by the first message that it was given.
+    /// What it is, in the reason's words: for a stop, a `reply`, a `line` that could be hiding
+    /// one, or a `call` of `drive`'s, which goes by the first message that it was given.
     pub kind: Slug,
 
     pub extra: Extra,
@@ -293,6 +299,35 @@ pub struct Record {
 }
 
 impl Record {
+    /// A record from `now` that has nothing but what it can't be without.
+    pub fn new(
+        subject: &Subject,
+        kind: Kind,
+        topic: Slug,
+        title: Text,
+        text: Text,
+        audience: &Text,
+        now: Moment,
+    ) -> Self {
+        Self {
+            time: now,
+            subject: subject.clone(),
+            kind,
+            topic,
+            title,
+            text,
+            audience: audience.clone(),
+            status: None,
+            links: Vec::new(),
+            continues: None,
+            related: Vec::new(),
+            source: None,
+            as_of: None,
+            backfill: false,
+            extra: Extra::default(),
+        }
+    }
+
     /// The record that the JSON of a new one is. It has to be of `subject`, if there is one,
     /// and it's from `now` unless it says otherwise.
     pub fn read_new(json: &str, subject: Option<&Subject>, now: Moment) -> Result<Self, Invalid> {

@@ -27,6 +27,7 @@ use crate::record::Record;
 use crate::record::State;
 use crate::record::Text;
 use crate::record::UnreadableRecord;
+use crate::time;
 use crate::time::Moment;
 
 /// How long before its first stop a hold starts.
@@ -97,6 +98,28 @@ fn listed(entries: &[Entry]) -> Vec<Evidence> {
     stops
 }
 
+/// The time in `found` of a line that `listed` is, if that's later. Whoever listed it may not have
+/// known yet since when marked sessions are held. But no line is from after the first record of it.
+fn later_time<'a>(listed: &Evidence, found: &'a [Evidence], entries: &[Entry]) -> Option<&'a Text> {
+    let read = |stop: &Evidence| time::parse_as_utc(stop.time.as_str());
+    let is_it = |stop: &Evidence| stop.message == listed.message;
+
+    let found = found
+        .iter()
+        .find(|stop| stop.kind == Slug::LINE && is_it(stop))?;
+    let first = entries
+        .iter()
+        .find(|entry| entry.mark.evidence.iter().any(is_it))?;
+
+    let is_later = read(listed)
+        .zip(read(found))
+        .is_some_and(|(listed, found)| {
+            listed < found && first.written.is_none_or(|written| found <= written)
+        });
+
+    is_later.then_some(&found.time)
+}
+
 /// What stands of a mark, by its records so far.
 #[derive(Debug, Default)]
 struct Standing<'a> {
@@ -161,10 +184,27 @@ impl<'a> Standing<'a> {
         switched_on.is_some_and(|switched_on| !self.holding.is_empty() || is_after(switched_on))
     }
 
-    /// When the hold starts that the latest record is part of: some time before its first stop, or
-    /// before the record if that's earlier, as it is without a stop. If nothing says when its first
-    /// stop was, that's the epoch.
-    fn start(&self) -> DateTime<Utc> {
+    /// When each stop was, as far as that can be read. If a line's time was corrected, so that it
+    /// holds the session, the one from before that is left out.
+    fn times(&self, switched_on: Option<DateTime<Utc>>) -> impl Iterator<Item = DateTime<Utc>> {
+        let is_corrected = move |stop: &Stop<'_>| {
+            stop.is_line
+                && stop.time < switched_on
+                && self.stops.iter().any(|other| {
+                    other.is_line && other.message == stop.message && other.time >= switched_on
+                })
+        };
+
+        self.stops
+            .iter()
+            .filter(move |stop| !is_corrected(stop))
+            .filter_map(|stop| stop.time)
+    }
+
+    /// When the hold starts that the latest record is part of, if marked sessions are held since
+    /// `switched_on`: some time before its first stop, or before the record if that's earlier, as
+    /// it is without a stop. If nothing says when its first stop was, that's the epoch.
+    fn start(&self, switched_on: Option<DateTime<Utc>>) -> DateTime<Utc> {
         let has_news = |entry: &Entry| entry.stops().iter().any(|stop| !self.cleared.has(stop));
 
         let is_unknown = self.stops.iter().any(|stop| stop.time.is_none())
@@ -173,9 +213,7 @@ impl<'a> Standing<'a> {
                 .iter()
                 .any(|entry| !entry.is_readable && !has_news(entry));
 
-        self.stops
-            .iter()
-            .filter_map(|stop| stop.time)
+        self.times(switched_on)
             .chain(self.latest)
             .min()
             .filter(|_| !is_unknown)
@@ -257,7 +295,7 @@ fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
         standing.notice(entry);
 
         if standing.is_held(switched_on) {
-            let start = standing.start();
+            let start = standing.start(switched_on);
 
             match holds.last_mut().filter(|hold| hold.end.is_none()) {
                 Some(hold) => hold.start = hold.start.min(start),
@@ -306,6 +344,16 @@ pub enum Verdict<'a> {
     Held {
         doubt: Option<Doubt<'a>>,
     },
+}
+
+/// What changed about a mark.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Change {
+    /// The mark to record.
+    pub mark: Mark,
+
+    /// Whether it lists a stop that no record of it did.
+    pub has_new_stop: bool,
 }
 
 /// The marks in a subject's log, and since when marked sessions are held. The log says that for
@@ -500,8 +548,7 @@ impl<'a> Marks<'a> {
     /// When the first stop on `session` was that nobody cleared, as far as that can be read.
     pub fn first_stop(&self, session: &Text) -> Option<DateTime<Utc>> {
         self.of(session)
-            .flat_map(|entries| Standing::of(entries).stops)
-            .filter_map(|stop| stop.time)
+            .filter_map(|entries| Standing::of(entries).times(self.switched_on()).min())
             .min()
     }
 
@@ -518,22 +565,32 @@ impl<'a> Marks<'a> {
     /// Returns the mark to record at `now`, or `None` if there's no news. A mark keeps every
     /// stop that it ever had, and only a person ends it.
     ///
-    /// `is_live` is whether one of them is still in what the session works with, rather than
-    /// undone by a rewind.
+    /// `is_live` is whether one of them is a reply that's still in what the session works with,
+    /// rather than undone by a rewind.
     pub fn update(
         &mut self,
         session: &Text,
         found: &[Evidence],
         is_live: bool,
         now: Moment,
-    ) -> Option<Mark> {
+    ) -> Option<Change> {
         let entries = self
             .histories
             .get(&(session.clone(), Slug::REFUSAL))
             .map_or(&[][..], Vec::as_slice);
 
-        let known = listed(entries);
+        let mut known = listed(entries);
+        let mut is_corrected = false;
+
+        for stop in &mut known {
+            if let Some(time) = later_time(stop, found, entries) {
+                stop.time = time.clone();
+                is_corrected = true;
+            }
+        }
+
         let new = stops::missing(found, &known);
+        let has_new_stop = !new.is_empty();
         let latest = entries.last().map(|entry| &entry.mark);
 
         // Nothing in the transcripts undoes the stop of a call, as it isn't in them.
@@ -542,16 +599,27 @@ impl<'a> Marks<'a> {
             .chain(found)
             .any(|stop| stop.kind == Slug::CALL);
 
-        let state = if has_call || is_live || found.is_empty() {
+        let is_line = |stop: &Evidence| stop.kind == Slug::LINE;
+        let is_any_line_new = new.iter().any(|stop| is_line(stop));
+
+        // Older versions don't know of lines, so one that's listed already leaves the mark as they
+        // have it.
+        let is_line_live = found.iter().any(is_line)
+            && latest.is_none_or(|latest| latest.state != State::LooksClean);
+
+        let is_live = has_call || is_live || is_any_line_new || is_line_live;
+
+        let state = if is_live || found.is_empty() {
             State::Contaminated
         } else {
             State::LooksClean
         };
 
-        // Older versions go by the latest record alone, so it has to have every stop.
+        // Older versions go by the latest record alone, so it has to have every stop, and a line's
+        // right time.
         let is_behind = latest.is_some_and(|latest| match latest.state {
             State::Cleared => !Standing::of(entries).stops.is_empty(),
-            _ => !stops::missing(&known, &latest.evidence).is_empty(),
+            _ => is_corrected || !stops::missing(&known, &latest.evidence).is_empty(),
         });
 
         let is_changed = latest.is_some_and(|latest| {
@@ -560,7 +628,7 @@ impl<'a> Marks<'a> {
                 && (has_call || !found.is_empty())
         });
 
-        let mark = (is_behind || is_changed || !new.is_empty()).then(|| Mark {
+        let mark = (is_behind || is_changed || has_new_stop).then(|| Mark {
             session: session.clone(),
             reason: Slug::REFUSAL,
             state,
@@ -572,7 +640,7 @@ impl<'a> Marks<'a> {
             self.add(None, Some(now.time()), mark.clone(), true);
         }
 
-        mark
+        mark.map(|mark| Change { mark, has_new_stop })
     }
 }
 
@@ -727,7 +795,9 @@ mod tests {
         let found: Vec<Evidence> = found.iter().map(|stop| evidence(stop)).collect();
         let now = Moment::new(moment(23)).unwrap();
 
-        marks_from(0, lines).update(&text("local_1"), &found, is_live, now)
+        marks_from(0, lines)
+            .update(&text("local_1"), &found, is_live, now)
+            .map(|change| change.mark)
     }
 
     /// The state of that mark, if there's news.
@@ -1395,6 +1465,101 @@ mod tests {
                 "recorded {recorded:?}, set {set:?}"
             );
         }
+    }
+
+    #[test]
+    fn update_knows_a_line_by_its_name_and_not_by_its_time() {
+        let nameless = stop("unknown", &at(12));
+        let line = stop("t-1:104", &at(12)).replace("reply", "line");
+        let cleared = |listed: &String| {
+            [
+                mark(14, "contaminated", &[listed], ""),
+                mark(15, "cleared", &[listed], ""),
+            ]
+        };
+
+        assert_eq!(update(&cleared(&line), &[&line], false), None);
+
+        // A new one is news, even where a rewind undid everything else.
+        let undone = stop("m-1", &at(11));
+        let marked = [mark(14, "looks_clean", &[&undone], "")];
+
+        assert_eq!(
+            updated(&marked, &[&undone, &line], false),
+            Some(State::Contaminated)
+        );
+
+        // Its time is another message's, so a clear of that doesn't cover it.
+        let after = update(&cleared(&nameless), &[&line], false).unwrap();
+
+        assert_eq!(after.state, State::Contaminated);
+        assert_eq!(after.evidence.len(), 2);
+
+        // Nor does a clear of the line cover a reply whose message can't be read.
+        assert!(is_held(
+            &[
+                &cleared(&line)[..],
+                &[mark(16, "contaminated", &[&line, &nameless], "")]
+            ]
+            .concat()
+        ));
+    }
+
+    #[test]
+    fn holds_start_at_a_lines_corrected_time() {
+        let line = |hour| stop("t-1:104", &at(hour)).replace("reply", "line");
+        let corrected = [
+            mark(14, "contaminated", &[&line(10)], ""),
+            mark(15, "contaminated", &[&line(12)], ""),
+        ];
+        let first_stop = |hour| marks_from(hour, &corrected).first_stop(&text("local_1"));
+        let holds = |hour| marks_from(hour, &corrected).holds(&text("local_1"));
+
+        assert_eq!(holds(12), [hold(11, None)]);
+        assert_eq!(first_stop(12), Some(moment(12)));
+
+        // For a machine that has holding on for longer, both times count.
+        assert_eq!(holds(9), [hold(9, None)]);
+        assert_eq!(first_stop(9), Some(moment(10)));
+    }
+
+    #[test]
+    fn update_knows_a_line_without_a_name_by_its_time() {
+        let nameless = stop("unknown", &at(12));
+        let line = nameless.replace("reply", "line");
+        let marked = [mark(14, "contaminated", &[&line], "")];
+
+        assert_eq!(update(&marked, &[], false), None);
+        assert!(is_held(&marked));
+
+        for clear in [&line, &nameless] {
+            let cleared = [&marked[..], &[mark(15, "cleared", &[clear], "")]].concat();
+
+            assert!(!is_held(&cleared), "{clear}");
+        }
+    }
+
+    #[test]
+    fn update_tells_a_new_stop_from_any_other_change() {
+        let (one, two) = (stop("m-1", &at(12)), stop("m-2", &at(13)));
+        let marked = [mark(14, "contaminated", &[&one], "")];
+        let cleared = [&marked[..], &[mark(15, "cleared", &[&one], "")]].concat();
+
+        let has_new_stop = |lines: &[String], found: &[&String], is_live| {
+            let found: Vec<Evidence> = found.iter().map(|stop| evidence(stop)).collect();
+
+            marks_from(0, lines)
+                .update(&text("local_1"), &found, is_live, Moment::now())
+                .map(|change| change.has_new_stop)
+        };
+
+        assert_eq!(has_new_stop(&[], &[&one], true), Some(true));
+        assert_eq!(has_new_stop(&marked, &[&one, &two], true), Some(true));
+        assert_eq!(has_new_stop(&cleared, &[&one, &two], true), Some(true));
+
+        // A rewind undid it.
+        assert_eq!(has_new_stop(&marked, &[&one], false), Some(false));
+        assert_eq!(has_new_stop(&marked, &[&one], true), None);
     }
 
     #[test]
