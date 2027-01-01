@@ -823,6 +823,40 @@ fn turns_keeps_a_time_range() {
     });
 }
 
+/// A message from before any time in its transcript could be from before the range's start,
+/// which can be when a person cleared a stop. So it's only in a range without one.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_keeps_a_message_from_an_unknown_time_only_without_a_start() {
+    Harness::test(|harness| {
+        let no_time = serde_json::json!({"timestamp": null});
+
+        Session::with_transcript(
+            harness,
+            "local_1",
+            "t1",
+            &[
+                record::with(session::prompt("p1", "12:00", "No time"), &no_time),
+                session::prompt("p2", "12:10", "Go."),
+            ],
+        );
+
+        let start = "2026-12-01T12:10:00Z";
+        let end = "2026-12-01T12:20:00Z";
+        let go = "[2026-12-01T12:10:00.000Z] user: Go.";
+
+        for (range, expected) in [
+            (&["--from", start][..], &[go][..]),
+            (&["--from", start, "--until", end], &[go]),
+            (&["--until", end], &["user: No time", go]),
+        ] {
+            let printed = turns(harness, range);
+
+            assert_eq!(printed[1..printed.len() - 1], *expected, "{range:?}");
+        }
+    });
+}
+
 /// A limit ends a read after the last turn that fits whole, or if none does, after the last
 /// message that fits. What's read from there on is the rest.
 #[test]
