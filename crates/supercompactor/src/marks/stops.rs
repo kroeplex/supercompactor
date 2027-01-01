@@ -14,7 +14,7 @@ use crate::time;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Stop<'a> {
     /// The ID of its message, if that can be read.
-    message: Option<&'a Text>,
+    pub message: Option<&'a Text>,
     transcript: &'a Text,
 
     /// When it was, if that can be read.
@@ -24,9 +24,9 @@ pub struct Stop<'a> {
     /// as nothing else tells them apart.
     number: Option<usize>,
 
-    /// Whether it's a line that can't be read, and its name is known. Its time is another
-    /// message's then, or the switch-on's, and tells it from nothing.
-    is_line: bool,
+    /// Whether it's a line that can't be read, and its name is known. Its time can be another
+    /// message's then, or the switch-on's, so it tells it from nothing.
+    pub is_line: bool,
 }
 
 /// The stops that are this evidence, each in its place.

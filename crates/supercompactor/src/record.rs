@@ -63,9 +63,10 @@ pub struct Evidence {
     /// such as `t1:104`.
     pub message: Text,
 
-    /// Its time, as the transcript has it, or `unknown` if it has none. A `line` has that of the
-    /// message before it, or else of the one after it. But if it can be from after marked sessions
-    /// came to be held, and that message isn't, it has the time when they did.
+    /// Its time, as the transcript has it, or `unknown` if it has none. A `line` that has
+    /// none has that of the message before it, or else of the one after it. But if it can be from
+    /// after marked sessions came to be held, and that message isn't, it has the time when they
+    /// did.
     pub time: Text,
 
     /// The ID of the transcript that it's in.

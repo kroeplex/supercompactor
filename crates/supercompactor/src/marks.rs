@@ -184,10 +184,27 @@ impl<'a> Standing<'a> {
         switched_on.is_some_and(|switched_on| !self.holding.is_empty() || is_after(switched_on))
     }
 
-    /// When the hold starts that the latest record is part of: some time before its first stop, or
-    /// before the record if that's earlier, as it is without a stop. If nothing says when its first
-    /// stop was, that's the epoch.
-    fn start(&self) -> DateTime<Utc> {
+    /// When each stop was, as far as that can be read. If a line's time was corrected, so that it
+    /// holds the session, the one from before that is left out.
+    fn times(&self, switched_on: Option<DateTime<Utc>>) -> impl Iterator<Item = DateTime<Utc>> {
+        let is_corrected = move |stop: &Stop<'_>| {
+            stop.is_line
+                && stop.time < switched_on
+                && self.stops.iter().any(|other| {
+                    other.is_line && other.message == stop.message && other.time >= switched_on
+                })
+        };
+
+        self.stops
+            .iter()
+            .filter(move |stop| !is_corrected(stop))
+            .filter_map(|stop| stop.time)
+    }
+
+    /// When the hold starts that the latest record is part of, if marked sessions are held since
+    /// `switched_on`: some time before its first stop, or before the record if that's earlier, as
+    /// it is without a stop. If nothing says when its first stop was, that's the epoch.
+    fn start(&self, switched_on: Option<DateTime<Utc>>) -> DateTime<Utc> {
         let has_news = |entry: &Entry| entry.stops().iter().any(|stop| !self.cleared.has(stop));
 
         let is_unknown = self.stops.iter().any(|stop| stop.time.is_none())
@@ -196,9 +213,7 @@ impl<'a> Standing<'a> {
                 .iter()
                 .any(|entry| !entry.is_readable && !has_news(entry));
 
-        self.stops
-            .iter()
-            .filter_map(|stop| stop.time)
+        self.times(switched_on)
             .chain(self.latest)
             .min()
             .filter(|_| !is_unknown)
@@ -280,7 +295,7 @@ fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
         standing.notice(entry);
 
         if standing.is_held(switched_on) {
-            let start = standing.start();
+            let start = standing.start(switched_on);
 
             match holds.last_mut().filter(|hold| hold.end.is_none()) {
                 Some(hold) => hold.start = hold.start.min(start),
@@ -533,8 +548,7 @@ impl<'a> Marks<'a> {
     /// When the first stop on `session` was that nobody cleared, as far as that can be read.
     pub fn first_stop(&self, session: &Text) -> Option<DateTime<Utc>> {
         self.of(session)
-            .flat_map(|entries| Standing::of(entries).stops)
-            .filter_map(|stop| stop.time)
+            .filter_map(|entries| Standing::of(entries).times(self.switched_on()).min())
             .min()
     }
 
@@ -1489,6 +1503,24 @@ mod tests {
             ]
             .concat()
         ));
+    }
+
+    #[test]
+    fn holds_start_at_a_lines_corrected_time() {
+        let line = |hour| stop("t-1:104", &at(hour)).replace("reply", "line");
+        let corrected = [
+            mark(14, "contaminated", &[&line(10)], ""),
+            mark(15, "contaminated", &[&line(12)], ""),
+        ];
+        let first_stop = |hour| marks_from(hour, &corrected).first_stop(&text("local_1"));
+        let holds = |hour| marks_from(hour, &corrected).holds(&text("local_1"));
+
+        assert_eq!(holds(12), [hold(11, None)]);
+        assert_eq!(first_stop(12), Some(moment(12)));
+
+        // For a machine that has holding on for longer, both times count.
+        assert_eq!(holds(9), [hold(9, None)]);
+        assert_eq!(first_stop(9), Some(moment(10)));
     }
 
     #[test]

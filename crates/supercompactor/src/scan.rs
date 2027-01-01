@@ -156,6 +156,41 @@ mod tests {
         (mark, free)
     }
 
+    /// This hour of the first.
+    fn hour(hour: u32) -> Moment {
+        Moment::parse(&format!("2026-12-01T{hour}:00:00Z")).unwrap()
+    }
+
+    /// The line of the record that a mark makes at this hour.
+    fn line(mark: &record::Mark, at: u32) -> String {
+        let alpha = Subject::parse("alpha").unwrap();
+        let record = mark.to_record(&alpha, &Text::unknown(), hour(at));
+
+        record.to_json().as_str().to_owned()
+    }
+
+    /// Scans a session at this hour, and adds what changed to the lines of its log. Gives that
+    /// change too, and whether the session is held.
+    fn scan_at(
+        lines: &mut Vec<String>,
+        session: &Session,
+        setting: &Setting,
+        at: u32,
+    ) -> (Option<Change>, bool) {
+        let log = Log::new(vec![OfBranch {
+            name: "main".into(),
+            contents: Ok(lines.join("\n").into()),
+        }]);
+        let id = Id::parse("local_1").unwrap();
+        let mut marks = Marks::new(&log, setting);
+        let change = scan(&mut marks, &id, &session.history(), hour(at));
+        let is_held = matches!(marks.judge(&name(&id)), Verdict::Held { .. });
+
+        lines.extend(change.iter().map(|change| line(&change.mark, at)));
+
+        (change, is_held)
+    }
+
     #[test]
     fn scan_holds_a_session_wherever_its_stop_is() {
         let (prompt, stop) = (testing::prompt("m1", 2), testing::stopped_reply("m2", 2));
@@ -349,73 +384,58 @@ mod tests {
             |id: &str, hour: u32| testing::prompt(id, 1).replace("T12:00", &format!("T{hour}:00"));
         let broken = r#"{"type": "assis"#.to_owned();
         let session = Session::new(&[&[at("m1", 11), broken, at("m3", 13)]]);
-        let id = Id::parse("local_1").unwrap();
+
         let noon: Setting = Ok(time::parse("2026-12-01T12:00:00Z"));
+        let later: Setting = Ok(time::parse("2026-12-01T13:30:00Z"));
 
-        // The first scan is at `hour`, by another setting, and then somebody made this record.
-        let scan_twice = |first: &Setting, hour: u32, then: &str| {
-            let now = |hour| {
-                let time = time::parse(&format!("2026-12-01T{hour}:00:00Z"));
-
-                Moment::new(time.unwrap()).unwrap()
-            };
-            let alpha = Subject::parse("alpha").unwrap();
-            let log = Log::default();
-            let mut marks = Marks::new(&log, first);
-            let change = scan(&mut marks, &id, &session.history(), now(hour)).unwrap();
-            let record = change.mark.to_record(&alpha, &Text::unknown(), now(hour));
-            let line = record.to_json().as_str().to_owned();
-
-            let log = Log::new(vec![OfBranch {
-                name: "main".into(),
-                contents: Ok(format!("{line}{then}").into()),
-            }]);
-            let mut marks = Marks::new(&log, &noon);
-            let change = scan(&mut marks, &id, &session.history(), now(20));
-            let is_held = matches!(marks.judge(&name(&id)), Verdict::Held { .. });
-
-            // It's said only once.
-            assert_eq!(
-                scan(&mut marks, &id, &session.history(), now(21)),
-                None,
-                "{first:?}"
-            );
-
-            let changed = change.map(|change| {
-                let [line] = &change.mark.evidence[..] else {
-                    panic!("{change:?}");
-                };
-
-                (line.time.as_str().to_owned(), change.has_new_stop)
-            });
-
-            (changed, is_held)
-        };
-        let corrected = (Some(("2026-12-01T12:00:00Z".to_owned(), false)), true);
-
-        for first in [
-            Ok(None),
-            Err(NoHome.into()),
-            Ok(time::parse("2026-12-01T13:30:00Z")),
+        // The second of the switch-on is soon enough too.
+        for (first, hour) in [
+            (&Ok(None), 14),
+            (&Ok(None), 12),
+            (&Err(NoHome.into()), 14),
+            (&later, 14),
         ] {
-            assert_eq!(scan_twice(&first, 14, ""), corrected, "{first:?}");
+            let mut lines = Vec::new();
+            let _ = scan_at(&mut lines, &session, first, hour);
+
+            // What's corrected isn't a new stop, and it's said only once.
+            let (change, is_held) = scan_at(&mut lines, &session, &noon, 20);
+            let change = change.unwrap();
+
+            assert_eq!(
+                change.mark.evidence[0].time.as_str(),
+                "2026-12-01T12:00:00Z"
+            );
+            assert_eq!(change.mark.evidence.len(), 1);
+            assert!(!change.has_new_stop);
+            assert!(is_held, "{first:?}");
+            assert_eq!(scan_at(&mut lines, &session, &noon, 21), (None, true));
         }
 
-        // Nothing changes if it's known already, and a clear stands.
-        let clear = format!(
-            concat!(
-                "\n",
-                r#"{{"time":"2026-12-01T15:00:00Z","subject":"alpha","type":"contaminated""#,
-                r#","topic":"stopped","title":"Cleared","text":"A line.","audience":"team""#,
-                r#","session":"local_1","reason":"refusal","state":"cleared","by":"Ada""#,
-                r#","evidence":[{{"message":"t1:{}","time":"2026-12-01T11:00:00Z""#,
-                r#","transcript":"t1","kind":"line"}}]}}"#
-            ),
-            at("m1", 11).len() + 1
-        );
+        // If it can't be read when it was first recorded, that's no reason to let it go.
+        let mut lines = Vec::new();
+        let _ = scan_at(&mut lines, &session, &Ok(None), 14);
+        lines[0] = lines[0].replace("2026-12-01T14:00:00Z", "once");
 
-        assert_eq!(scan_twice(&noon, 14, ""), (None, true));
-        assert_eq!(scan_twice(&Ok(None), 14, &clear), (None, false));
+        assert!(scan_at(&mut lines, &session, &noon, 20).1);
+        assert!(lines.len() > 1);
+
+        // Nothing changes if it's known from the start, and a clear stands.
+        let mut lines = Vec::new();
+        let _ = scan_at(&mut lines, &session, &noon, 14);
+
+        assert_eq!(scan_at(&mut lines, &session, &noon, 20), (None, true));
+
+        let mut lines = Vec::new();
+        let (change, _) = scan_at(&mut lines, &session, &Ok(None), 14);
+        let clear = record::Mark {
+            state: record::State::Cleared,
+            by: record::OneLine::new(Text::parse("Ada").unwrap()),
+            ..change.unwrap().mark
+        };
+        lines.push(line(&clear, 15));
+
+        assert_eq!(scan_at(&mut lines, &session, &noon, 20), (None, false));
     }
 
     #[test]
