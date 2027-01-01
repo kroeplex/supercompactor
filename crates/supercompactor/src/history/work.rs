@@ -6,16 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::btree_map::Entry;
 use std::fs::File;
-use std::io;
-use std::path::Path;
 
 use chrono::DateTime;
 use chrono::Utc;
 
 use crate::files::Unreadable;
 use crate::history::History;
+use crate::history::files::Files;
 use crate::index::Index;
 use crate::index::again;
 use crate::index::again::CallPlace;
@@ -57,31 +55,7 @@ struct Source<'a> {
     call: CallPlace,
 }
 
-/// The transcripts that were opened to read a few of their lines again, by path.
-#[derive(Default)]
-struct Files<'a>(BTreeMap<&'a Path, File>);
-
 impl<'a> Files<'a> {
-    /// What `read` gives for the transcript with this index.
-    fn read<T>(
-        &mut self,
-        index: &'a Index,
-        read: impl FnOnce(&File) -> io::Result<T>,
-    ) -> Result<T, Unreadable> {
-        let path = index.path().unwrap_or(Path::new(""));
-
-        let file = match self.0.entry(path) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => File::open(path).map(|file| entry.insert(file)),
-        };
-
-        file.and_then(|file| read(file))
-            .map_err(|error| Unreadable {
-                path: path.to_path_buf(),
-                error,
-            })
-    }
-
     /// The name of the tool that a call is of, and what the call does.
     fn call(&mut self, source: Source<'a>) -> Result<(String, Action), Unreadable> {
         self.read(source.index, |file| again::call(file, source.call))
