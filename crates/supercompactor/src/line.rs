@@ -21,6 +21,8 @@ use std::io::BufRead;
 
 use chrono::DateTime;
 use chrono::Utc;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::json::Object;
 use crate::json::Value;
@@ -60,7 +62,7 @@ fn reply_part<'a>(block: &Object<'a>) -> Option<ReplyPart<'a>> {
 }
 
 /// Where a main-thread message leaves the turn it's in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Turn {
     UnderWay,
 

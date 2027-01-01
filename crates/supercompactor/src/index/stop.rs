@@ -1,17 +1,19 @@
 //! The stopped replies of a transcript, and the lines that could be hiding one.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io;
 
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::index::follow::Findings;
 use crate::index::message::MessageId;
 use crate::line::Entry;
 use crate::line::Line;
 
 /// A reply that the model's safeguards stopped, or a line that could be hiding one.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Stop {
     /// The reply's ID. `None` for a line that can't be read, and for a reply without an ID:
     /// only its place can name either.
@@ -20,29 +22,13 @@ pub struct Stop {
     /// The byte where its line starts.
     pub place: u64,
 
-    /// When it was, as the transcript writes it, if that's known. Without an ID, it's when the
+    /// When it was, as the transcript writes it, if that's a time. Without an ID, it's when the
     /// last message before it with a time was written.
     pub time: Option<String>,
 }
 
-impl Stored for Stop {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.id.store(output);
-        self.place.store(output);
-        self.time.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            id: Stored::load(input)?,
-            place: Stored::load(input)?,
-            time: Stored::load(input)?,
-        })
-    }
-}
-
 /// A transcript's stops. It's all that's kept of a subagent's transcript.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Stops {
     /// Each of them, in order, one given twice included.
     pub stops: Vec<Stop>,
@@ -63,7 +49,7 @@ impl Stops {
 
     fn note_entry(&mut self, place: u64, entry: &Entry<'_>) {
         let id = MessageId::of_entry(entry);
-        let written = || entry.timestamp().map(|time| time.into_owned());
+        let written = || entry.time().and(entry.timestamp()).map(Cow::into_owned);
 
         if entry.is_stopped_reply() {
             match &id {
@@ -76,8 +62,8 @@ impl Stops {
             }
         }
 
-        if id.is_some() && entry.time().is_some() {
-            self.last_time = written();
+        if id.is_some() {
+            self.last_time = written().or(self.last_time.take());
         }
     }
 }
@@ -91,20 +77,6 @@ impl Findings for Stops {
         }
 
         Ok(())
-    }
-}
-
-impl Stored for Stops {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.stops.store(output);
-        self.last_time.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            stops: Stored::load(input)?,
-            last_time: Stored::load(input)?,
-        })
     }
 }
 
@@ -146,6 +118,13 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn note_keeps_no_time_that_isnt_one() {
+        let refusal = r#"{"type": "assistant", "uuid": "m1", "timestamp": "once the key is in", "message": {"stop_reason": "refusal"}}"#;
+
+        assert_eq!(stops(&[refusal]), [stop(Some("m1"), 0, None)]);
     }
 
     #[test]

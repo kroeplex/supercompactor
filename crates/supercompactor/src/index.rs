@@ -2,7 +2,7 @@
 //! takes in the transcripts of its subagents, holds places in them instead of their texts, and
 //! is brought up to date by reading only what was added.
 
-pub mod bytes;
+pub mod digest;
 pub mod again;
 pub mod follow;
 pub mod message;
@@ -17,8 +17,6 @@ use std::path::PathBuf;
 
 use crate::files::Unreadable;
 use crate::id::Id;
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
 use crate::index::contents::Contents;
 use crate::index::follow::Followed;
 use crate::index::stop::Stop;
@@ -53,9 +51,8 @@ impl Index {
 
     /// Brings it up to date with the transcript as it's found now, by reading what was added
     /// to it and to its subagents'. What it says after that is what a full read would, so it
-    /// knows nothing of a file that isn't found any more. After a failure it's incomplete, and
-    /// has to be updated again before it's used.
-    pub fn update(&mut self, transcript: &Transcript) -> Result<(), Unreadable> {
+    /// knows nothing of a file that isn't found any more.
+    pub fn update(mut self, transcript: &Transcript) -> Result<Self, Unreadable> {
         self.id.clone_from(&transcript.id);
         self.path.clone_from(&transcript.path);
 
@@ -76,7 +73,7 @@ impl Index {
             self.unsaved += subagent.read_on(path)?;
         }
 
-        Ok(())
+        Ok(self)
     }
 
     /// The transcript's ID.
@@ -104,37 +101,20 @@ impl Index {
         })
     }
 
-    /// Writes what was read, and not which transcript it is, which whoever loads it knows.
-    fn store(&self, output: &mut Vec<u8>) {
-        self.own.store(output);
-
-        // A path that isn't UTF-8 is left out, and so read from its start the next time.
-        let subagents: Vec<(&str, &Followed<Stops>)> = self
-            .subagents
-            .iter()
-            .filter_map(|(path, subagent)| Some((path.to_str()?, subagent)))
-            .collect();
-
-        (subagents.len() as u64).store(output);
-
-        for (path, subagent) in subagents {
-            path.to_owned().store(output);
-            subagent.store(output);
-        }
+    /// What was read, as a cache keeps it: not which transcript it is, which whoever loads it
+    /// knows. It fails if a path isn't UTF-8.
+    fn to_bytes(&self) -> postcard::Result<Vec<u8>> {
+        postcard::to_extend(&(&self.own, &self.subagents), Vec::new())
     }
 
-    fn load(id: &Id, input: &mut Input<'_>) -> Option<Self> {
-        let own = Stored::load(input)?;
-        let subagents: Vec<(String, Followed<Stops>)> = Stored::load(input)?;
+    fn from_bytes(id: &Id, bytes: &[u8]) -> Option<Self> {
+        let (own, subagents) = postcard::from_bytes(bytes).ok()?;
 
         Some(Self {
             id: id.clone(),
             path: None,
             own,
-            subagents: subagents
-                .into_iter()
-                .map(|(path, subagent)| (path.into(), subagent))
-                .collect(),
+            subagents,
             unsaved: 0,
         })
     }
@@ -148,10 +128,7 @@ mod tests {
 
     /// The index of a transcript that's read from its start.
     fn read(transcript: &Transcript) -> Index {
-        let mut index = Index::new(&transcript.id);
-        index.update(transcript).unwrap();
-
-        index
+        Index::new(&transcript.id).update(transcript).unwrap()
     }
 
     /// Checks that two indexes say the same, whatever was saved of them.
@@ -178,8 +155,7 @@ mod tests {
             ..whole.clone()
         };
 
-        let mut index = read(&whole);
-        index.update(&gone).unwrap();
+        let index = read(&whole).update(&gone).unwrap();
 
         assert_eq!(index.contents(), &Contents::default());
         assert_eq!(index.subagent_stops().count(), 1);
@@ -203,9 +179,9 @@ mod tests {
             )],
         };
 
-        let mut index = read(&found("old", 1));
+        let index = read(&found("old", 1));
         let moved = found("new", 2);
-        index.update(&moved).unwrap();
+        let index = index.update(&moved).unwrap();
 
         assert_eq!(index.contents().messages.len(), 1);
         check(index, read(&moved));

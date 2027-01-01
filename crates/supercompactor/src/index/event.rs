@@ -7,18 +7,18 @@ use std::io;
 
 use chrono::DateTime;
 use chrono::Utc;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::index::again;
 use crate::index::again::CallPlace;
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
 use crate::line::arrival::Arrival;
 use crate::line::call::Action;
 use crate::line::call::Background;
 use crate::line::result::ToolResult;
 
 /// A scheduled prompt. Its text is in the call that set it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ScheduledPrompt {
     pub id: String,
     pub call: CallPlace,
@@ -27,6 +27,7 @@ pub struct ScheduledPrompt {
     pub is_recurring: bool,
 
     /// When it expires, if it does and that's known.
+    #[serde(with = "chrono::serde::ts_microseconds_option")]
     pub expires: Option<DateTime<Utc>>,
 }
 
@@ -51,26 +52,8 @@ impl ScheduledPrompt {
     }
 }
 
-impl Stored for ScheduledPrompt {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.id.store(output);
-        self.call.store(output);
-        self.is_recurring.store(output);
-        self.expires.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            id: Stored::load(input)?,
-            call: Stored::load(input)?,
-            is_recurring: Stored::load(input)?,
-            expires: Stored::load(input)?,
-        })
-    }
-}
-
 /// Something that happened.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Event {
     /// A call, by this ID, started a subagent, so its result is the subagent's report.
     AgentCalled(String),
@@ -99,7 +82,7 @@ pub enum Event {
     PromptsKept(BTreeSet<String>),
 
     /// Some scheduled prompt arrived, at this time if that's known.
-    PromptArrived(Option<DateTime<Utc>>),
+    PromptArrived(#[serde(with = "chrono::serde::ts_microseconds_option")] Option<DateTime<Utc>>),
 
     /// A change to the task list was accepted.
     PlanChanged {
@@ -116,96 +99,8 @@ pub enum Event {
     Answered(String),
 }
 
-impl Stored for Event {
-    fn store(&self, output: &mut Vec<u8>) {
-        match self {
-            Self::AgentCalled(call) => {
-                0_u8.store(output);
-                call.store(output);
-            }
-            Self::AgentRan { agent, call } => {
-                1_u8.store(output);
-                agent.store(output);
-                call.store(output);
-            }
-            Self::AgentResumed { agent, call } => {
-                2_u8.store(output);
-                agent.store(output);
-                call.store(output);
-            }
-            Self::TaskStarted { task, call } => {
-                3_u8.store(output);
-                task.store(output);
-                call.store(output);
-            }
-            Self::TaskEnded(task) => {
-                4_u8.store(output);
-                task.store(output);
-            }
-            Self::PromptSet(prompt) => {
-                5_u8.store(output);
-                prompt.store(output);
-            }
-            Self::PromptEnded(prompt) => {
-                6_u8.store(output);
-                prompt.store(output);
-            }
-            Self::PromptsKept(prompts) => {
-                7_u8.store(output);
-                prompts.store(output);
-            }
-            Self::PromptArrived(time) => {
-                8_u8.store(output);
-                time.store(output);
-            }
-            Self::PlanChanged { call, is_whole } => {
-                9_u8.store(output);
-                call.store(output);
-                is_whole.store(output);
-            }
-            Self::WrappedUp => 10_u8.store(output),
-            Self::Answered(call) => {
-                11_u8.store(output);
-                call.store(output);
-            }
-        }
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        let event = match u8::load(input)? {
-            0 => Self::AgentCalled(Stored::load(input)?),
-            1 => Self::AgentRan {
-                agent: Stored::load(input)?,
-                call: Stored::load(input)?,
-            },
-            2 => Self::AgentResumed {
-                agent: Stored::load(input)?,
-                call: Stored::load(input)?,
-            },
-            3 => Self::TaskStarted {
-                task: Stored::load(input)?,
-                call: Stored::load(input)?,
-            },
-            4 => Self::TaskEnded(Stored::load(input)?),
-            5 => Self::PromptSet(Stored::load(input)?),
-            6 => Self::PromptEnded(Stored::load(input)?),
-            7 => Self::PromptsKept(Stored::load(input)?),
-            8 => Self::PromptArrived(Stored::load(input)?),
-            9 => Self::PlanChanged {
-                call: Stored::load(input)?,
-                is_whole: Stored::load(input)?,
-            },
-            10 => Self::WrappedUp,
-            11 => Self::Answered(Stored::load(input)?),
-            _ => None?,
-        };
-
-        Some(event)
-    }
-}
-
 /// What the result of a call tells.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Awaited {
     /// Nothing that anything here depends on.
     Nothing,
@@ -220,39 +115,8 @@ pub enum Awaited {
     Start(Background),
 }
 
-impl Stored for Awaited {
-    fn store(&self, output: &mut Vec<u8>) {
-        let number: u8 = match self {
-            Self::Nothing => 0,
-            Self::Plan { is_whole: false } => 1,
-            Self::Plan { is_whole: true } => 2,
-            Self::Prompt => 3,
-            Self::Start(Background::Command) => 4,
-            Self::Start(Background::Agent) => 5,
-            Self::Start(Background::Message) => 6,
-        };
-
-        number.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        let awaited = match u8::load(input)? {
-            0 => Self::Nothing,
-            1 => Self::Plan { is_whole: false },
-            2 => Self::Plan { is_whole: true },
-            3 => Self::Prompt,
-            4 => Self::Start(Background::Command),
-            5 => Self::Start(Background::Agent),
-            6 => Self::Start(Background::Message),
-            _ => None?,
-        };
-
-        Some(awaited)
-    }
-}
-
 /// A call that still waits for its result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OpenCall {
     pub place: CallPlace,
     pub awaited: Awaited,
@@ -310,19 +174,5 @@ impl OpenCall {
                 .collect()
             }
         }
-    }
-}
-
-impl Stored for OpenCall {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.place.store(output);
-        self.awaited.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            place: Stored::load(input)?,
-            awaited: Stored::load(input)?,
-        })
     }
 }

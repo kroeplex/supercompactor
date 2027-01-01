@@ -4,14 +4,15 @@ use std::fs::File;
 use std::fs::Metadata;
 use std::io;
 use std::io::BufReader;
-use std::io::Read as _;
+use std::io::Read;
 use std::path::Path;
+
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::files::Unreadable;
 use crate::index::again::Onward;
-use crate::index::bytes;
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
+use crate::index::digest;
 use crate::line::Line;
 use crate::line::Lines;
 
@@ -28,7 +29,7 @@ pub trait Findings: Clone + Default {
 }
 
 /// Which file a path leads to, and its state.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct Identity {
     device: u64,
     inode: u64,
@@ -65,22 +66,6 @@ impl Identity {
     }
 }
 
-impl Stored for Identity {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.device.store(output);
-        self.inode.store(output);
-        self.changed.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            device: Stored::load(input)?,
-            inode: Stored::load(input)?,
-            changed: Stored::load(input)?,
-        })
-    }
-}
-
 /// The digest of the bytes of `file` just before `place`.
 fn digest_before(file: &File, place: u64) -> io::Result<u64> {
     let start = place.saturating_sub(TAIL as u64);
@@ -89,11 +74,46 @@ fn digest_before(file: &File, place: u64) -> io::Result<u64> {
         .take(place - start)
         .read_to_end(&mut tail)?;
 
-    Ok(bytes::digest(&tail))
+    Ok(digest::of(&tail))
+}
+
+/// A file's bytes as they're read, with the length and the digest of each piece.
+struct Pieces<'a> {
+    input: Onward<'a>,
+    read: Vec<(usize, u64)>,
+}
+
+impl Read for Pieces<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.input.read(buffer)?;
+        self.read.push((length, digest::of(&buffer[..length])));
+
+        Ok(length)
+    }
+}
+
+/// Whether `file` still holds the pieces that were read of it, from byte `start` on.
+fn holds(file: &File, start: u64, pieces: &[(usize, u64)]) -> io::Result<bool> {
+    let mut input = Onward::new(file, start);
+    let mut piece = Vec::with_capacity(BUFFER);
+
+    for (length, digest) in pieces {
+        piece.clear();
+        input
+            .by_ref()
+            .take(*length as u64)
+            .read_to_end(&mut piece)?;
+
+        if digest::of(&piece) != *digest {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 /// A file that only grows, as far as it was read.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Followed<F> {
     /// The file, as it was just before it was last read.
     file: Identity,
@@ -109,6 +129,7 @@ pub struct Followed<F> {
 
     /// What they hold together with the last line, if that lacks its newline and is an entry
     /// all the same. The next read takes that line again.
+    #[serde(skip)]
     ahead: Option<F>,
 }
 
@@ -133,11 +154,14 @@ impl<F: Findings> Followed<F> {
     }
 
     /// Reads the lines of `file` from the place it was read to, and gives how many bytes the
-    /// whole ones take.
+    /// whole ones take. It fails if anything but an append changes the file meanwhile.
     fn read_lines(&mut self, file: &File) -> io::Result<u64> {
         let start = self.read_to;
-        let input = BufReader::with_capacity(BUFFER, Onward::new(file, start));
-        let mut lines = Lines::new(input, start);
+        let mut pieces = Pieces {
+            input: Onward::new(file, start),
+            read: Vec::new(),
+        };
+        let mut lines = Lines::new(BufReader::with_capacity(BUFFER, &mut pieces), start);
         self.ahead = None;
 
         while let Some((place, line)) = lines.read()? {
@@ -154,6 +178,12 @@ impl<F: Findings> Followed<F> {
 
         self.read_to = lines.end();
         self.before = digest_before(file, self.read_to)?;
+
+        // What the lines were found to hold has to be what's there, or it would never be
+        // noticed: from here on, only the last bytes are compared.
+        if Identity::of(&file.metadata()?) != self.file && !holds(file, start, &pieces.read)? {
+            return Err(io::Error::other("it changed while it was being read"));
+        }
 
         Ok(self.read_to - start)
     }
@@ -195,53 +225,34 @@ impl<F: Findings> Followed<F> {
     }
 }
 
-impl<F: Stored> Stored for Followed<F> {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.file.store(output);
-        self.read_to.store(output);
-        self.before.store(output);
-        self.whole.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            file: Stored::load(input)?,
-            read_to: Stored::load(input)?,
-            before: Stored::load(input)?,
-            whole: Stored::load(input)?,
-            ahead: None,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use std::cell::Cell;
     use std::io::Write as _;
     use std::path::PathBuf;
 
     use crate::testing;
 
+    thread_local! {
+        /// What happens to a file while it's being read, once the first line was.
+        static MEANWHILE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
     /// The places of the lines that were read, and of those that are broken.
-    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
     struct Places(Vec<(u64, bool)>);
 
     impl Findings for Places {
         fn note(&mut self, place: u64, line: &Line<'_>, _: &File) -> io::Result<()> {
             self.0.push((place, matches!(line, Line::Broken)));
 
+            if let Some(change) = MEANWHILE.take() {
+                change();
+            }
+
             Ok(())
-        }
-    }
-
-    impl Stored for Places {
-        fn store(&self, output: &mut Vec<u8>) {
-            self.0.store(output);
-        }
-
-        fn load(input: &mut Input<'_>) -> Option<Self> {
-            Stored::load(input).map(Self)
         }
     }
 
@@ -339,6 +350,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn read_on_fails_if_the_file_is_changed_while_its_read() {
+        // A line is overwritten with one of its length, one is removed, and all but one are.
+        for text in ["[]\n{}\n{}\n", "{}\n{}\n", "{}\n"] {
+            let tree = tempfile::tempdir().unwrap();
+            let path = testing::write(&tree.path().join("a1.jsonl"), "{}\n{}\n{}\n");
+            let mut followed: Followed<Places> = Followed::default();
+
+            let changed = path.clone();
+            MEANWHILE.set(Some(Box::new(move || {
+                testing::write(&changed, text);
+            })));
+
+            assert_eq!(followed.read_on(&path).unwrap_err().path, path);
+            assert_eq!(followed.read_on(&path).unwrap(), text.len() as u64);
+
+            let mut fresh = Followed::default();
+            fresh.read_on(&path).unwrap();
+            assert_eq!(followed, fresh);
+        }
+    }
+
+    #[test]
+    fn read_on_takes_what_an_append_leaves_as_it_was() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = testing::write(&tree.path().join("a1.jsonl"), "{}\n{}\n");
+        let mut followed: Followed<Places> = Followed::default();
+
+        let grown = path.clone();
+        MEANWHILE.set(Some(Box::new(move || append(&grown, "{\n"))));
+
+        followed.read_on(&path).unwrap();
+        followed.read_on(&path).unwrap();
+
+        assert_eq!(followed.found().0, [(0, false), (3, false), (6, true)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn is_done_only_while_nothing_about_the_file_changes() {
         let tree = tempfile::tempdir().unwrap();
         let (path, mut followed) = followed(&tree);
@@ -370,6 +419,24 @@ mod tests {
     }
 
     #[test]
+    fn holds_compares_every_piece() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = testing::write(&tree.path().join("a1.jsonl"), "0123456789");
+        let file = File::open(path).unwrap();
+        let holds = |texts: [&str; 2]| {
+            let pieces = texts.map(|text| (text.len(), digest::of(text.as_bytes())));
+
+            holds(&file, 2, &pieces).unwrap()
+        };
+
+        assert!(holds(["234", "56789"]));
+        assert!(holds(["234", ""]));
+        assert!(!holds(["235", "56789"]));
+        assert!(!holds(["234", "56799"]));
+        assert!(!holds(["234", "567890"]));
+    }
+
+    #[test]
     fn digest_before_covers_the_last_bytes_alone() {
         let tree = tempfile::tempdir().unwrap();
         let tail = "b".repeat(4096);
@@ -378,10 +445,10 @@ mod tests {
 
         assert_eq!(
             digest_before(&file, 4097).unwrap(),
-            bytes::digest(tail.as_bytes())
+            digest::of(tail.as_bytes())
         );
-        assert_eq!(digest_before(&file, 1).unwrap(), bytes::digest(b"a"));
-        assert_eq!(digest_before(&file, 0).unwrap(), bytes::digest(b""));
+        assert_eq!(digest_before(&file, 1).unwrap(), digest::of(b"a"));
+        assert_eq!(digest_before(&file, 0).unwrap(), digest::of(b""));
     }
 
     #[test]
@@ -392,9 +459,8 @@ mod tests {
         followed.read_on(&path).unwrap();
         assert!(followed.ahead.is_some());
 
-        let mut output = Vec::new();
-        followed.store(&mut output);
-        let mut loaded: Followed<Places> = Stored::load(&mut Input(&output)).unwrap();
+        let saved = postcard::to_extend(&followed, Vec::new()).unwrap();
+        let mut loaded: Followed<Places> = postcard::from_bytes(&saved).unwrap();
 
         assert_eq!(loaded.found().0.len(), 2);
         assert_eq!(loaded.read_on(&path).unwrap(), 0);

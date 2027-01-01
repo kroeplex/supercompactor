@@ -8,8 +8,9 @@ use std::io::Read;
 use std::io::Seek as _;
 use std::io::SeekFrom;
 
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::line::Entry;
 use crate::line::Line;
 use crate::line::Lines;
@@ -62,27 +63,13 @@ pub fn entry<T>(
 }
 
 /// Where a tool call is in a transcript.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CallPlace {
     /// The byte where the line that makes it starts.
     pub line: u64,
 
     /// How many calls that line makes before it.
     pub number: u32,
-}
-
-impl Stored for CallPlace {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.line.store(output);
-        self.number.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        Some(Self {
-            line: Stored::load(input)?,
-            number: Stored::load(input)?,
-        })
-    }
 }
 
 /// The name of the tool that the call at `place` is of, and what the call does.

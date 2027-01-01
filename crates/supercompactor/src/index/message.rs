@@ -4,14 +4,14 @@ use std::fmt;
 
 use chrono::DateTime;
 use chrono::Utc;
+use serde::Deserialize;
+use serde::Serialize;
 
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
 use crate::line::Entry;
 use crate::line::Turn;
 
 /// A message's ID, which a transcript can give twice, and another can copy.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum MessageId {
     /// A UUID written the usual way, as nearly all are.
     Uuid([u8; 16]),
@@ -61,38 +61,16 @@ impl fmt::Display for MessageId {
     }
 }
 
-impl Stored for MessageId {
-    fn store(&self, output: &mut Vec<u8>) {
-        match self {
-            Self::Uuid(bytes) => {
-                0_u8.store(output);
-                bytes.store(output);
-            }
-            Self::Text(text) => {
-                1_u8.store(output);
-                text.clone().into_string().store(output);
-            }
-        }
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        match u8::load(input)? {
-            0 => Some(Self::Uuid(Stored::load(input)?)),
-            1 => Some(Self::Text(String::load(input)?.into())),
-            _ => None,
-        }
-    }
-}
-
 /// An entry that has an ID, or that says how it leaves its turn. What each field says is what
 /// [`Entry`] does.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Message {
     pub id: Option<MessageId>,
 
     /// The byte where its line starts.
     pub place: u64,
 
+    #[serde(with = "chrono::serde::ts_microseconds_option")]
     pub time: Option<DateTime<Utc>>,
     pub is_main: bool,
     pub starts_turn: bool,
@@ -119,57 +97,6 @@ impl Message {
 
         (message.id.is_some() || message.turn.is_some()).then_some(message)
     }
-
-    /// Its flags, a bit each, from the lowest, and then two for the turn.
-    fn flags(&self) -> u8 {
-        let turn = match self.turn {
-            None => 0,
-            Some(Turn::UnderWay) => 1,
-            Some(Turn::Over) => 2,
-        };
-
-        u8::from(self.is_main)
-            | u8::from(self.starts_turn) << 1
-            | u8::from(self.is_reply) << 2
-            | u8::from(self.is_final_reply) << 3
-            | u8::from(self.is_stopped_reply) << 4
-            | turn << 5
-    }
-}
-
-impl Stored for Message {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.id.store(output);
-        self.place.store(output);
-        self.time.store(output);
-        self.flags().store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        let id = Stored::load(input)?;
-        let place = Stored::load(input)?;
-        let time = Stored::load(input)?;
-        let flags = u8::load(input)?;
-
-        let turn = match flags >> 5 {
-            0 => None,
-            1 => Some(Turn::UnderWay),
-            2 => Some(Turn::Over),
-            _ => None?,
-        };
-
-        Some(Self {
-            id,
-            place,
-            time,
-            is_main: flags & 1 != 0,
-            starts_turn: flags & 1 << 1 != 0,
-            is_reply: flags & 1 << 2 != 0,
-            is_final_reply: flags & 1 << 3 != 0,
-            is_stopped_reply: flags & 1 << 4 != 0,
-            turn,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -186,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn id_keeps_a_uuid_in_16_bytes_and_gives_it_back() {
+    fn of_keeps_a_uuid_in_16_bytes_and_gives_it_back() {
         let id = MessageId::of(UUID);
 
         assert!(matches!(id, MessageId::Uuid(_)));
@@ -194,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn id_keeps_any_other_text_as_it_is() {
+    fn of_keeps_any_other_text_as_it_is() {
         let others = [
             UUID.to_uppercase(),
             UUID.replace('-', ""),
@@ -231,32 +158,5 @@ mod tests {
 
         assert_eq!(nameless.id, None);
         assert_eq!(nameless.turn, Some(Turn::UnderWay));
-    }
-
-    #[test]
-    fn store_keeps_every_field() {
-        let lines = [
-            r#"{"type": "user", "uuid": "3f1c9a52-7d0e-4a7b-9b1e-52d6c1a8e001", "timestamp": "2026-12-01T12:00:00.123Z", "message": {"content": "Ship it."}}"#,
-            r#"{"type": "assistant", "uuid": "m2", "message": {"stop_reason": "end_turn"}}"#,
-            r#"{"type": "assistant", "uuid": "m3", "isSidechain": true, "message": {"stop_reason": "refusal"}}"#,
-            r#"{"type": "assistant", "message": {"stop_reason": "refusal"}}"#,
-            r#"{"type": "summary", "uuid": "m5"}"#,
-        ];
-
-        let messages: Vec<Message> = lines.iter().filter_map(|line| message(line)).collect();
-        let mut output = Vec::new();
-        messages.store(&mut output);
-
-        assert_eq!(messages.len(), lines.len());
-        assert_eq!(Stored::load(&mut Input(&output)), Some(messages));
-    }
-
-    #[test]
-    fn load_refuses_an_unknown_turn() {
-        let mut output = Vec::new();
-        message(r#"{"uuid": "m1"}"#).unwrap().store(&mut output);
-        *output.last_mut().unwrap() = 3 << 5;
-
-        assert_eq!(Message::load(&mut Input(&output)), None);
     }
 }

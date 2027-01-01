@@ -1,6 +1,7 @@
 //! Keeps indexes in files, so that the next command doesn't read a whole transcript again. It's
 //! only a cache: whatever is wrong with a file, or with the directory, costs one full read.
 
+use std::ffi::OsStr;
 use std::fs::DirBuilder;
 use std::fs::File;
 use std::io;
@@ -9,18 +10,21 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::environment::Environment;
 use crate::files::Unreadable;
 use crate::id::Id;
 use crate::index::Index;
-use crate::index::bytes;
-use crate::index::bytes::Input;
+use crate::index::digest;
 use crate::projects::Transcript;
 
-/// The number of the files' format and of the rules by which a transcript was read. It has to
-/// go up with each change to either, such as to what counts as a stopped reply.
-const VERSION: &str = "1";
+/// A digest of this crate's sources, from its build script. Any change can be one to the files'
+/// format, or to what a transcript's lines mean, such as what counts as a stopped reply.
+const VERSION: &str = env!("SOURCES");
+
+/// How long another version's directory is kept after it last wrote to it.
+const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How many bytes are read past what a file holds before it's written again.
 const SAVED_EVERY: u64 = 1 << 20;
@@ -39,6 +43,29 @@ fn create_directory(directory: &Path) -> io::Result<()> {
     builder.create(directory)
 }
 
+/// Whether this is the name of a version's directory.
+fn is_version(name: &OsStr) -> bool {
+    let is_hex = |name: &str| name.bytes().all(|byte| byte.is_ascii_hexdigit());
+
+    name.len() == VERSION.len() && name.to_str().is_some_and(is_hex)
+}
+
+/// Removes the directories of versions that seem to be gone. One that can't be removed stays.
+fn remove_old_versions(parent: &Path) {
+    let directories = parent.read_dir().into_iter().flatten().flatten();
+
+    for directory in directories.filter(|entry| is_version(&entry.file_name())) {
+        let written = directory
+            .metadata()
+            .and_then(|metadata| metadata.modified());
+        let age = written.ok().and_then(|written| written.elapsed().ok());
+
+        if age.is_some_and(|age| age > KEPT_FOR) {
+            let _ = std::fs::remove_dir_all(directory.path());
+        }
+    }
+}
+
 /// Writes a new file that only its owner can read.
 fn create(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut options = File::options();
@@ -54,8 +81,6 @@ fn create(path: &Path, contents: &[u8]) -> io::Result<()> {
 fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
-    create_directory(path.parent().unwrap_or(Path::new("")))?;
-
     let replaced = create(&temporary, contents).and_then(|()| std::fs::rename(&temporary, path));
 
     if replaced.is_err() {
@@ -92,27 +117,33 @@ impl Cache {
     fn load(&self, id: &Id) -> Option<Index> {
         let contents = std::fs::read(self.file(id)?).ok()?;
         let (digest, rest) = contents.split_first_chunk()?;
-        let is_whole = bytes::digest(rest) == u64::from_le_bytes(*digest);
-        let mut input = Input(is_whole.then_some(rest)?);
-        let index = Index::load(id, &mut input)?;
+        let is_whole = digest::of(rest) == u64::from_le_bytes(*digest);
 
-        input.0.is_empty().then_some(index)
+        Index::from_bytes(id, is_whole.then_some(rest)?)
+    }
+
+    /// Writes an index to its file. The first one that a version writes also has it remove what
+    /// older ones left.
+    fn write(&self, directory: &Path, index: &Index) -> Option<()> {
+        if !directory.exists() {
+            create_directory(directory).ok()?;
+            remove_old_versions(directory.parent()?);
+        }
+
+        let rest = index.to_bytes().ok()?;
+        let contents = [digest::of(&rest).to_le_bytes().as_slice(), &rest].concat();
+
+        replace(&self.file(&index.id)?, &contents).ok()
     }
 
     /// Saves an index, if more was read than its file holds. If that fails, it's tried again
     /// once as much has been read as for any other time.
     pub fn save(&self, index: &mut Index) {
         if index.unsaved > 0
-            && let Some(file) = self.file(&index.id)
+            && let Some(directory) = &self.0
         {
-            let mut rest = Vec::new();
-            index.store(&mut rest);
-
-            let mut contents = bytes::digest(&rest).to_le_bytes().to_vec();
-            contents.append(&mut rest);
-
             // Nothing depends on it, so a failure isn't one for the caller.
-            let _ = replace(&file, &contents);
+            let _ = self.write(directory, index);
 
             index.unsaved = 0;
         }
@@ -120,30 +151,31 @@ impl Cache {
 
     /// Brings an index up to date with its transcript as it's found now, and saves it if
     /// enough was read since it last was.
-    pub fn update(&self, index: &mut Index, transcript: &Transcript) -> Result<(), Unreadable> {
-        index.update(transcript)?;
+    pub fn update(&self, index: Index, transcript: &Transcript) -> Result<Index, Unreadable> {
+        let mut index = index.update(transcript)?;
 
         if index.unsaved >= SAVED_EVERY {
-            self.save(index);
+            self.save(&mut index);
         }
 
-        Ok(())
+        Ok(index)
     }
 
     /// The index of a transcript, up to date.
     pub fn open(&self, transcript: &Transcript) -> Result<Index, Unreadable> {
-        let mut index = self
+        let index = self
             .load(&transcript.id)
             .unwrap_or_else(|| Index::new(&transcript.id));
-        self.update(&mut index, transcript)?;
 
-        Ok(index)
+        self.update(index, transcript)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::time::SystemTime;
 
     use crate::environment::System;
     use crate::testing;
@@ -192,137 +224,6 @@ mod tests {
     /// A text of this many bytes that an entry and its newline make up.
     fn line(length: usize) -> String {
         format!("{{\"text\": \"{}\"}}\n", "a".repeat(length - 13))
-    }
-
-    #[test]
-    fn of_follows_the_cache_directory() {
-        let environment = |home: Option<&str>, variable| Environment {
-            system: System::Other,
-            home: home.map(PathBuf::from),
-            variable,
-        };
-        let set = |name: &str| (name == "XDG_CACHE_HOME").then(|| "/srv/cache".into());
-
-        assert_eq!(
-            Cache::of(&environment(None, set)),
-            Cache(Some("/srv/cache/supercompactor/1".into()))
-        );
-        assert_eq!(
-            Cache::of(&environment(Some("/home/ada"), |_| None)),
-            Cache(Some("/home/ada/.cache/supercompactor/1".into()))
-        );
-        assert_eq!(Cache::of(&environment(None, |_| None)), Cache(None));
-    }
-
-    #[test]
-    fn open_goes_on_from_what_was_saved() {
-        let tree = tempfile::tempdir().unwrap();
-        let (transcript, cache) = saved(tree.path());
-        let index = cache.open(&transcript).unwrap();
-
-        assert_eq!(names(&cache), ["a1.index"]);
-        assert_eq!(index.unsaved, 0);
-        check(&index, &transcript);
-    }
-
-    #[test]
-    fn open_reads_it_all_again_whatever_is_wrong_with_the_file() {
-        let tree = tempfile::tempdir().unwrap();
-        let (transcript, cache) = saved(tree.path());
-        let file = cache.file(&transcript.id).unwrap();
-        let contents = std::fs::read(&file).unwrap();
-        let fresh = Cache(None).open(&transcript).unwrap();
-
-        let is_ignored = |damaged: &[u8]| {
-            std::fs::write(&file, damaged).unwrap();
-
-            cache.load(&transcript.id).is_none()
-        };
-
-        for index in 0..contents.len() {
-            let mut changed = contents.clone();
-            changed[index] ^= 1 << (index % 8);
-
-            assert!(is_ignored(&contents[..index]), "cut at {index}");
-            assert!(is_ignored(&changed), "changed at {index}");
-        }
-
-        assert!(is_ignored(&[contents.as_slice(), b"\0"].concat()));
-        assert!(is_ignored(&[0; 64]));
-        assert_eq!(cache.open(&transcript).unwrap(), fresh);
-    }
-
-    #[test]
-    fn update_saves_once_enough_was_read() {
-        let tree = tempfile::tempdir().unwrap();
-        let cache = Cache(Some(tree.path().join("cache")));
-        let half = line(1 << 19);
-        let path = testing::write(&tree.path().join("a1.jsonl"), &half);
-        let transcript = transcript(path.clone());
-
-        let mut index = cache.open(&transcript).unwrap();
-        assert_eq!(cache.load(&transcript.id), None);
-
-        testing::write(&path, &half.repeat(2));
-        cache.update(&mut index, &transcript).unwrap();
-        assert!(cache.load(&transcript.id).is_some());
-
-        // What's read from now on counts anew.
-        assert_eq!(index.unsaved, 0);
-    }
-
-    #[test]
-    fn save_writes_nothing_if_nothing_was_read_since() {
-        let tree = tempfile::tempdir().unwrap();
-        let (transcript, cache) = saved(tree.path());
-        let mut index = cache.open(&transcript).unwrap();
-        std::fs::remove_file(cache.file(&transcript.id).unwrap()).unwrap();
-
-        cache.save(&mut index);
-
-        assert!(names(&cache).is_empty());
-    }
-
-    #[test]
-    fn open_answers_though_nothing_can_be_saved() {
-        let tree = tempfile::tempdir().unwrap();
-        let path = testing::write(&tree.path().join("a1.jsonl"), &line(1 << 20));
-        let transcript = transcript(path);
-        let file = testing::write(&tree.path().join("notes.txt"), "");
-
-        // No directory can be made below a file.
-        for cache in [Cache(Some(file.join("cache"))), Cache(None)] {
-            let mut index = cache.open(&transcript).unwrap();
-            cache.save(&mut index);
-
-            assert_eq!(cache.load(&transcript.id), None);
-        }
-    }
-
-    #[test]
-    fn open_fails_if_the_transcript_cant_be_read() {
-        let tree = tempfile::tempdir().unwrap();
-        let (transcript, cache) = saved(tree.path());
-
-        // Its own, and then its subagent's.
-        for path in transcript.subagents.iter().chain(&transcript.path) {
-            std::fs::remove_file(path).unwrap();
-
-            assert_eq!(&cache.open(&transcript).unwrap_err().path, path);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn save_lets_only_the_owner_read() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tree = tempfile::tempdir().unwrap();
-        let (transcript, cache) = saved(tree.path());
-        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
-
-        assert_eq!(mode(&tree.path().join("cache")), 0o700);
-        assert_eq!(mode(&cache.file(&transcript.id).unwrap()), 0o600);
     }
 
     /// A file that's written a piece at a time.
@@ -427,6 +328,175 @@ mod tests {
     }
 
     #[test]
+    fn of_follows_the_cache_directory() {
+        let environment = |home: Option<&str>, variable| Environment {
+            system: System::Other,
+            home: home.map(PathBuf::from),
+            variable,
+        };
+        let set = |name: &str| (name == "XDG_CACHE_HOME").then(|| "/srv/cache".into());
+
+        assert_eq!(
+            Cache::of(&environment(None, set)),
+            Cache(Some(Path::new("/srv/cache/supercompactor").join(VERSION)))
+        );
+        assert_eq!(
+            Cache::of(&environment(Some("/home/ada"), |_| None)),
+            Cache(Some(
+                Path::new("/home/ada/.cache/supercompactor").join(VERSION)
+            ))
+        );
+        assert_eq!(Cache::of(&environment(None, |_| None)), Cache(None));
+    }
+
+    #[test]
+    fn open_goes_on_from_what_was_saved() {
+        let tree = tempfile::tempdir().unwrap();
+        let (transcript, cache) = saved(tree.path());
+        let index = cache.open(&transcript).unwrap();
+
+        assert_eq!(names(&cache), ["a1.index"]);
+        assert_eq!(index.unsaved, 0);
+        check(&index, &transcript);
+    }
+
+    #[test]
+    fn open_reads_it_all_again_whatever_is_wrong_with_the_file() {
+        let tree = tempfile::tempdir().unwrap();
+        let (transcript, cache) = saved(tree.path());
+        let file = cache.file(&transcript.id).unwrap();
+        let contents = std::fs::read(&file).unwrap();
+        let fresh = Cache(None).open(&transcript).unwrap();
+
+        let is_ignored = |damaged: &[u8]| {
+            std::fs::write(&file, damaged).unwrap();
+
+            cache.load(&transcript.id).is_none()
+        };
+
+        for index in 0..contents.len() {
+            let mut changed = contents.clone();
+            changed[index] ^= 1 << (index % 8);
+
+            assert!(is_ignored(&contents[..index]), "cut at {index}");
+            assert!(is_ignored(&changed), "changed at {index}");
+        }
+
+        assert!(is_ignored(&[contents.as_slice(), b"\0"].concat()));
+        assert!(is_ignored(&[0; 64]));
+        assert_eq!(cache.open(&transcript).unwrap(), fresh);
+    }
+
+    #[test]
+    fn update_saves_once_enough_was_read() {
+        let tree = tempfile::tempdir().unwrap();
+        let cache = Cache(Some(tree.path().join("cache")));
+        let half = line(1 << 19);
+        let path = testing::write(&tree.path().join("a1.jsonl"), &half);
+        let transcript = transcript(path.clone());
+
+        let index = cache.open(&transcript).unwrap();
+        assert_eq!(cache.load(&transcript.id), None);
+
+        testing::write(&path, &half.repeat(2));
+        let index = cache.update(index, &transcript).unwrap();
+        assert!(cache.load(&transcript.id).is_some());
+
+        // What's read from now on counts anew.
+        assert_eq!(index.unsaved, 0);
+    }
+
+    #[test]
+    fn save_writes_nothing_if_nothing_was_read_since() {
+        let tree = tempfile::tempdir().unwrap();
+        let (transcript, cache) = saved(tree.path());
+        let mut index = cache.open(&transcript).unwrap();
+        std::fs::remove_file(cache.file(&transcript.id).unwrap()).unwrap();
+
+        cache.save(&mut index);
+
+        assert!(names(&cache).is_empty());
+    }
+
+    #[test]
+    fn open_answers_though_nothing_can_be_saved() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = testing::write(&tree.path().join("a1.jsonl"), &line(1 << 20));
+        let transcript = transcript(path);
+        let file = testing::write(&tree.path().join("notes.txt"), "");
+
+        // No directory can be made below a file.
+        for cache in [Cache(Some(file.join("cache"))), Cache(None)] {
+            let mut index = cache.open(&transcript).unwrap();
+            cache.save(&mut index);
+
+            assert_eq!(cache.load(&transcript.id), None);
+        }
+    }
+
+    #[test]
+    fn open_fails_if_the_transcript_cant_be_read() {
+        let tree = tempfile::tempdir().unwrap();
+        let (transcript, cache) = saved(tree.path());
+
+        // Its own, and then its subagent's.
+        for path in transcript.subagents.iter().chain(&transcript.path) {
+            std::fs::remove_file(path).unwrap();
+
+            assert_eq!(&cache.open(&transcript).unwrap_err().path, path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_lets_only_the_owner_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tree = tempfile::tempdir().unwrap();
+        let (transcript, cache) = saved(tree.path());
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+
+        assert_eq!(mode(&tree.path().join("cache")), 0o700);
+        assert_eq!(mode(&cache.file(&transcript.id).unwrap()), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_removes_what_a_version_left_that_hasnt_written_for_long() {
+        let tree = tempfile::tempdir().unwrap();
+        let versions = tree.path().join("supercompactor");
+        let (old, recent) = ("0123456789abcdef", "fedcba9876543210");
+
+        for (name, days) in [(old, 31), (recent, 29), ("notes", 31)] {
+            testing::write(&versions.join(name).join("a1.index"), "");
+
+            let written = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+            let directory = File::open(versions.join(name)).unwrap();
+            directory.set_modified(written).unwrap();
+        }
+
+        let path = testing::write(&tree.path().join("a1.jsonl"), &line(100));
+        let cache = Cache(Some(versions.join(VERSION)));
+        let mut index = cache.open(&transcript(path)).unwrap();
+        assert!(versions.join(old).exists());
+
+        cache.save(&mut index);
+
+        let mut left = [old, recent, "notes", VERSION].map(|name| versions.join(name).exists());
+        assert_eq!(left, [false, true, true, true]);
+
+        // Only the first time.
+        testing::write(&versions.join(old).join("a1.index"), "");
+        let directory = File::open(versions.join(old)).unwrap();
+        directory.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        index.unsaved = 1;
+        cache.save(&mut index);
+
+        left = [old, recent, "notes", VERSION].map(|name| versions.join(name).exists());
+        assert_eq!(left, [true; 4]);
+    }
+
+    #[test]
     fn update_finds_what_one_read_does_wherever_the_pieces_end() {
         for seed in 0..15 {
             let mut random = Random::new(seed);
@@ -440,16 +510,16 @@ mod tests {
                 match random.below(8) {
                     0 => cache.save(&mut index),
                     1 => index = cache.open(&tree.transcript()).unwrap(),
-                    _ => cache.update(&mut index, &tree.transcript()).unwrap(),
+                    _ => index = cache.update(index, &tree.transcript()).unwrap(),
                 }
 
                 if random.below(4) == 0 {
-                    cache.update(&mut index, &tree.transcript()).unwrap();
+                    index = cache.update(index, &tree.transcript()).unwrap();
                     check(&index, &tree.transcript());
                 }
             }
 
-            cache.update(&mut index, &tree.transcript()).unwrap();
+            index = cache.update(index, &tree.transcript()).unwrap();
             check(&index, &tree.transcript());
         }
     }

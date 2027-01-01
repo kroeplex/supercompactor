@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::index::again::CallPlace;
-use crate::index::bytes::Input;
-use crate::index::bytes::Stored;
 use crate::index::event::Event;
 use crate::index::event::OpenCall;
 use crate::index::event::ScheduledPrompt;
@@ -22,6 +23,7 @@ use crate::line::call::Action;
 use crate::line::call::Background;
 use crate::line::call::ToolCall;
 use crate::line::result::ToolResult;
+use crate::line::text;
 
 /// The prompts that a transcript scheduled whose last run is still to come, by ID.
 type Prompts = BTreeMap<String, ScheduledPrompt>;
@@ -41,7 +43,7 @@ fn follow(prompts: &mut Prompts, event: &Event) {
 }
 
 /// What a session's own transcript holds.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Contents {
     /// Its messages, in order, each time it gives one.
     pub messages: Vec<Message>,
@@ -99,8 +101,11 @@ impl Contents {
 
         match action {
             Some(Action::WrapUp) => self.add(place.line, Event::WrappedUp),
-            Some(Action::Stop(task)) => self.add(place.line, Event::TaskEnded(task)),
-            Some(Action::Unschedule(prompt)) => {
+            // The model writes these IDs, and one of another form ends nothing.
+            Some(Action::Stop(task)) if text::is_id(&task) => {
+                self.add(place.line, Event::TaskEnded(task));
+            }
+            Some(Action::Unschedule(prompt)) if text::is_id(&prompt) => {
                 self.add_end(place.line, entry, Event::PromptEnded(prompt));
             }
             Some(Action::Start {
@@ -195,46 +200,12 @@ impl Findings for Contents {
     }
 }
 
-impl Stored for Contents {
-    fn store(&self, output: &mut Vec<u8>) {
-        self.messages.store(output);
-        self.stops.store(output);
-        self.events.store(output);
-        self.open_calls.store(output);
-    }
-
-    fn load(input: &mut Input<'_>) -> Option<Self> {
-        let messages = Stored::load(input)?;
-        let stops = Stored::load(input)?;
-        let events: Vec<(u64, Event)> = Stored::load(input)?;
-        let open_calls = Stored::load(input)?;
-        let mut prompts = Prompts::new();
-
-        for (_, event) in &events {
-            follow(&mut prompts, event);
-        }
-
-        Some(Self {
-            messages,
-            stops,
-            events,
-            open_calls,
-            prompts,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::index::event::Awaited;
     use crate::testing;
-    use crate::testing::call;
-    use crate::testing::result;
-    use crate::testing::run;
-    use crate::testing::schedule;
-    use crate::testing::snapshot;
     use crate::time;
 
     fn contents(lines: &[String]) -> Contents {
@@ -265,10 +236,10 @@ mod tests {
         let notification = r#"{"type": "user", "uuid": "m4", "message": {"content": "<task-notification><task-id>b7fe</task-id>"}}"#;
         let lines = [
             r#"{"uuid": "m1"}"#.to_owned(),
-            call("m2", "1", "Bash", r#""command": "make""#),
-            result("m3", "1", 1, "Command running in background with ID: b7fe"),
+            testing::call("m2", "1", "Bash", r#""command": "make""#),
+            testing::result("m3", "1", 1, "Command running in background with ID: b7fe"),
             notification.to_owned(),
-            call("m5", "2", "TaskStop", r#""task_id": "c8""#),
+            testing::call("m5", "2", "TaskStop", r#""task_id": "c8""#),
         ];
 
         let first = lines[0].len() + 1;
@@ -295,10 +266,10 @@ mod tests {
     #[test]
     fn note_keeps_nothing_of_a_call_that_starts_nothing() {
         let lines = [
-            call("m1", "1", "Bash", r#""command": "make""#),
-            call("m2", "2", "Read", r#""file_path": "/srv/a""#),
-            result("m3", "1", 1, "ok"),
-            result("m4", "2", 1, "Command running in background with ID: b7fe"),
+            testing::call("m1", "1", "Bash", r#""command": "make""#),
+            testing::call("m2", "2", "Read", r#""file_path": "/srv/a""#),
+            testing::result("m3", "1", 1, "ok"),
+            testing::result("m4", "2", 1, "Command running in background with ID: b7fe"),
         ];
 
         let contents = contents(&lines);
@@ -310,8 +281,8 @@ mod tests {
     #[test]
     fn note_remembers_a_call_until_its_result() {
         let lines = [
-            call("m1", "1", "Bash", r#""command": "make""#),
-            call("m2", "2", "Read", ""),
+            testing::call("m1", "1", "Bash", r#""command": "make""#),
+            testing::call("m2", "2", "Read", ""),
         ];
 
         let open: Vec<(String, Awaited)> = contents(&lines)
@@ -328,7 +299,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            events(&[result("m3", "1", 1, "ok")]),
+            events(&[testing::result("m3", "1", 1, "ok")]),
             [Event::Answered("toolu_1".to_owned())]
         );
     }
@@ -337,10 +308,10 @@ mod tests {
     fn note_tells_a_subagents_call_its_id_and_who_resumes_it() {
         let resumed = r#"{\"resumedAgentId\": \"a1b2\"}"#;
         let lines = [
-            call("m1", "1", "Agent", r#""description": "Review""#),
-            result("m2", "1", 1, "Async agent launched. agentId: a1b2"),
-            call("m3", "2", "SendMessage", r#""summary": "Look again""#),
-            result("m4", "2", 1, resumed),
+            testing::call("m1", "1", "Agent", r#""description": "Review""#),
+            testing::result("m2", "1", 1, "Async agent launched. agentId: a1b2"),
+            testing::call("m3", "2", "SendMessage", r#""summary": "Look again""#),
+            testing::result("m4", "2", 1, resumed),
         ];
 
         let agent = || "a1b2".to_owned();
@@ -369,14 +340,14 @@ mod tests {
     #[test]
     fn note_takes_a_change_to_the_task_list_once_its_accepted() {
         let plan = "mcp__ccd_turn__update_plan";
-        let refused = result("m4", "2", 1, "no")
+        let refused = testing::result("m4", "2", 1, "no")
             .replace(r#""content": "no""#, r#""content": "no", "is_error": true"#);
         let lines = [
-            call("m1", "1", plan, r#""items": []"#),
-            call("m2", "2", plan, r#""advance": true"#),
-            call("m3", "3", "mcp__ccd_turn__wrap_up", ""),
+            testing::call("m1", "1", plan, r#""items": []"#),
+            testing::call("m2", "2", plan, r#""advance": true"#),
+            testing::call("m3", "3", "mcp__ccd_turn__wrap_up", ""),
             refused,
-            result("m5", "1", 1, "ok"),
+            testing::result("m5", "1", 1, "ok"),
         ];
 
         assert_eq!(
@@ -393,7 +364,7 @@ mod tests {
 
     #[test]
     fn note_tells_a_scheduled_prompt_and_when_it_expires() {
-        let lines = schedule(
+        let lines = testing::schedule(
             "0a",
             "check",
             "Scheduled recurring job 0a. Auto-expires after 3 days",
@@ -413,21 +384,21 @@ mod tests {
     #[test]
     fn note_ends_a_prompt_with_its_last_run() {
         let [one_call, one_result] =
-            schedule("01", "check the build", "Scheduled one-shot task 01");
-        let [many_call, many_result] = schedule(
+            testing::schedule("01", "check the build", "Scheduled one-shot task 01");
+        let [many_call, many_result] = testing::schedule(
             "02",
             "check",
             "Scheduled recurring job 02. Auto-expires after 3 days",
         );
 
         let mut lines = vec![one_call, one_result, many_call, many_result];
-        lines.push(run("m1", 2, "check the tests"));
+        lines.push(testing::run("m1", 2, "check the tests"));
         assert_eq!(prompts(&lines), ["01", "02"]);
 
-        lines.push(run("m2", 3, "check the build"));
+        lines.push(testing::run("m2", 3, "check the build"));
         assert_eq!(prompts(&lines), ["02"]);
 
-        lines.push(run("m3", 4, "check"));
+        lines.push(testing::run("m3", 4, "check"));
         assert!(prompts(&lines).is_empty());
 
         let arrivals: Vec<Event> = events(&lines).split_off(2);
@@ -450,31 +421,53 @@ mod tests {
     fn note_ends_a_prompt_that_is_deleted_or_left_out_of_a_snapshot() {
         let mut lines: Vec<String> = ["01", "02", "03"]
             .iter()
-            .flat_map(|id| schedule(id, "check", &format!("Scheduled one-shot task {id}")))
+            .flat_map(|id| testing::schedule(id, "check", &format!("Scheduled one-shot task {id}")))
             .collect();
 
-        lines.push(call("m1", "9", "CronDelete", r#""id": "02""#));
+        lines.push(testing::call("m1", "9", "CronDelete", r#""id": "02""#));
         assert_eq!(prompts(&lines), ["01", "03"]);
 
-        lines.push(snapshot("m2", "03"));
+        lines.push(testing::snapshot("m2", "03"));
         assert_eq!(prompts(&lines), ["03"]);
     }
 
     #[test]
     fn note_passes_over_a_run_and_a_snapshot_from_before_a_prompt_was_set() {
-        let mut lines = vec![run("m1", 1, "check"), snapshot("m2", "00")];
-        lines.extend(schedule("01", "check", "Scheduled one-shot task 01"));
+        let mut lines = vec![
+            testing::run("m1", 1, "check"),
+            testing::snapshot("m2", "00"),
+        ];
+        lines.extend(testing::schedule(
+            "01",
+            "check",
+            "Scheduled one-shot task 01",
+        ));
         lines.extend_from_within(..2);
 
         assert_eq!(prompts(&lines), ["01"]);
     }
 
     #[test]
+    fn note_keeps_no_text_that_a_call_gives_as_an_id() {
+        let ends = |id: &str| {
+            let lines = [
+                testing::call("m1", "1", "TaskStop", &format!(r#""task_id": "{id}""#)),
+                testing::call("m2", "2", "CronDelete", &format!(r#""id": "{id}""#)),
+            ];
+
+            contents(&lines).events.len()
+        };
+
+        assert_eq!(ends("b7f-e_2"), 2);
+        assert_eq!(ends("the key is b7f"), 0);
+    }
+
+    #[test]
     fn note_has_a_message_for_each_that_the_transcript_gives() {
         let lines = [
-            call("m1", "1", "Read", ""),
+            testing::call("m1", "1", "Read", ""),
             r#"{"type": "summary"}"#.to_owned(),
-            call("m1", "1", "Read", ""),
+            testing::call("m1", "1", "Read", ""),
         ];
 
         let contents = contents(&lines);
@@ -494,12 +487,9 @@ mod tests {
     fn load_gives_back_all_of_it() {
         for seed in 0..50 {
             let contents: Contents = testing::found(&testing::story(seed, 200));
-            let mut output = Vec::new();
-            contents.store(&mut output);
-            let mut input = Input(&output);
+            let saved = postcard::to_extend(&contents, Vec::new()).unwrap();
 
-            assert_eq!(Contents::load(&mut input), Some(contents), "{seed}");
-            assert!(input.0.is_empty());
+            assert_eq!(postcard::from_bytes(&saved), Ok(contents), "{seed}");
         }
     }
 }

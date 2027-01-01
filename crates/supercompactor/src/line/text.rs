@@ -48,6 +48,11 @@ pub fn leading_id(text: &str) -> Option<&str> {
     (end > 0).then(|| &text[..end])
 }
 
+/// Whether `text` is an ID and nothing else.
+pub fn is_id(text: &str) -> bool {
+    leading_id(text) == Some(text)
+}
+
 /// `text` without what the harness added. A tag without its other half stays.
 pub fn without_reminders(text: Cow<'_, str>) -> Cow<'_, str> {
     let (opening, closing) = REMINDER;
@@ -161,6 +166,13 @@ mod tests {
         assert_eq!(leading_id("b7f"), Some("b7f"));
         assert_eq!(leading_id(" b7f"), None);
         assert_eq!(leading_id(""), None);
+    }
+
+    #[test]
+    fn is_id_takes_no_other_text() {
+        assert!(is_id("b7f-e_2"));
+        assert!(!is_id("b7f-e_2."));
+        assert!(!is_id(""));
     }
 
     #[test]
