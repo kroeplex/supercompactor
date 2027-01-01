@@ -341,16 +341,22 @@ async def test_Driver__wake__sends_nothing_of_a_cleared_stop_without_a_time(
     assert 'API Error' not in sent
 
 
-async def test_Driver__wake__loses_no_turns_to_a_setting_that_cant_be_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The flag is from before the switch-on, so it holds nothing once the setting
-    can be read."""
+def _write_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """This machine's setting, from after every stop in these tests."""
     monkeypatch.delenv(_flagging.ENFORCE_VARIABLE, raising=False)
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     path = _flagging.find_enforce_file()
     path.parent.mkdir(parents=True)
     path.write_text('2026-12-01T13:00:00Z')
+    return path
+
+
+async def test_Driver__wake__loses_no_turns_to_a_setting_that_cant_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flag is from before the switch-on, so it holds nothing once the setting
+    can be read."""
+    path = _write_setting(tmp_path, monkeypatch)
     fixture = await make_fixture(tmp_path, FLAGGED)
     with unreadable(path.parent), pytest.raises(PermissionError):
         await fixture.driver.wake(fixture.state)
@@ -364,3 +370,15 @@ async def test_Driver__wake__loses_no_turns_to_a_setting_that_cant_be_read(
     (sent,) = fixture.read_prompts()
     assert 'Step 2' in sent
     assert fixture.read_cursor() == 'a5'
+
+
+async def test_Driver__wake__needs_no_setting_without_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_setting(tmp_path, monkeypatch)
+    fixture = await make_fixture(tmp_path, TURNS)
+    fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
+    with unreadable(path.parent):
+        await fixture.driver.wake(fixture.state)
+    assert len(fixture.read_prompts()) == 1
+    assert fixture.read_cursor() == 'a3'
