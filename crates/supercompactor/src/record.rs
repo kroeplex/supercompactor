@@ -3,14 +3,14 @@
 //! Reading one checks it. The fields that this version doesn't know are kept, so that it can
 //! pass on what a newer one wrote.
 
-mod read;
 mod text;
+mod read;
 mod write;
 
 use crate::json::Json;
 use crate::name::Slug;
 use crate::name::Subject;
-pub use crate::record::text::Line;
+pub use crate::record::text::OneLine;
 pub use crate::record::text::Text;
 use crate::time::Moment;
 
@@ -41,14 +41,14 @@ pub struct Source {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Ask {
     /// The one thing to do.
-    pub action: Option<Line>,
+    pub action: Option<OneLine>,
 
     /// Whether the subject can't go on without it, if that's known.
     pub blocking: Option<bool>,
 
     /// The tool call that a permission check refused, if it's the approval of one that's waited
     /// for. It's from the transcript, so it's only ever shown.
-    pub refused: Option<Line>,
+    pub refused: Option<OneLine>,
 }
 
 /// Where a mark's reason was noticed, but never what was.
@@ -107,7 +107,7 @@ pub struct Mark {
     pub evidence: Vec<Evidence>,
 
     /// The person who cleared the mark or held the session.
-    pub by: Option<Line>,
+    pub by: Option<OneLine>,
 }
 
 /// A record's type.
@@ -212,7 +212,7 @@ impl Invalid {
 
 /// Why a line of a store's log can't be read, by what a reader has to make of it.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum Unreadable {
+pub enum UnreadableRecord {
     /// It isn't a JSON object in UTF-8. Nothing says what it was, so it could have been a mark.
     #[error("isn't a JSON object")]
     Line,
@@ -277,7 +277,7 @@ impl Record {
 
     /// The record that a line of a store's log is. A mark from before marks had reasons comes
     /// back as one for a stopped reply.
-    pub fn read_stored(line: &[u8]) -> Result<Self, Unreadable> {
+    pub fn read_stored(line: &[u8]) -> Result<Self, UnreadableRecord> {
         read::stored(line)
     }
 
@@ -309,7 +309,7 @@ mod tests {
     }
 
     /// The record that a line of a log is.
-    fn read(json: &str) -> Result<Record, Unreadable> {
+    fn read(json: &str) -> Result<Record, UnreadableRecord> {
         Record::read_stored(json.as_bytes())
     }
 
@@ -321,8 +321,8 @@ mod tests {
     /// The field that keeps JSON from being a record, whether it's new or from a log.
     fn wrong_field(json: &str) -> String {
         let invalid = match read(json).unwrap_err() {
-            Unreadable::Line => Invalid::not_an_object(),
-            Unreadable::Type(invalid) | Unreadable::Fields { invalid, .. } => invalid,
+            UnreadableRecord::Line => Invalid::not_an_object(),
+            UnreadableRecord::Type(invalid) | UnreadableRecord::Fields { invalid, .. } => invalid,
         };
 
         assert_eq!(
@@ -586,24 +586,46 @@ mod tests {
     }
 
     #[test]
+    fn read_new_takes_no_more_nesting_than_the_python() {
+        let (open, close) = (r#"{"a":["#.repeat(127), "]}".repeat(127));
+        let nested =
+            |inner: &str| json("decision", &format!(r#","newer":{open}"]",{inner}{close}"#));
+
+        let deepest = nested("1");
+        let deeper = nested("{}");
+
+        let read_new = |json: &str| Record::read_new(json, None, Moment::now());
+
+        assert!(read_new(&deepest).is_ok());
+        assert_eq!(
+            read_new(&deeper).unwrap_err().to_string(),
+            "record: is nested more than 255 deep"
+        );
+        assert!(read(&deeper).is_ok());
+    }
+
+    #[test]
     fn read_stored_tells_what_cant_be_read() {
         let of_type = |kind: &str, more: &str| match read(&json(kind, more)) {
-            Err(Unreadable::Fields { of_type, .. }) => Some(of_type),
+            Err(UnreadableRecord::Fields { of_type, .. }) => Some(of_type),
             _ => None,
         };
 
         for line in ["", "[]", "{", "null"] {
-            assert_eq!(read(line), Err(Unreadable::Line), "{line:?}");
+            assert_eq!(read(line), Err(UnreadableRecord::Line), "{line:?}");
         }
 
         // A session's ID that's cut inside a character, which would name another session.
         let (start, end) = (br#"{"type":"contaminated","session":"local_"#, br#""}"#);
         let cut = [&start[..], b"\xe9", end].concat();
 
-        assert_eq!(Record::read_stored(&cut), Err(Unreadable::Line));
+        assert_eq!(Record::read_stored(&cut), Err(UnreadableRecord::Line));
 
-        assert!(matches!(read("{}"), Err(Unreadable::Type(_))));
-        assert!(matches!(read(&json("risk", "")), Err(Unreadable::Type(_))));
+        assert!(matches!(read("{}"), Err(UnreadableRecord::Type(_))));
+        assert!(matches!(
+            read(&json("risk", "")),
+            Err(UnreadableRecord::Type(_))
+        ));
         assert_eq!(of_type("contaminated", ""), Some(Type::Contaminated));
         assert_eq!(of_type("flagged", ""), Some(Type::Contaminated));
         assert_eq!(of_type("holding", ""), Some(Type::Holding));

@@ -4,10 +4,10 @@
 //!
 //! Nothing is built that isn't asked for: a value is a piece of the text it was read from.
 
-mod build;
 mod scan;
 mod string;
 mod write;
+mod build;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -109,13 +109,18 @@ impl<'a> Value<'a> {
         Object::parse(self.0)
     }
 
+    /// How deep arrays and objects are nested in this value, itself included.
+    pub fn depth(self) -> usize {
+        scan::depth(self.0)
+    }
+
     /// This value as Python's `json.dumps(value, ensure_ascii=False)` writes it.
     pub fn to_json(self) -> String {
         write::write(self.0, Style::PYTHON)
     }
 
     /// This value as a line of a store's log has it, which any program can read: `null` stands
-    /// for a number that JSON doesn't have.
+    /// for a number that JSON doesn't have, or that Python doesn't read.
     pub fn to_log(self) -> Json {
         Json::written(write::write(self.0, Style::LOG))
     }

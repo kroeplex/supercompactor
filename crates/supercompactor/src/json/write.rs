@@ -7,6 +7,9 @@ use std::fmt::Write as _;
 use crate::json::scan;
 use crate::json::string;
 
+/// The most digits that Python reads an integer of.
+const MOST_DIGITS: usize = 4300;
+
 /// How a value is written.
 #[derive(Clone, Copy, Debug)]
 pub struct Style {
@@ -14,8 +17,8 @@ pub struct Style {
     separator: &'static str,
     colon: &'static str,
 
-    /// Whether `null` stands for a number that JSON doesn't have: `NaN`, or one that's too
-    /// large for a float.
+    /// Whether `null` stands for a number that JSON doesn't have, which is `NaN` or one that's
+    /// too large for a float, and for an integer that's too long for Python.
     is_strict: bool,
 }
 
@@ -109,6 +112,13 @@ fn scalar(token: &str) -> String {
     }
 }
 
+/// Whether any program can read this number or word.
+fn is_portable(scalar: &str) -> bool {
+    let digits = scalar.trim_start_matches('-');
+
+    !digits.ends_with("NaN") && !digits.ends_with("Infinity") && digits.len() <= MOST_DIGITS
+}
+
 /// A member written into an object that's still open.
 struct Member {
     key: String,
@@ -192,9 +202,8 @@ pub fn write(json: &[u8], style: Style) -> String {
                     write_string(&mut out, &string::read(leaf));
                 } else {
                     let scalar = scalar(&String::from_utf8_lossy(leaf));
-                    let is_json = !scalar.ends_with("NaN") && !scalar.ends_with("Infinity");
 
-                    out.push_str(if is_json || !style.is_strict {
+                    out.push_str(if is_portable(&scalar) || !style.is_strict {
                         &scalar
                     } else {
                         "null"
@@ -318,6 +327,16 @@ mod tests {
         let expected = format!("{}1{}", r#"{"a": ["#.repeat(depth), "]}".repeat(depth));
 
         assert!(rewrite(&json) == expected);
+    }
+
+    #[test]
+    fn write_puts_no_integer_into_a_log_that_python_cant_read() {
+        let longest = "9".repeat(4300);
+        let log = |json: &str| write(json.as_bytes(), Style::LOG);
+
+        assert_eq!(log(&longest), longest);
+        assert_eq!(log(&format!("-{longest}")), format!("-{longest}"));
+        assert_eq!(log(&format!("{longest}0")), "null");
     }
 
     #[test]

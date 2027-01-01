@@ -15,19 +15,22 @@ use crate::record::Evidence;
 use crate::record::Extra;
 use crate::record::Invalid;
 use crate::record::Kind;
-use crate::record::Line;
 use crate::record::Mark;
+use crate::record::OneLine;
 use crate::record::Record;
 use crate::record::Source;
 use crate::record::State;
 use crate::record::Text;
 use crate::record::Type;
-use crate::record::Unreadable;
+use crate::record::UnreadableRecord;
 use crate::time::Moment;
 
 /// The type of a mark from before marks had reasons, and its state where that's
 /// `contaminated` now.
 const FLAGGED: &str = "flagged";
+
+/// How deep a new record can be nested, itself included. The Python writes none that's deeper.
+const DEEPEST: usize = 255;
 
 /// What's wrong with a field's value.
 type Problem = &'static str;
@@ -40,8 +43,8 @@ fn text(value: Value<'_>) -> Result<Text, Problem> {
 }
 
 /// The text that `value` is, if it's on one line.
-fn line(value: Value<'_>) -> Result<Line, Problem> {
-    Line::new(text(value)?).ok_or("isn't on one line")
+fn line(value: Value<'_>) -> Result<OneLine, Problem> {
+    OneLine::new(text(value)?).ok_or("isn't on one line")
 }
 
 /// The slug that `value` is.
@@ -352,7 +355,16 @@ fn record(
 
 /// The record that a new one's JSON is, which has to be of `subject` if there is one.
 pub fn new(json: &str, subject: Option<&Subject>, now: Moment) -> Result<Record, Invalid> {
-    let object = Object::parse(json.as_bytes()).ok_or_else(Invalid::not_an_object)?;
+    let value = Value::parse(json.as_bytes()).ok_or_else(Invalid::not_an_object)?;
+    let object = value.object().ok_or_else(Invalid::not_an_object)?;
+
+    if value.depth() > DEEPEST {
+        Err(Invalid {
+            field: "record".to_owned(),
+            problem: "is nested more than 255 deep",
+        })?;
+    }
+
     let record = record(&object, subject, Some(now))?;
 
     if subject.is_some_and(|subject| *subject != record.subject) {
@@ -363,19 +375,6 @@ pub fn new(json: &str, subject: Option<&Subject>, now: Moment) -> Result<Record,
     }
 
     Ok(record)
-}
-
-/// The record that a line of a store's log is.
-pub fn stored(line: &[u8]) -> Result<Record, Unreadable> {
-    let line = std::str::from_utf8(line).map_err(|_| Unreadable::Line)?;
-    let line = as_current(line);
-    let object = Object::parse(line.as_bytes()).ok_or(Unreadable::Line)?;
-
-    let of_type = Fields::of(&object)
-        .required("type", record_type)
-        .map_err(Unreadable::Type)?;
-
-    record(&object, None, None).map_err(|invalid| Unreadable::Fields { of_type, invalid })
 }
 
 /// A line of a store's log, or what it would be today if it's a mark from before marks had
@@ -406,4 +405,17 @@ fn as_current(line: &str) -> Cow<'_, str> {
 
         Cow::Owned(json.finish().to_string())
     })
+}
+
+/// The record that a line of a store's log is.
+pub fn stored(line: &[u8]) -> Result<Record, UnreadableRecord> {
+    let line = std::str::from_utf8(line).map_err(|_| UnreadableRecord::Line)?;
+    let line = as_current(line);
+    let object = Object::parse(line.as_bytes()).ok_or(UnreadableRecord::Line)?;
+
+    let of_type = Fields::of(&object)
+        .required("type", record_type)
+        .map_err(UnreadableRecord::Type)?;
+
+    record(&object, None, None).map_err(|invalid| UnreadableRecord::Fields { of_type, invalid })
 }

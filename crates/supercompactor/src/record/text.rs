@@ -24,9 +24,9 @@ impl Text {
 
 /// A text on one line.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Line(Text);
+pub struct OneLine(Text);
 
-impl Line {
+impl OneLine {
     /// `text`, or `None` if it's on more than one line. Nothing follows a line end that it ends
     /// in, so that one doesn't count, as it doesn't in Python.
     pub fn new(text: Text) -> Option<Self> {
@@ -49,7 +49,7 @@ mod tests {
     use super::*;
 
     fn line(text: &str) -> Option<String> {
-        Line::new(Text::parse(text)?).map(|line| line.as_str().to_owned())
+        OneLine::new(Text::parse(text)?).map(|line| line.as_str().to_owned())
     }
 
     #[test]

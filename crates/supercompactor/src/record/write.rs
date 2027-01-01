@@ -8,8 +8,8 @@ use crate::record::Ask;
 use crate::record::Evidence;
 use crate::record::Extra;
 use crate::record::Kind;
-use crate::record::Line;
 use crate::record::Mark;
+use crate::record::OneLine;
 use crate::record::Record;
 use crate::record::Source;
 use crate::record::Text;
@@ -22,7 +22,7 @@ fn add(json: &mut Builder, name: &str, text: Option<&Text>) {
 }
 
 /// Adds a text on one line, if there is one.
-fn add_line(json: &mut Builder, name: &str, line: Option<&Line>) {
+fn add_line(json: &mut Builder, name: &str, line: Option<&OneLine>) {
     if let Some(line) = line {
         json.text(name, line.as_str());
     }
