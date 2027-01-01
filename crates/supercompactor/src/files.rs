@@ -53,7 +53,7 @@ impl Identity {
         }
     }
 
-    /// Every file is the same one here, so only its length and its last bytes tell it apart.
+    /// Every file is the same one here.
     #[cfg(not(unix))]
     pub fn of(_: &Metadata) -> Self {
         Self::default()

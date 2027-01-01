@@ -31,7 +31,8 @@ pub const START: &str = "start";
 /// The last failure and its time, while the subject fails.
 pub const ERROR: &str = "driver-error";
 
-/// Why and when `drive` stopped with the subject, until a person removes it.
+/// Why and when `drive` stopped with the subject, until a person removes it. A person can write
+/// it too.
 pub const STOPPED: &str = "driver-stopped";
 
 /// Where the window ends that a model call is on, from before the call until its answer
@@ -81,9 +82,9 @@ impl StateError {
     }
 }
 
-/// Writes a new file, and waits for the disk to have it.
+/// Writes a file, and waits for the disk to have it. What a crash left at `path` is written over.
 fn create(path: &Path, text: &str) -> io::Result<()> {
-    let mut file = File::create_new(path)?;
+    let mut file = File::create(path)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
@@ -384,6 +385,17 @@ mod tests {
     }
 
     #[test]
+    fn create_writes_over_what_a_crash_left() {
+        let (_tree, state) = state();
+        let left = state.path("cursor.7-0.tmp");
+        std::fs::write(&left, "message-1").unwrap();
+
+        create(&left, "m2\n").unwrap();
+
+        assert_eq!(std::fs::read(&left).unwrap(), b"m2\n");
+    }
+
+    #[test]
     fn read_fails_on_what_isnt_text() {
         let (_tree, state) = state();
         std::fs::write(state.path(CURSOR), b"\xff\n").unwrap();
@@ -436,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_to_a_directory_that_was_removed_or_replaced() {
+    fn check_keeps_everything_out_of_a_directory_that_was_removed_or_replaced() {
         let (tree, state) = state();
         let locked = lock(&state);
         let write_all = || {
