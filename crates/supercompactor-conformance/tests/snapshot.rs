@@ -1,10 +1,8 @@
 //! `snapshot`: each subject's topics as they stand, as Markdown and as JSON.
 
-use serde_json::Value;
-use serde_json::json;
 use supercompactor_conformance::harness::Harness;
-use supercompactor_conformance::record::lines;
-use supercompactor_conformance::record::record;
+use supercompactor_conformance::record;
+use supercompactor_conformance::secrets;
 use supercompactor_conformance::store::Store;
 
 /// The topics of the one subject a snapshot shows, each with its state.
@@ -13,7 +11,7 @@ fn topics(store: &Store, extra: &[&str]) -> Vec<(String, String)> {
     let snapshots = store
         .succeed(&["snapshot"], &[&["--json"], extra].concat())
         .json();
-    let text = |value: &Value| value.as_str().expect("a name is a string").to_owned();
+    let text = |value: &serde_json::Value| value.as_str().expect("a name is a string").to_owned();
 
     assert_eq!(snapshots.as_array().map(Vec::len), Some(1));
 
@@ -37,7 +35,7 @@ fn snapshot_renders_every_kind_of_topic() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         store.append(&[
-            record(&json!({
+            record::record(&serde_json::json!({
                 "topic": "old_idea",
                 "type": "summary",
                 "title": "Try another parser",
@@ -45,13 +43,13 @@ fn snapshot_renders_every_kind_of_topic() {
                 "as_of": "2026-11-20T08:15:30Z",
                 "backfill": true,
             })),
-            record(&json!({
+            record::record(&serde_json::json!({
                 "topic": "cleanup",
                 "type": "topic_dormant",
                 "title": "Tidy the scripts",
                 "time": "2026-12-01T09:00:00Z",
             })),
-            record(&json!({
+            record::record(&serde_json::json!({
                 "topic": "release",
                 "type": "needs_user",
                 "title": "Release 2.0",
@@ -62,14 +60,14 @@ fn snapshot_renders_every_kind_of_topic() {
                 "refused": "git push origin `main`",
                 "links": ["https://example.com/pull/59", "https://example.com/pull/60"],
             })),
-            record(&json!({
+            record::record(&serde_json::json!({
                 "topic": "handoff",
                 "type": "needs_orchestrator",
                 "title": "Hand the docs over",
                 "time": "2026-12-01T10:00:00Z",
                 "action": "Pick who takes the docs",
             })),
-            record(&json!({
+            record::record(&serde_json::json!({
                 "topic": "parser",
                 "type": "decision",
                 "title": "Keep the parser",
@@ -129,18 +127,63 @@ fn snapshot_renders_every_kind_of_topic() {
     });
 }
 
+/// It shows every subject, or only those named, one after the other.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_shows_the_subjects_asked_for() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[
+            record::record(&serde_json::json!({"subject": "beta"})),
+            record::record(&serde_json::json!({"subject": "alpha"})),
+        ]);
+        let print = |extra: &[&str]| store.succeed(&["snapshot"], extra).text().to_owned();
+        let alpha = print(&["--subject", "alpha"]);
+        let beta = print(&["--subject", "beta"]);
+
+        assert!(alpha.starts_with("# alpha\n"), "{alpha}");
+        assert!(beta.starts_with("# beta\n"), "{beta}");
+        assert_eq!(print(&[]), format!("{alpha}{beta}"));
+        assert_eq!(
+            print(&["--subject", "alpha", "--subject", "beta"]),
+            format!("{alpha}{beta}")
+        );
+    });
+}
+
+/// A key that got into a log some other way, as from another program, isn't shown.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_blanks_keys() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let (kind, secret) = secrets::samples().swap_remove(0);
+        let printed =
+            record::record(&serde_json::json!({"text": format!("Used {secret} to test.")}));
+        store.commit_log("alpha", &record::lines(&[printed]));
+        let expected = format!("Used [redacted {kind}] to test.");
+
+        assert!(store.succeed(&["snapshot"], &[]).text().contains(&expected));
+        assert_eq!(
+            store.succeed(&["snapshot"], &["--json"]).json()[0]["topics"][0]["record"]["text"],
+            expected
+        );
+    });
+}
+
+/// The JSON has each subject's topics, with each one's latest record as it's stored.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn snapshot_prints_json() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let first = record(&json!({"mood": "new"}));
-        let second = record(&json!({"subject": "beta", "type": "needs_user"}));
+        let first = record::record(&serde_json::json!({"mood": "new"}));
+        let second = record::record(&serde_json::json!({"subject": "beta", "type": "needs_user"}));
         store.append(&[first.clone(), second.clone()]);
 
         assert_eq!(
             store.succeed(&["snapshot"], &["--json"]).json(),
-            json!([
+            serde_json::json!([
                 {
                     "subject": "alpha",
                     "updated": "2026-12-01T12:00:00Z",
@@ -169,41 +212,45 @@ fn snapshot_prints_json() {
 }
 
 /// A topic's latest record is the one whose events happened last; of two at once, the one
-/// written later.
+/// written later. The topics come in the same order, the latest first.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn snapshot_shows_the_latest_record_on_a_topic() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let on = |topic: &str, r#type: &str, fields: Value| {
-            let record = record(&json!({"topic": topic, "type": r#type}));
+        let on = |topic: &str, r#type: &str, fields: serde_json::Value| {
+            let record = record::record(&serde_json::json!({"topic": topic, "type": r#type}));
 
-            supercompactor_conformance::record::with(record, &fields)
+            record::with(record, &fields)
         };
         store.append(&[
-            on("caught_up", "needs_user", json!({})),
+            on("caught_up", "needs_user", serde_json::json!({})),
             on(
                 "caught_up",
                 "summary",
-                json!({
+                serde_json::json!({
                     "time": "2026-12-01T13:00:00Z",
                     "as_of": "2026-12-01T11:00:00Z",
                     "backfill": true,
                 }),
             ),
             on(
-                "tied",
+                "approval",
                 "needs_user",
-                json!({"time": "2026-12-01T11:30:00Z"}),
+                serde_json::json!({"time": "2026-12-01T11:30:00Z"}),
             ),
-            on("tied", "summary", json!({"time": "2026-12-01T11:30:00Z"})),
+            on(
+                "approval",
+                "summary",
+                serde_json::json!({"time": "2026-12-01T11:30:00Z"}),
+            ),
         ]);
 
         assert_eq!(
             topics(&store, &[]),
             [
                 ("caught_up".to_owned(), "needs_user".to_owned()),
-                ("tied".to_owned(), "open".to_owned()),
+                ("approval".to_owned(), "open".to_owned()),
             ]
         );
     });
@@ -215,8 +262,9 @@ fn snapshot_shows_the_latest_record_on_a_topic() {
 fn snapshot_shows_only_the_audiences_asked_for() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let on =
-            |topic: &str, audience: &str| record(&json!({"topic": topic, "audience": audience}));
+        let on = |topic: &str, audience: &str| {
+            record::record(&serde_json::json!({"topic": topic, "audience": audience}))
+        };
         store.append(&[
             on("moved", "team"),
             on("moved", "private"),
@@ -240,7 +288,7 @@ fn snapshot_shows_only_the_audiences_asked_for() {
             store
                 .succeed(&["snapshot"], &["--audience", "none", "--json"])
                 .json(),
-            json!([])
+            serde_json::json!([])
         );
     });
 }
@@ -253,10 +301,10 @@ fn snapshot_counts_what_it_skips() {
         let store = Store::new(harness);
         store.commit_log(
             "alpha",
-            &lines(&[
-                record(&json!({})),
-                record(&json!({"type": "from_the_future"})),
-                record(&json!({"title": null})),
+            &record::lines(&[
+                record::record(&serde_json::json!({})),
+                record::record(&serde_json::json!({"type": "from_the_future"})),
+                record::record(&serde_json::json!({"title": null})),
             ]),
         );
 
@@ -282,20 +330,53 @@ fn snapshot_merges_every_branch() {
         let laptop = Store::on_branch(harness, "laptop");
         let studio = Store::on_branch(harness, "studio");
         let at = |hour: u32, r#type: &str| {
-            record(&json!({"time": format!("2026-12-01T{hour}:00:00Z"), "type": r#type}))
+            record::record(
+                &serde_json::json!({"time": format!("2026-12-01T{hour}:00:00Z"), "type": r#type}),
+            )
         };
-        laptop.append(&[at(10, "needs_user"), record(&json!({"topic": "other"}))]);
+        laptop.append(&[
+            at(10, "needs_user"),
+            record::record(&serde_json::json!({"topic": "upgrade"})),
+        ]);
         studio.append(&[at(11, "topic_dormant")]);
         laptop.fetch(&studio, "studio");
 
         assert_eq!(
             topics(&laptop, &[]),
             [
-                ("other".to_owned(), "open".to_owned()),
+                ("upgrade".to_owned(), "open".to_owned()),
                 ("release_notes".to_owned(), "dormant".to_owned()),
             ]
         );
     });
+}
+
+/// Of two records on branches whose events happened at once, the one written later counts,
+/// whichever branch comes first.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_merges_branches_by_when_records_were_written() {
+    for (laptop_hour, studio_hour, state) in [(13, 14, "dormant"), (14, 13, "needs_user")] {
+        Harness::test(|harness| {
+            let laptop = Store::on_branch(harness, "laptop");
+            let studio = Store::on_branch(harness, "studio");
+            let at = |hour: u32, r#type: &str| {
+                record::record(&serde_json::json!({
+                    "time": format!("2026-12-01T{hour}:00:00Z"),
+                    "as_of": "2026-12-01T10:00:00Z",
+                    "type": r#type,
+                }))
+            };
+            laptop.append(&[at(laptop_hour, "needs_user")]);
+            studio.append(&[at(studio_hour, "topic_dormant")]);
+            laptop.fetch(&studio, "studio");
+
+            assert_eq!(
+                topics(&laptop, &[]),
+                [("release_notes".to_owned(), state.to_owned())]
+            );
+        });
+    }
 }
 
 /// A branch that began as a copy of another shares its records, which count once. The same
@@ -305,10 +386,14 @@ fn snapshot_merges_every_branch() {
 fn snapshot_counts_a_shared_record_once() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let unknown = record(&json!({"type": "from_the_future"}));
+        let unknown = record::record(&serde_json::json!({"type": "from_the_future"}));
         store.commit_log(
             "alpha",
-            &lines(&[record(&json!({})), unknown.clone(), unknown]),
+            &record::lines(&[
+                record::record(&serde_json::json!({})),
+                unknown.clone(),
+                unknown,
+            ]),
         );
         store.git(&["branch", "copy"]);
 
@@ -319,12 +404,16 @@ fn snapshot_counts_a_shared_record_once() {
     });
 }
 
+/// A line that can't be parsed could be a mark, so it fails the snapshot.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn snapshot_fails_on_a_line_that_isnt_json() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.commit_log("alpha", &format!("{}\n{{\"not json\n", record(&json!({}))));
+        store.commit_log(
+            "alpha",
+            &format!("{}\n{{\"not json\n", record::record(&serde_json::json!({}))),
+        );
         store.run(&["snapshot"], &[]).assert_code(1);
     });
 }

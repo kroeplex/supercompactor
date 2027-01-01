@@ -1,15 +1,13 @@
 //! The asks: a chain of commits beside each branch, one for each batch with a new
 //! `needs_*` record, for a reader to wait on.
 
-use serde_json::Value;
-use serde_json::json;
 use supercompactor_conformance::harness::Harness;
-use supercompactor_conformance::record::record;
+use supercompactor_conformance::record;
 use supercompactor_conformance::store::Store;
 
 /// A record of `type` on `topic`.
-fn on(topic: &str, r#type: &str) -> Value {
-    record(&json!({"topic": topic, "type": r#type}))
+fn on(topic: &str, r#type: &str) -> serde_json::Value {
+    record::record(&serde_json::json!({"topic": topic, "type": r#type}))
 }
 
 /// What each of a branch's asks commits says, the latest first.
@@ -21,9 +19,11 @@ fn messages(store: &Store, branch: &str) -> Vec<String> {
         .collect()
 }
 
+/// An asks commit names the batch's commit and its asks, in an empty tree, and `needs-refs`
+/// prints the chain's tip.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn an_ask_adds_one_commit_to_the_chain() {
+fn append_adds_one_commit_for_a_batch_of_asks() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         store.append(&[on("notes", "summary")]);
@@ -60,7 +60,7 @@ fn an_ask_adds_one_commit_to_the_chain() {
 /// that changes who it waits on.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn a_repeated_ask_adds_nothing() {
+fn append_adds_nothing_for_a_repeated_ask() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         store.append(&[on("deploy", "needs_user")]);
@@ -81,7 +81,7 @@ fn a_repeated_ask_adds_nothing() {
 
         assert_eq!(store.asks("main").len(), 3);
 
-        store.append(&[record(&json!({
+        store.append(&[record::record(&serde_json::json!({
             "subject": "beta",
             "topic": "deploy",
             "type": "needs_orchestrator",
@@ -91,6 +91,10 @@ fn a_repeated_ask_adds_nothing() {
             messages(&store, "main")[0],
             "beta: needs_orchestrator deploy"
         );
+
+        store.append(&[on("deploy", "needs_orchestrator"), on("name", "needs_user")]);
+
+        assert_eq!(messages(&store, "main")[0], "alpha: needs_user name");
     });
 }
 
@@ -98,10 +102,10 @@ fn a_repeated_ask_adds_nothing() {
 /// is new.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn a_backfilled_ask_adds_nothing() {
+fn append_adds_nothing_for_a_backfilled_ask() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.append(&[record(&json!({
+        store.append(&[record::record(&serde_json::json!({
             "topic": "deploy",
             "type": "needs_user",
             "as_of": "2026-11-28T12:00:00Z",
@@ -124,12 +128,12 @@ fn a_backfilled_ask_adds_nothing() {
 /// when it's asked again here.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn each_branch_has_a_chain() {
+fn append_extends_its_own_branchs_chain() {
     Harness::test(|harness| {
         let laptop = Store::on_branch(harness, "laptop");
         let studio = Store::on_branch(harness, "studio");
         let at = |hour: u32, r#type: &str| {
-            record(&json!({
+            record::record(&serde_json::json!({
                 "topic": "deploy",
                 "type": r#type,
                 "time": format!("2026-12-01T{hour}:00:00Z"),
@@ -154,10 +158,54 @@ fn each_branch_has_a_chain() {
     });
 }
 
+/// A subject that moves to another machine with a wait open asks again there, for whoever
+/// waits on that machine's chain.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_repeats_an_ask_on_a_new_branch() {
+    Harness::test(|harness| {
+        let laptop = Store::on_branch(harness, "laptop");
+        let studio = Store::on_branch(harness, "studio");
+        laptop.append(&[on("deploy", "needs_user")]);
+        studio.fetch(&laptop, "laptop");
+        studio.append(&[on("deploy", "needs_user")]);
+
+        assert_eq!(messages(&studio, "studio"), ["alpha: needs_user deploy"]);
+    });
+}
+
+/// A chain from when a store had one branch names its commits in `Main:` lines, and goes on
+/// from there, with each ask since.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_extends_an_older_chain() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let cursor = store.append(&[on("deploy", "needs_user")]);
+        store.append(&[on("handoff", "needs_user")]);
+        let tree = store.git(&["mktree"]);
+        let older = store.git(&[
+            "commit-tree",
+            &tree,
+            "-m",
+            "alpha: needs_user deploy",
+            "-m",
+            &format!("Main: {cursor}"),
+        ]);
+        store.git(&["update-ref", "refs/needs/main", &older]);
+        store.append(&[on("name", "needs_user")]);
+
+        assert_eq!(
+            store.git(&["log", "--format=%s", "refs/needs/main"]),
+            "alpha: needs_user name\nalpha: needs_user handoff\nalpha: needs_user deploy"
+        );
+    });
+}
+
 /// A chain that was deleted starts again from the latest ask, without replaying older ones.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn a_lost_chain_restarts_from_the_latest_ask() {
+fn append_restarts_a_lost_chain_from_the_latest_ask() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         store.append(&[on("deploy", "needs_user")]);
@@ -173,7 +221,7 @@ fn a_lost_chain_restarts_from_the_latest_ask() {
 /// next append adds what's missing.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn a_stuck_chain_catches_up() {
+fn append_catches_up_a_stuck_chain() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         store.append(&[on("deploy", "needs_user")]);

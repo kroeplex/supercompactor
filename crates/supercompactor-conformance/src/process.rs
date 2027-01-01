@@ -46,6 +46,18 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
     })
 }
 
+/// Whether `condition` comes to hold by `deadline`, checked at least once.
+fn holds_by(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
+    let mut holds = condition();
+
+    while !holds && Instant::now() < deadline {
+        std::thread::sleep(PACE);
+        holds = condition();
+    }
+
+    holds
+}
+
 /// How a command ended, and what it printed.
 pub struct Finished {
     pub code: i32,
@@ -117,31 +129,34 @@ impl Running {
         }
     }
 
-    /// Whether it's still running `duration` from now.
-    pub fn outlasts(&mut self, duration: Duration) -> bool {
-        let deadline = Instant::now() + duration;
-
-        while self.status().is_none() && Instant::now() < deadline {
-            std::thread::sleep(PACE);
-        }
-
-        self.status().is_none()
-    }
-
     fn status(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().expect("checking on a command")
     }
 
-    /// Waits for it to end.
+    /// Whether it's still running `duration` from now.
+    pub fn outlasts(&mut self, duration: Duration) -> bool {
+        !holds_by(Instant::now() + duration, || self.status().is_some())
+    }
+
+    /// Waits for it to end, and for every process it started to let go of its output.
     pub fn wait(mut self) -> Finished {
-        assert!(!self.outlasts(TIMEOUT), "a command is still running");
+        let deadline = Instant::now() + TIMEOUT;
+
+        assert!(
+            holds_by(deadline, || self.status().is_some()),
+            "a command is still running"
+        );
 
         let status = self.status().expect("the command has ended");
         let output = |reader: Option<JoinHandle<Vec<u8>>>| {
-            reader
-                .expect("a command is waited for once")
-                .join()
-                .expect("its output was read")
+            let reader = reader.expect("a command is waited for once");
+
+            assert!(
+                holds_by(deadline, || reader.is_finished()),
+                "a command has ended, but one that it started still holds its output"
+            );
+
+            reader.join().expect("its output was read")
         };
 
         Finished {

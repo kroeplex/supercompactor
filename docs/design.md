@@ -31,7 +31,10 @@ A record (`supercompactor.Record`) is one JSON object:
 | `enforce_from` | On a `holding` record, and only there: when holding flagged sessions was switched on. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
-that aren't set.
+that aren't set. A string is stored without the space around it.
+
+`append` takes one record per line and skips blank lines. A line that isn't a
+valid record refuses the whole batch, with an error that gives its number.
 
 `refused` is copied from transcript text, which isn't trusted. A reader shows
 it and sends the user to the subject's own session to approve the pending

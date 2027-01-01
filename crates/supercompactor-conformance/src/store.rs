@@ -4,8 +4,6 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use serde_json::Value;
-
 use crate::harness::Harness;
 use crate::process::Finished;
 use crate::process::Running;
@@ -76,14 +74,14 @@ impl<'a> Store<'a> {
     }
 
     /// Starts an append of `records`.
-    pub fn start_append(&self, records: &[Value]) -> Running {
+    pub fn start_append(&self, records: &[serde_json::Value]) -> Running {
         self.harness
             .start(&self.arguments(&["append"], &[]), record::lines(records))
     }
 
     /// Appends `records` as one batch, returning the cursor after it.
     #[track_caller]
-    pub fn append(&self, records: &[Value]) -> String {
+    pub fn append(&self, records: &[serde_json::Value]) -> String {
         let finished = self.append_input(&record::lines(records), &[]);
 
         finished.assert_code(0);
@@ -93,13 +91,13 @@ impl<'a> Store<'a> {
 
     /// Each entry `read` prints, with `extra` arguments.
     #[track_caller]
-    pub fn read(&self, extra: &[&str]) -> Vec<Value> {
+    pub fn read(&self, extra: &[&str]) -> Vec<serde_json::Value> {
         self.succeed(&["read"], extra).json_lines()
     }
 
     /// The field `name` of each record `read` prints, with `extra` arguments.
     #[track_caller]
-    pub fn read_field(&self, name: &str, extra: &[&str]) -> Vec<Value> {
+    pub fn read_field(&self, name: &str, extra: &[&str]) -> Vec<serde_json::Value> {
         self.read(extra)
             .iter()
             .map(|entry| entry["record"][name].clone())

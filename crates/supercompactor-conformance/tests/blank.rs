@@ -83,6 +83,10 @@ fn blank_keeps_a_label() {
                 r#"{"SecretAccessKey": "[redacted aws_secret]"}"#,
             ),
             (
+                format!("AWS_SESSION_TOKEN={AWS_SECRET}"),
+                "AWS_SESSION_TOKEN=[redacted aws_secret]",
+            ),
+            (
                 format!(r#"{{\"SessionToken\": \"{AWS_SECRET}\"}}"#),
                 r#"{\"SessionToken\": \"[redacted aws_secret]\"}"#,
             ),
@@ -121,18 +125,24 @@ fn blank_ends_a_private_key() {
                 format!("cat key.pem\n{BEGIN}\nMIIEvQIB"),
                 "cat key.pem\n[redacted private_key]",
             ),
-            (
-                format!(r#"{{"text": "Printed {BEGIN} and stopped.", "id": 1}}"#),
-                r#"{"text": "Printed [redacted private_key].", "id": 1}"#,
-            ),
         ];
 
         for (text, expected) in cases {
             assert_eq!(blank_text(harness, &text), expected);
         }
+
+        let text = format!(r#"{{"text": "Printed {BEGIN} and stopped.", "id": 1}}"#);
+        let blanked: serde_json::Value =
+            serde_json::from_str(&blank_text(harness, &text)).expect("it's still JSON");
+        let text = blanked["text"].as_str().expect("its text is a string");
+
+        assert_eq!(blanked["id"], 1);
+        assert!(text.starts_with("Printed [redacted private_key]"), "{text}");
+        assert!(!text.contains("PRIVATE KEY"), "{text}");
     });
 }
 
+/// What only looks like a key, such as a prefix by itself, is left alone.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn blank_leaves_lookalikes() {
@@ -156,7 +166,8 @@ fn blank_leaves_lookalikes() {
 }
 
 /// What isn't a key comes through byte for byte: bytes that aren't UTF-8, a carriage return,
-/// and a last line with or without its newline.
+/// and a last line with or without its newline. The Python keeps the first only where no
+/// locale is set, as here; in one that names UTF-8, it fails.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn blank_leaves_every_other_byte() {

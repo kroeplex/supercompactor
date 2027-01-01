@@ -3,17 +3,18 @@
 
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::fs::Permissions;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use nix::fcntl::Flock;
 use nix::fcntl::FlockArg;
-use serde_json::Value;
-use serde_json::json;
 use supercompactor_conformance::harness::Harness;
-use supercompactor_conformance::record::lines;
-use supercompactor_conformance::record::record;
+use supercompactor_conformance::process::Running;
+use supercompactor_conformance::record;
 use supercompactor_conformance::secrets;
 use supercompactor_conformance::store::Store;
 
@@ -24,8 +25,10 @@ fn append_commits_a_batch_at_once() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         let batch = [
-            record(&json!({})),
-            record(&json!({"subject": "beta", "type": "needs_user", "topic": "deploy"})),
+            record::record(&serde_json::json!({})),
+            record::record(
+                &serde_json::json!({"subject": "beta", "type": "needs_user", "topic": "deploy"}),
+            ),
         ];
         let cursor = store.append(&batch);
 
@@ -37,7 +40,7 @@ fn append_commits_a_batch_at_once() {
         );
         assert_eq!(
             store.read(&[]),
-            batch.map(|record| json!({"cursor": cursor, "record": record}))
+            batch.map(|record| serde_json::json!({"cursor": cursor, "record": record}))
         );
     });
 }
@@ -50,8 +53,8 @@ fn append_writes_a_line_for_each_record() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         let records = [
-            record(&json!({})),
-            record(&json!({"text": "Sent them — “done”."})),
+            record::record(&serde_json::json!({})),
+            record::record(&serde_json::json!({"text": "Sent them — “done”."})),
         ];
 
         for record in &records {
@@ -59,7 +62,7 @@ fn append_writes_a_line_for_each_record() {
         }
 
         let log = std::fs::read_to_string(store.log("alpha")).expect("reading a log");
-        let stored: Vec<Value> = log
+        let stored: Vec<serde_json::Value> = log
             .lines()
             .map(|line| serde_json::from_str(line).expect("a log's line is JSON"))
             .collect();
@@ -81,7 +84,7 @@ fn append_writes_a_line_for_each_record() {
 fn append_normalizes_a_record() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.append(&[record(&json!({
+        store.append(&[record::record(&serde_json::json!({
             "time": "2026-12-01T14:00:00.750+02:00",
             "title": "  Write the release notes ",
             "backfill": false,
@@ -92,8 +95,52 @@ fn append_normalizes_a_record() {
 
         assert_eq!(
             store.read(&[])[0]["record"],
-            record(&json!({"mood": {"new": [1, "two"]}}))
+            record::record(&serde_json::json!({"mood": {"new": [1, "two"]}}))
         );
+    });
+}
+
+/// Every optional field is stored, those within `source` too, whether this version knows
+/// them or not.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_keeps_every_field() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let summary = record::record(&serde_json::json!({
+            "as_of": "2026-12-01T11:00:00Z",
+            "backfill": true,
+            "status": "in review",
+            "links": ["https://example.com/pull/59"],
+            "continues": "draft_notes",
+            "related": ["release", "deploy"],
+            "proposed_type": "risk",
+            "source": {
+                "transcript": "t1",
+                "first": "m1",
+                "last": "m9",
+                "after": "m0",
+                "end": "m9",
+                "session": "local_1",
+                "pages": 2,
+            },
+        }));
+        let ask = record::record(&serde_json::json!({
+            "type": "needs_user",
+            "action": "Merge the fix",
+            "blocking": false,
+            "refused": "git push origin main",
+        }));
+        let batch = [summary, ask];
+        store.append(&batch);
+
+        let stored: Vec<serde_json::Value> = store
+            .read(&[])
+            .iter()
+            .map(|entry| entry["record"].clone())
+            .collect();
+
+        assert_eq!(stored, batch);
     });
 }
 
@@ -104,8 +151,21 @@ fn append_normalizes_a_record() {
 fn append_fills_in_the_subject_and_the_time() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let partial = record(&json!({"subject": null, "time": null}));
+        let now = || {
+            let mut date = harness.command("date");
+            date.args(["-u", "+%Y-%m-%dT%H:%M:%SZ"]);
+
+            Running::start(&mut date, b"")
+                .wait()
+                .text()
+                .trim_end()
+                .to_owned()
+        };
+        harness.set_env("TZ", "Asia/Tokyo");
+        let partial = record::record(&serde_json::json!({"subject": null, "time": null}));
+        let before = now();
         let finished = store.append_input(&format!("\n{partial}\n\n"), &["--subject", "gamma"]);
+        let after = now();
 
         finished.assert_code(0);
 
@@ -114,8 +174,8 @@ fn append_fills_in_the_subject_and_the_time() {
 
         assert_eq!(stored["subject"], "gamma");
         assert!(
-            time.len() == 20 && time.ends_with('Z') && time > "2026-12-01",
-            "{time}"
+            time.len() == before.len() && *before <= *time && *time <= *after,
+            "{time} isn't from {before} to {after}"
         );
     });
 }
@@ -126,54 +186,60 @@ fn append_fills_in_the_subject_and_the_time() {
 fn append_refuses_an_invalid_record() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let mark = json!({
+        let mark = serde_json::json!({
             "type": "contaminated",
             "session": "local_1",
             "reason": "refusal",
             "state": "contaminated",
         });
         let cases = [
-            json!({"topic": null}),
-            json!({"audience": ""}),
-            json!({"time": "2026-12-01T12:00:00"}),
-            json!({"time": "yesterday"}),
-            json!({"type": "progress"}),
-            json!({"topic": "Release Notes"}),
-            json!({"subject": "../etc"}),
-            json!({"continues": "Not A Slug"}),
-            json!({"type": "decision", "proposed_type": "risk"}),
-            json!({"proposed_type": "decision"}),
-            json!({"action": "Merge it"}),
-            json!({"blocking": true}),
-            json!({"refused": "git push"}),
-            json!({"type": "needs_user", "action": " "}),
-            json!({"type": "needs_user", "action": "Merge the fix\nthen tag it"}),
-            json!({"type": "needs_user", "refused": "git commit -m 'Fix\nthe loop'"}),
-            json!({"as_of": "2026-12-01T12:00:01Z"}),
-            json!({"session": "local_1"}),
-            json!({"type": "contaminated"}),
-            json!({"type": "holding"}),
-            supercompactor_conformance::record::with(mark, &json!({"state": "unsure"})),
+            serde_json::json!({"topic": null}),
+            serde_json::json!({"audience": ""}),
+            serde_json::json!({"time": "2026-12-01T12:00:00"}),
+            serde_json::json!({"time": "yesterday"}),
+            serde_json::json!({"type": "progress"}),
+            serde_json::json!({"topic": "Release Notes"}),
+            serde_json::json!({"topic": "a".repeat(65)}),
+            serde_json::json!({"subject": "../etc"}),
+            serde_json::json!({"subject": "a".repeat(65)}),
+            serde_json::json!({"continues": "Not A Slug"}),
+            serde_json::json!({"type": "decision", "proposed_type": "risk"}),
+            serde_json::json!({"proposed_type": "decision"}),
+            serde_json::json!({"action": "Merge it"}),
+            serde_json::json!({"blocking": true}),
+            serde_json::json!({"refused": "git push"}),
+            serde_json::json!({"type": "needs_user", "action": " "}),
+            serde_json::json!({"type": "needs_user", "action": "Merge the fix\nthen tag it"}),
+            serde_json::json!({"type": "needs_user", "refused": "git commit -m 'Fix\nthe loop'"}),
+            serde_json::json!({"as_of": "2026-12-01T12:00:01Z"}),
+            serde_json::json!({"session": "local_1"}),
+            serde_json::json!({"type": "contaminated"}),
+            serde_json::json!({"type": "holding"}),
+            record::with(mark, &serde_json::json!({"state": "unsure"})),
         ];
 
         for fields in cases {
-            let batch = [record(&json!({})), record(&fields)];
-            let finished = store.append_input(&lines(&batch), &[]);
+            let batch = [
+                record::record(&serde_json::json!({})),
+                record::record(&fields),
+            ];
+            let finished = store.append_input(&record::lines(&batch), &[]);
 
             assert_eq!(finished.code, 2, "{fields}: {}", finished.stderr);
             assert!(finished.stderr.contains("line 2"), "{}", finished.stderr);
         }
 
-        assert_eq!(store.read(&[]), Vec::<Value>::new());
+        assert_eq!(store.read(&[]), Vec::<serde_json::Value>::new());
     });
 }
 
+/// Input that isn't records of the subject that's given is refused, and so is none at all.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_refuses_what_isnt_a_record() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        let other = lines(&[record(&json!({"subject": "beta"}))]);
+        let other = record::lines(&[record::record(&serde_json::json!({"subject": "beta"}))]);
 
         for input in [
             "",
@@ -188,7 +254,7 @@ fn append_refuses_what_isnt_a_record() {
             assert_eq!(finished.text(), "");
         }
 
-        assert_eq!(store.read(&[]), Vec::<Value>::new());
+        assert_eq!(store.read(&[]), Vec::<serde_json::Value>::new());
     });
 }
 
@@ -199,7 +265,9 @@ fn append_blanks_keys() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         let (kind, secret) = secrets::samples().swap_remove(0);
-        store.append(&[record(&json!({"text": format!("Used {secret} to test.")}))]);
+        store.append(&[record::record(
+            &serde_json::json!({"text": format!("Used {secret} to test.")}),
+        )]);
 
         assert_eq!(
             store.read_field("text", &[]),
@@ -217,7 +285,11 @@ fn append_lets_several_writers_in() {
         let store = Store::new(harness);
         let writers: Vec<_> = (0..6)
             .map(|i| {
-                let text = |part| record(&json!({"text": format!("Writer {i}, part {part}.")}));
+                let text = |part| {
+                    record::record(
+                        &serde_json::json!({"text": format!("Writer {i}, part {part}.")}),
+                    )
+                };
 
                 store.start_append(&[text(1), text(2)])
             })
@@ -249,41 +321,59 @@ fn append_lets_several_writers_in() {
 fn append_waits_for_the_lock() {
     Harness::test(|harness| {
         let store = Store::new(harness);
+        let started = Instant::now();
+        store.append(&[record::record(&serde_json::json!({}))]);
+        let usual = started.elapsed();
         let file = File::create(store.path().join(".git/supercompactor.lock"))
             .expect("creating the lock file");
         let lock = Flock::lock(file, FlockArg::LockExclusive)
             .map_err(|(_, error)| error)
             .expect("taking the lock");
-        let mut append = store.start_append(&[record(&json!({}))]);
+        let mut append = store.start_append(&[record::record(&serde_json::json!({}))]);
 
-        assert!(append.outlasts(Duration::from_secs(1)));
-        assert_eq!(store.read(&[]), Vec::<Value>::new());
+        assert!(append.outlasts(usual * 3 + Duration::from_millis(500)));
+        assert_eq!(store.read(&[]).len(), 1);
 
         drop(lock);
 
         append.wait().assert_code(0);
 
-        assert_eq!(store.read(&[]).len(), 1);
+        assert_eq!(store.read(&[]).len(), 2);
     });
 }
 
-/// What a writer that crashed left uncommitted is dropped by the next append.
+/// What a writer that crashed left uncommitted isn't in the store: no reader shows it, and
+/// the next append to the same log drops it, whole lines too.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_drops_a_crashed_writers_lines() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.append(&[record(&json!({"text": "Kept."}))]);
+        let of = |subject: &str, text: &str| {
+            record::record(&serde_json::json!({"subject": subject, "text": text}))
+        };
+        store.append(&[of("alpha", "Kept.")]);
 
-        let mut log = OpenOptions::new()
-            .append(true)
-            .open(store.log("alpha"))
-            .expect("opening a log");
-        log.write_all(b"{\"time\": \"2026-12-")
-            .expect("writing part of a line");
-        store.append(&[record(&json!({"text": "Next."}))]);
+        for subject in ["alpha", "beta"] {
+            let path = store.log(subject);
+            let directory = path.parent().expect("a log is in its subject's directory");
+            let left = format!("{}\n{{\"time\": \"2026-12-", of(subject, "Left."));
 
-        assert_eq!(store.read_field("text", &[]), ["Kept.", "Next."]);
+            std::fs::create_dir_all(directory).expect("creating a subject's directory");
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut log| log.write_all(left.as_bytes()))
+                .expect("writing what a crash leaves");
+        }
+
+        assert_eq!(store.read_field("text", &[]), ["Kept."]);
+        assert!(!store.succeed(&["snapshot"], &[]).text().contains("Left."));
+
+        store.append(&[of("alpha", "Next."), of("beta", "First.")]);
+
+        assert_eq!(store.read_field("text", &[]), ["Kept.", "Next.", "First."]);
         assert_eq!(store.git(&["status", "--porcelain"]), "");
     });
 }
@@ -294,7 +384,7 @@ fn append_drops_a_crashed_writers_lines() {
 fn append_clears_a_dead_git_lock() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.append(&[record(&json!({"type": "needs_user"}))]);
+        store.append(&[record::record(&serde_json::json!({"type": "needs_user"}))]);
 
         for name in ["index.lock", "refs/heads/main.lock", "refs/needs/main.lock"] {
             let lock =
@@ -303,12 +393,56 @@ fn append_clears_a_dead_git_lock() {
                 .expect("dating a git lock");
         }
 
-        store.append(&[record(
-            &json!({"text": "Next.", "topic": "deploy", "type": "needs_user"}),
+        store.append(&[record::record(
+            &serde_json::json!({"text": "Next.", "topic": "deploy", "type": "needs_user"}),
         )]);
 
         assert_eq!(store.read(&[]).len(), 2);
         assert_eq!(store.asks("main").len(), 2);
+    });
+}
+
+/// A newer lock is another git process's, which may still be writing, so the append fails
+/// and leaves it.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_respects_a_live_git_lock() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[record::record(&serde_json::json!({}))]);
+        let lock = store.path().join(".git/index.lock");
+        File::create(&lock).expect("creating a git lock");
+
+        store
+            .append_input(
+                &record::lines(&[record::record(&serde_json::json!({}))]),
+                &[],
+            )
+            .assert_code(1);
+
+        assert!(lock.exists());
+        assert_eq!(store.read(&[]).len(), 1);
+    });
+}
+
+/// With no branch checked out, a commit would be on none, and so never read.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_needs_a_branch() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[record::record(&serde_json::json!({}))]);
+        store.git(&["checkout", "-q", "--detach"]);
+
+        let finished = store.append_input(
+            &record::lines(&[record::record(&serde_json::json!({}))]),
+            &[],
+        );
+
+        finished.assert_code(1);
+
+        assert_eq!(finished.text(), "");
+        assert_eq!(store.git(&["rev-list", "--count", "main"]), "1");
     });
 }
 
@@ -319,18 +453,21 @@ fn append_clears_a_dead_git_lock() {
 fn append_refuses_a_log_cut_short() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.commit_log("alpha", &record(&json!({})).to_string());
+        store.commit_log("alpha", &record::record(&serde_json::json!({})).to_string());
         let before = store.git(&["rev-parse", "main"]);
 
         store
-            .append_input(&lines(&[record(&json!({}))]), &[])
+            .append_input(
+                &record::lines(&[record::record(&serde_json::json!({}))]),
+                &[],
+            )
             .assert_code(1);
 
         assert_eq!(store.git(&["rev-parse", "main"]), before);
     });
 }
 
-/// The user's git config, and variables that point git at another repo, change nothing.
+/// The user's git config and hooks, and variables that point git at another repo, change nothing.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_ignores_the_users_git_settings() {
@@ -339,21 +476,29 @@ fn append_ignores_the_users_git_settings() {
             ".gitconfig",
             "[commit]\n\tgpgsign = true\n\
              [gpg]\n\tprogram = false\n\
-             [core]\n\thooksPath = hooks\n\texcludesFile = ~/ignored\n\
+             [core]\n\thooksPath = ~/hooks\n\texcludesFile = ~/ignored\n\
              [color]\n\tui = always\n\
              [diff]\n\tnoprefix = true\n\texternal = false\n\
              [log]\n\tshowSignature = true\n\
              [trailer]\n\tseparators = \"=\"\n",
         );
         harness.write("ignored", "*.jsonl\n");
+
+        for hook in ["pre-commit", "commit-msg"] {
+            let path = harness.write(&format!("hooks/{hook}"), "#!/bin/sh\nexit 1\n");
+
+            std::fs::set_permissions(path, Permissions::from_mode(0o755))
+                .expect("making a hook executable");
+        }
+
         harness.set_env("GIT_DIR", "elsewhere");
         harness.set_env("GIT_INDEX_FILE", "elsewhere/index");
 
         // `Store` runs git itself, which those variables would mislead, so this test looks
         // only at what the command prints.
         let store = Store::new(harness);
-        let first = store.append(&[record(&json!({"type": "needs_user"}))]);
-        let second = store.append(&[record(&json!({"text": "Next."}))]);
+        let first = store.append(&[record::record(&serde_json::json!({"type": "needs_user"}))]);
+        let second = store.append(&[record::record(&serde_json::json!({"text": "Next."}))]);
 
         assert_eq!(
             store
@@ -379,11 +524,16 @@ fn append_needs_a_store() {
     Harness::test(|harness| {
         let repo = Store::new(harness);
         let inside = Store::at(harness, "store/inside");
+        std::fs::create_dir(inside.path()).expect("creating a directory in the repo");
 
         inside
-            .append_input(&lines(&[record(&json!({}))]), &[])
+            .append_input(
+                &record::lines(&[record::record(&serde_json::json!({}))]),
+                &[],
+            )
             .assert_code(1);
 
+        assert_eq!(repo.git(&["rev-list", "--all", "--count"]), "0");
         assert_eq!(
             repo.git(&["status", "--porcelain", "--untracked-files=all"]),
             ""
@@ -397,7 +547,7 @@ fn append_needs_a_store() {
 fn init_keeps_a_store_on_its_branch() {
     Harness::test(|harness| {
         let store = Store::on_branch(harness, "laptop");
-        store.append(&[record(&json!({}))]);
+        store.append(&[record::record(&serde_json::json!({}))]);
 
         harness.succeed(&["init", store.name()]);
         harness.succeed(&["init", "--branch", "laptop", store.name()]);

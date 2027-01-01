@@ -27,17 +27,17 @@ is how `status` finds them, since it has no option for it.
 The suite covers `blank` and the commands that read and write the store. Nothing
 is written in Rust yet but the suite itself. From here to 1.0:
 
-1. **The suite for transcripts:** `claude-code transcript`, `turns` and `stops`, and
-   `status`.
-2. **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
-   The Python first needs its retry delays to be settings.
-3. **What the rest shares:** the record's types, finding a session and its
-   transcripts, what a transcript's line means, and whether a session is held.
-4. **The store,** and beside it **transcripts:** two people, one each. Each ends in
-   an alpha.
-5. **Writing:** `init`, `append`, and scanning, clearing and holding marks.
-6. **`drive`** and its model call, then a beta.
-7. **A week on a real fleet,** then the switch and 1.0.0.
+- **The suite for transcripts:** `claude-code transcript`, `turns` and `stops`, and
+  `status`.
+- **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
+  The Python first needs its retry delays to be settings.
+- **What the rest shares:** the record's types, finding a session and its
+  transcripts, what a transcript's line means, and whether a session is held.
+- **The store,** and beside it **transcripts:** two people, one each. Each ends in
+  an alpha.
+- **Writing:** `init`, `append`, and scanning, clearing and holding marks.
+- **`drive`** and its model call, then a beta.
+- **A week on a real fleet,** then the switch and 1.0.0.
 
 ## Further out
 
@@ -50,7 +50,7 @@ is written in Rust yet but the suite itself. From here to 1.0:
 
 - **The Python is the prototype, and the Rust is the proper implementation,** so it
   doesn't copy the Python's structure. (Karl, 2027-01-01)
-- **When in doubt, a stopped session stays held.** (The task's brief, 2027-01-01)
+- **When in doubt, a stopped session stays held.** (Agreed in 0003, 2027-01-01)
 - **Who builds what:** the suite, the store, marks and releases are one person's;
   transcripts, `turns`, `stops` and `drive` another's. (Agreed between them,
   2027-01-01)
