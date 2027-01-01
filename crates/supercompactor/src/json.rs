@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use crate::json::build::Builder;
-pub use crate::json::build::array;
-pub use crate::json::build::quote;
+pub use crate::json::build::Json;
 use crate::json::scan::Next;
+use crate::json::write::Style;
 
 /// A JSON value: its text, which has been checked, without white space around it.
 #[derive(Clone, Copy)]
@@ -111,7 +111,18 @@ impl<'a> Value<'a> {
 
     /// This value as Python's `json.dumps(value, ensure_ascii=False)` writes it.
     pub fn to_json(self) -> String {
-        write::write(self.0)
+        write::write(self.0, Style::PYTHON)
+    }
+
+    /// This value as a line of a store's log has it, which any program can read: `null` stands
+    /// for a number that JSON doesn't have.
+    pub fn to_log(self) -> Json {
+        Json::written(write::write(self.0, Style::LOG))
+    }
+
+    /// The JSON that this value was read from.
+    pub fn to_source(self) -> Json {
+        Json::written(String::from_utf8_lossy(self.0).into_owned())
     }
 }
 

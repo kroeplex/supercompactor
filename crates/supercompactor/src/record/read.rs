@@ -1,89 +1,47 @@
 //! Reads records from JSON, and says what's wrong with one that isn't valid.
 
 use std::borrow::Cow;
-
-use chrono::DateTime;
-use chrono::SubsecRound as _;
-use chrono::Utc;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 use crate::json::Builder;
+use crate::json::Json;
 use crate::json::Object;
 use crate::json::Value;
 use crate::name::Slug;
 use crate::name::Subject;
 use crate::record::Ask;
-use crate::record::Defaults;
 use crate::record::Evidence;
 use crate::record::Extra;
 use crate::record::Invalid;
 use crate::record::Kind;
+use crate::record::Line;
 use crate::record::Mark;
 use crate::record::Record;
 use crate::record::Source;
 use crate::record::State;
-use crate::time;
+use crate::record::Text;
+use crate::record::Type;
+use crate::record::Unreadable;
+use crate::time::Moment;
 
 /// The type of a mark from before marks had reasons, and its state where that's
 /// `contaminated` now.
 const FLAGGED: &str = "flagged";
 
-/// What ends a line, in any text.
-const LINE_ENDS: [char; 10] = [
-    '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
-];
-
-/// The fields that a record of any type can have.
-const COMMON: [&str; 14] = [
-    "time",
-    "subject",
-    "type",
-    "topic",
-    "title",
-    "text",
-    "audience",
-    "status",
-    "links",
-    "continues",
-    "related",
-    "source",
-    "as_of",
-    "backfill",
-];
-
-/// Each type of record, with the fields that only some types have.
-const TYPES: [(&str, &[&str]); 7] = [
-    ("summary", &["proposed_type"]),
-    ("decision", &[]),
-    ("needs_user", &["action", "blocking", "refused"]),
-    ("needs_orchestrator", &["action", "blocking", "refused"]),
-    ("topic_dormant", &[]),
-    (
-        "contaminated",
-        &["session", "reason", "state", "evidence", "by"],
-    ),
-    ("holding", &["enforce_from"]),
-];
-
 /// What's wrong with a field's value.
 type Problem = &'static str;
 
-/// The text that `value` is, without the space around it.
-fn text(value: Value<'_>) -> Result<String, Problem> {
+/// The text that `value` is.
+fn text(value: Value<'_>) -> Result<Text, Problem> {
     let text = value.text().ok_or("isn't a string")?;
-    let text = text.trim();
 
-    (!text.is_empty())
-        .then(|| text.to_owned())
-        .ok_or("is empty")
+    Text::parse(&text).ok_or("is empty")
 }
 
 /// The text that `value` is, if it's on one line.
-fn line(value: Value<'_>) -> Result<String, Problem> {
-    let text = text(value)?;
-
-    (!text.contains(LINE_ENDS))
-        .then_some(text)
-        .ok_or("isn't on one line")
+fn line(value: Value<'_>) -> Result<Line, Problem> {
+    Line::new(text(value)?).ok_or("isn't on one line")
 }
 
 /// The slug that `value` is.
@@ -103,11 +61,10 @@ fn subject(value: Value<'_>) -> Result<Subject, Problem> {
 }
 
 /// The time that `value` is, to the second.
-fn moment(value: Value<'_>) -> Result<DateTime<Utc>, Problem> {
+fn moment(value: Value<'_>) -> Result<Moment, Problem> {
     value
         .text()
-        .and_then(|text| time::parse(&text))
-        .map(|time| time.trunc_subsecs(0))
+        .and_then(|text| Moment::parse(&text))
         .ok_or("isn't a time with its offset, such as 2026-12-01T12:00:00Z")
 }
 
@@ -124,26 +81,44 @@ fn state(value: Value<'_>) -> Result<State, Problem> {
         .ok_or("isn't contaminated, looks_clean or cleared")
 }
 
+/// The type of record that `value` names.
+fn record_type(value: Value<'_>) -> Result<Type, Problem> {
+    Type::ALL
+        .into_iter()
+        .find(|known| value.is(known.name()))
+        .ok_or("isn't a type of record")
+}
+
 /// The type that `value` proposes, which there isn't yet.
-fn new_type(value: Value<'_>) -> Result<String, Problem> {
+fn new_type(value: Value<'_>) -> Result<Text, Problem> {
     let name = text(value)?;
 
-    TYPES
-        .iter()
-        .all(|(known, _)| *known != name)
+    Type::ALL
+        .into_iter()
+        .all(|known| known.name() != name.as_str())
         .then_some(name)
         .ok_or("is a type already, so the record can have it")
 }
 
-/// An object's fields, which are read one by one.
+/// An object's fields, which are read one by one. Those that nothing asked for are the ones that
+/// this version doesn't know.
 struct Fields<'a> {
     object: &'a Object<'a>,
+    asked: RefCell<BTreeSet<&'static str>>,
 
     /// What the names of its fields start with in an error.
     within: String,
 }
 
 impl<'a> Fields<'a> {
+    fn of(object: &'a Object<'a>) -> Self {
+        Self {
+            object,
+            asked: RefCell::default(),
+            within: String::new(),
+        }
+    }
+
     fn invalid(&self, name: &str, problem: Problem) -> Invalid {
         Invalid {
             field: format!("{}{name}", self.within),
@@ -151,14 +126,20 @@ impl<'a> Fields<'a> {
         }
     }
 
+    fn get(&self, name: &'static str) -> Option<Value<'a>> {
+        self.asked.borrow_mut().insert(name);
+
+        self.object.get(name)
+    }
+
     /// A field's value. `null` is the same as none.
-    fn value(&self, name: &str) -> Option<Value<'a>> {
-        self.object.get(name).filter(|value| !value.is_null())
+    fn value(&self, name: &'static str) -> Option<Value<'a>> {
+        self.get(name).filter(|value| !value.is_null())
     }
 
     fn optional<T>(
         &self,
-        name: &str,
+        name: &'static str,
         read: impl Fn(Value<'a>) -> Result<T, Problem>,
     ) -> Result<Option<T>, Invalid> {
         self.value(name)
@@ -168,7 +149,7 @@ impl<'a> Fields<'a> {
 
     fn required<T>(
         &self,
-        name: &str,
+        name: &'static str,
         read: impl Fn(Value<'a>) -> Result<T, Problem>,
     ) -> Result<T, Invalid> {
         self.optional(name, read)?
@@ -177,9 +158,8 @@ impl<'a> Fields<'a> {
 
     /// A list's items, or none without the field. Here `null` isn't the same as none: in a
     /// mark, it could stand for evidence that was lost.
-    fn list(&self, name: &str) -> Result<Vec<Value<'a>>, Invalid> {
-        self.object
-            .get(name)
+    fn list(&self, name: &'static str) -> Result<Vec<Value<'a>>, Invalid> {
+        self.get(name)
             .map_or(Some(Vec::new()), Value::items)
             .ok_or_else(|| self.invalid(name, "isn't a list"))
     }
@@ -187,7 +167,7 @@ impl<'a> Fields<'a> {
     /// A list's items, each of which `read` takes.
     fn list_of<T>(
         &self,
-        name: &str,
+        name: &'static str,
         read: impl Fn(Value<'a>) -> Result<T, Problem>,
     ) -> Result<Vec<T>, Invalid> {
         self.list(name)?
@@ -209,18 +189,24 @@ impl<'a> Fields<'a> {
 
         read(&Fields {
             object: &object,
+            asked: RefCell::default(),
             within: format!("{name}."),
         })
     }
 
-    /// The fields that aren't any of `known`.
-    fn extra(&self, known: &[&str]) -> Extra {
-        self.object
+    /// The fields that nothing asked for so far.
+    fn extra(&self) -> Extra {
+        let asked = self.asked.borrow();
+
+        let extra = self
+            .object
             .members()
             .into_iter()
-            .filter(|(name, _)| !known.contains(&name.as_ref()))
-            .map(|(name, value)| (name.into_owned(), value.to_json()))
-            .collect()
+            .filter(|(name, _)| !asked.contains(name.as_ref()))
+            .map(|(name, value)| (name.into_owned(), value.to_log()))
+            .collect();
+
+        Extra(extra)
     }
 }
 
@@ -233,7 +219,7 @@ fn source(fields: &Fields<'_>) -> Result<Source, Invalid> {
         after: fields.optional("after", text)?,
         end: fields.optional("end", text)?,
         session: fields.optional("session", text)?,
-        extra: fields.extra(&["transcript", "first", "last", "after", "end", "session"]),
+        extra: fields.extra(),
     })
 }
 
@@ -244,7 +230,7 @@ fn evidence(fields: &Fields<'_>) -> Result<Evidence, Invalid> {
         time: fields.required("time", text)?,
         transcript: fields.required("transcript", text)?,
         kind: fields.optional("kind", slug)?.unwrap_or(Slug::REPLY),
-        extra: fields.extra(&["message", "time", "transcript", "kind"]),
+        extra: fields.extra(),
     })
 }
 
@@ -277,31 +263,26 @@ fn mark(fields: &Fields<'_>) -> Result<Mark, Invalid> {
 
 /// A record's type, with its own fields. Those of other types have to be missing.
 fn kind(fields: &Fields<'_>) -> Result<Kind, Invalid> {
-    let name = fields.required("type", text)?;
+    let own = fields.required("type", record_type)?;
 
-    let kind = match name.as_str() {
-        "summary" => Kind::Summary {
+    let kind = match own {
+        Type::Summary => Kind::Summary {
             proposed_type: fields.optional("proposed_type", new_type)?,
         },
-        "decision" => Kind::Decision,
-        "needs_user" => Kind::NeedsUser(ask(fields)?),
-        "needs_orchestrator" => Kind::NeedsOrchestrator(ask(fields)?),
-        "topic_dormant" => Kind::TopicDormant,
-        "contaminated" => Kind::Contaminated(mark(fields)?),
-        "holding" => Kind::Holding {
+        Type::Decision => Kind::Decision,
+        Type::NeedsUser => Kind::NeedsUser(ask(fields)?),
+        Type::NeedsOrchestrator => Kind::NeedsOrchestrator(ask(fields)?),
+        Type::TopicDormant => Kind::TopicDormant,
+        Type::Contaminated => Kind::Contaminated(mark(fields)?),
+        Type::Holding => Kind::Holding {
             enforce_from: fields.required("enforce_from", moment)?,
         },
-        _ => Err(fields.invalid("type", "isn't a type of record"))?,
     };
 
-    let own = TYPES
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map_or(&[][..], |(_, own)| own);
-    let misplaced = TYPES
-        .iter()
-        .flat_map(|(_, others)| *others)
-        .find(|field| !own.contains(field) && fields.value(field).is_some());
+    let misplaced = Type::ALL
+        .into_iter()
+        .flat_map(Type::fields)
+        .find(|field| !own.fields().contains(field) && fields.value(field).is_some());
 
     match misplaced {
         Some(field) => Err(fields.invalid(field, "isn't a field of this type of record")),
@@ -309,17 +290,18 @@ fn kind(fields: &Fields<'_>) -> Result<Kind, Invalid> {
     }
 }
 
-/// The record that `object` is.
-pub fn record(object: &Object<'_>, defaults: &Defaults) -> Result<Record, Invalid> {
-    let fields = Fields {
-        object,
-        within: String::new(),
-    };
+/// The record that `object` is, which is of `subject` and from `time` if it doesn't say.
+fn record(
+    object: &Object<'_>,
+    subject: Option<&Subject>,
+    time: Option<Moment>,
+) -> Result<Record, Invalid> {
+    let fields = Fields::of(object);
     let missing = |name: &str| fields.invalid(name, "is missing");
 
     let time = fields
         .optional("time", moment)?
-        .or(defaults.time)
+        .or(time)
         .ok_or_else(|| missing("time"))?;
     let as_of = fields.optional("as_of", moment)?;
 
@@ -327,20 +309,27 @@ pub fn record(object: &Object<'_>, defaults: &Defaults) -> Result<Record, Invali
         Err(fields.invalid("as_of", "is after the record's time"))?;
     }
 
-    let known: Vec<&str> = TYPES
-        .iter()
-        .flat_map(|(_, own)| *own)
-        .chain(&COMMON)
-        .copied()
-        .collect();
+    let kind = kind(&fields)?;
+
+    // The Python takes this with any type of record, and writes it again.
+    let stray = match kind {
+        Kind::Holding { .. } => None,
+        _ => fields.optional("enforce_from", moment)?,
+    };
+
+    let stray = stray.map(|time| {
+        let time = Json::text(&time.to_string());
+
+        ("enforce_from".to_owned(), time)
+    });
 
     Ok(Record {
         time,
         subject: fields
-            .optional("subject", subject)?
-            .or_else(|| defaults.subject.clone())
+            .optional("subject", self::subject)?
+            .or_else(|| subject.cloned())
             .ok_or_else(|| missing("subject"))?,
-        kind: kind(&fields)?,
+        kind,
         topic: fields.required("topic", slug)?,
         title: fields.required("title", text)?,
         text: fields.required("text", text)?,
@@ -355,14 +344,44 @@ pub fn record(object: &Object<'_>, defaults: &Defaults) -> Result<Record, Invali
             .transpose()?,
         as_of,
         backfill: fields.optional("backfill", boolean)?.unwrap_or_default(),
-        extra: fields.extra(&known),
+
+        // Last, as it's what none of the others asked for.
+        extra: Extra(stray.into_iter().chain(fields.extra().0).collect()),
     })
+}
+
+/// The record that a new one's JSON is, which has to be of `subject` if there is one.
+pub fn new(json: &str, subject: Option<&Subject>, now: Moment) -> Result<Record, Invalid> {
+    let object = Object::parse(json.as_bytes()).ok_or_else(Invalid::not_an_object)?;
+    let record = record(&object, subject, Some(now))?;
+
+    if subject.is_some_and(|subject| *subject != record.subject) {
+        Err(Invalid {
+            field: "subject".to_owned(),
+            problem: "isn't the one that the record is for",
+        })?;
+    }
+
+    Ok(record)
+}
+
+/// The record that a line of a store's log is.
+pub fn stored(line: &[u8]) -> Result<Record, Unreadable> {
+    let line = std::str::from_utf8(line).map_err(|_| Unreadable::Line)?;
+    let line = as_current(line);
+    let object = Object::parse(line.as_bytes()).ok_or(Unreadable::Line)?;
+
+    let of_type = Fields::of(&object)
+        .required("type", record_type)
+        .map_err(Unreadable::Type)?;
+
+    record(&object, None, None).map_err(|invalid| Unreadable::Fields { of_type, invalid })
 }
 
 /// A line of a store's log, or what it would be today if it's a mark from before marks had
 /// reasons.
-pub fn as_current(line: &[u8]) -> Cow<'_, [u8]> {
-    let flagged = Object::parse(line)
+fn as_current(line: &str) -> Cow<'_, str> {
+    let flagged = Object::parse(line.as_bytes())
         .filter(|object| object.get("type").is_some_and(|name| name.is(FLAGGED)));
 
     flagged.map_or(Cow::Borrowed(line), |object| {
@@ -372,10 +391,10 @@ pub fn as_current(line: &[u8]) -> Cow<'_, [u8]> {
             match name.as_ref() {
                 "type" => json.text("type", "contaminated"),
                 "state" if value.is(FLAGGED) => json.text("state", State::Contaminated.name()),
-                "refusals" => json.json("evidence", &value.to_json()),
+                "refusals" => json.add("evidence", &value.to_source()),
                 "reason" | "evidence" => {}
                 "topic" if object.get("session").and_then(Value::text).is_some() => {}
-                _ => json.json(&name, &value.to_json()),
+                _ => json.add(&name, &value.to_source()),
             }
         }
 
@@ -385,6 +404,6 @@ pub fn as_current(line: &[u8]) -> Cow<'_, [u8]> {
             json.text("topic", Slug::of_marks(&session, &Slug::REFUSAL).as_str());
         }
 
-        Cow::Owned(json.finish().into_bytes())
+        Cow::Owned(json.finish().to_string())
     })
 }

@@ -35,14 +35,14 @@ impl fmt::Display for Subject {
     }
 }
 
-/// A name in snake case, such as a topic's: words of `a` to `z` and digits, joined by `_`.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Slug(Cow<'static, str>);
-
 /// Whether a slug can have this byte in a word.
 fn is_in_word(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
+
+/// A name in snake case, such as a topic's: words of `a` to `z` and digits, joined by `_`.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Slug(Cow<'static, str>);
 
 impl Slug {
     /// The reason of a mark for a reply that the model's safeguards stopped.

@@ -1,5 +1,5 @@
-//! Writes JSON as Python's `json.dumps(value, ensure_ascii=False)` does: the keys in their
-//! order, a space after each `:` and `,`, and Python's numbers and escapes.
+//! Writes JSON as Python's `json.dumps(value, ensure_ascii=False)` does, with the keys in their
+//! order and Python's numbers and escapes, or as a store's logs have it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -7,8 +7,33 @@ use std::fmt::Write as _;
 use crate::json::scan;
 use crate::json::string;
 
-/// What Python writes between two items.
-const SEPARATOR: &str = ", ";
+/// How a value is written.
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    /// What's between two items, and between a key and its value.
+    separator: &'static str,
+    colon: &'static str,
+
+    /// Whether `null` stands for a number that JSON doesn't have: `NaN`, or one that's too
+    /// large for a float.
+    is_strict: bool,
+}
+
+impl Style {
+    /// As Python's `json.dumps` does.
+    pub const PYTHON: Self = Self {
+        separator: ", ",
+        colon: ": ",
+        is_strict: false,
+    };
+
+    /// As a store's logs have it, which any program can read.
+    pub const LOG: Self = Self {
+        separator: ",",
+        colon: ":",
+        is_strict: true,
+    };
+}
 
 /// Appends a string, with its quotes.
 pub fn write_string(out: &mut String, string: &str) {
@@ -96,7 +121,7 @@ struct Member {
 /// value.
 /// This copies the object again. Nested in each other, repeats would make that slow, but a
 /// program that builds an object before it writes it can't repeat a key.
-fn drop_repeats(out: &mut String, members: &[Member]) {
+fn drop_repeats(out: &mut String, members: &[Member], separator: &str) {
     let mut last: BTreeMap<&str, usize> = members
         .iter()
         .enumerate()
@@ -107,7 +132,7 @@ fn drop_repeats(out: &mut String, members: &[Member]) {
         let written = |i: usize| {
             let end = members
                 .get(i + 1)
-                .map_or(out.len(), |next| next.start - SEPARATOR.len());
+                .map_or(out.len(), |next| next.start - separator.len());
 
             &out[members[i].start..end]
         };
@@ -118,15 +143,15 @@ fn drop_repeats(out: &mut String, members: &[Member]) {
             .map(written)
             .collect();
 
-        let kept = kept.join(SEPARATOR);
+        let kept = kept.join(separator);
 
         out.truncate(members[0].start);
         out.push_str(&kept);
     }
 }
 
-/// The JSON that Python would write for a value, from the value's own, which has been checked.
-pub fn write(json: &[u8]) -> String {
+/// A value's JSON in this style, from the JSON that it was read from, which has been checked.
+pub fn write(json: &[u8], style: Style) -> String {
     let mut out = String::with_capacity(json.len());
 
     // The members of each object that's open, and `None` for each array.
@@ -146,16 +171,16 @@ pub fn write(json: &[u8]) -> String {
             b'}' | b']' => {
                 let members = open.pop().flatten().unwrap_or_default();
 
-                drop_repeats(&mut out, &members);
+                drop_repeats(&mut out, &members, style.separator);
                 out.push(char::from(*byte));
             }
             b',' => {
                 before_key = matches!(open.last(), Some(Some(_)));
-                out.push_str(SEPARATOR);
+                out.push_str(style.separator);
             }
             b':' => {
                 before_key = false;
-                out.push_str(": ");
+                out.push_str(style.colon);
             }
             b' ' | b'\t' | b'\n' | b'\r' => {}
             _ => {
@@ -166,7 +191,14 @@ pub fn write(json: &[u8]) -> String {
                 if *byte == b'"' {
                     write_string(&mut out, &string::read(leaf));
                 } else {
-                    out.push_str(&scalar(&String::from_utf8_lossy(leaf)));
+                    let scalar = scalar(&String::from_utf8_lossy(leaf));
+                    let is_json = !scalar.ends_with("NaN") && !scalar.ends_with("Infinity");
+
+                    out.push_str(if is_json || !style.is_strict {
+                        &scalar
+                    } else {
+                        "null"
+                    });
                 }
 
                 if before_key && let Some(Some(members)) = open.last_mut() {
@@ -188,7 +220,7 @@ mod tests {
     use super::*;
 
     fn rewrite(json: &str) -> String {
-        write(json.as_bytes())
+        write(json.as_bytes(), Style::PYTHON)
     }
 
     #[test]
@@ -286,5 +318,17 @@ mod tests {
         let expected = format!("{}1{}", r#"{"a": ["#.repeat(depth), "]}".repeat(depth));
 
         assert!(rewrite(&json) == expected);
+    }
+
+    #[test]
+    fn write_fits_a_log() {
+        let json =
+            r#"{"a": [1, 1e400, -1e400], "b": {"c": NaN, "d": "NaN, x: y"}, "a": -Infinity}"#;
+
+        assert_eq!(
+            write(json.as_bytes(), Style::LOG),
+            r#"{"a":null,"b":{"c":null,"d":"NaN, x: y"}}"#
+        );
+        assert_eq!(write(b"[1, 1e400, 2.50]", Style::LOG), "[1,null,2.5]");
     }
 }

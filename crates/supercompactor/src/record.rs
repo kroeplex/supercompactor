@@ -4,33 +4,35 @@
 //! pass on what a newer one wrote.
 
 mod read;
+mod text;
 mod write;
 
-use chrono::DateTime;
-use chrono::Utc;
-
-use crate::json::Object;
+use crate::json::Json;
 use crate::name::Slug;
 use crate::name::Subject;
+pub use crate::record::text::Line;
+pub use crate::record::text::Text;
+use crate::time::Moment;
 
-/// The fields that this version doesn't know, each with its value's JSON.
-pub type Extra = Vec<(String, String)>;
+/// The fields that this version doesn't know, each with its value. Only what was read has any.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Extra(Vec<(String, Json)>);
 
 /// Where in a transcript a record comes from, for a reader to check it there.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Source {
     /// The transcript's ID.
-    pub transcript: String,
+    pub transcript: Text,
 
     /// The IDs of the first and last messages that the record is about.
-    pub first: Option<String>,
-    pub last: Option<String>,
+    pub first: Option<Text>,
+    pub last: Option<Text>,
 
     /// From `drive`: the cursors that the part it read starts after and ends at, and the
     /// session it's of.
-    pub after: Option<String>,
-    pub end: Option<String>,
-    pub session: Option<String>,
+    pub after: Option<Text>,
+    pub end: Option<Text>,
+    pub session: Option<Text>,
 
     pub extra: Extra,
 }
@@ -38,28 +40,28 @@ pub struct Source {
 /// What a record of something that somebody is waited on for says of it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Ask {
-    /// The one thing to do, on one line.
-    pub action: Option<String>,
+    /// The one thing to do.
+    pub action: Option<Line>,
 
     /// Whether the subject can't go on without it, if that's known.
     pub blocking: Option<bool>,
 
-    /// The tool call that a permission check refused, on one line, if it's the approval of
-    /// one that's waited for. It's from the transcript, so it's only ever shown.
-    pub refused: Option<String>,
+    /// The tool call that a permission check refused, if it's the approval of one that's waited
+    /// for. It's from the transcript, so it's only ever shown.
+    pub refused: Option<Line>,
 }
 
 /// Where a mark's reason was noticed, but never what was.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Evidence {
     /// The message's ID.
-    pub message: String,
+    pub message: Text,
 
     /// Its time, as the transcript has it.
-    pub time: String,
+    pub time: Text,
 
     /// The ID of the transcript that it's in.
-    pub transcript: String,
+    pub transcript: Text,
 
     /// What it is, in the reason's words: for a stop, a `reply`, or a `call` of `drive`'s,
     /// which goes by the first message that it was given.
@@ -97,15 +99,64 @@ impl State {
 /// A mark on a session: that something was noticed in it, or that a person cleared that.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mark {
-    pub session: String,
+    pub session: Text,
     pub reason: Slug,
     pub state: State,
 
     /// Everything that was noticed so far, in order.
     pub evidence: Vec<Evidence>,
 
-    /// The person who cleared the mark or held the session, on one line.
-    pub by: Option<String>,
+    /// The person who cleared the mark or held the session.
+    pub by: Option<Line>,
+}
+
+/// A record's type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Type {
+    Summary,
+    Decision,
+    NeedsUser,
+    NeedsOrchestrator,
+    TopicDormant,
+    Contaminated,
+    Holding,
+}
+
+impl Type {
+    const ALL: [Self; 7] = [
+        Self::Summary,
+        Self::Decision,
+        Self::NeedsUser,
+        Self::NeedsOrchestrator,
+        Self::TopicDormant,
+        Self::Contaminated,
+        Self::Holding,
+    ];
+
+    /// The type as a record names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Decision => "decision",
+            Self::NeedsUser => "needs_user",
+            Self::NeedsOrchestrator => "needs_orchestrator",
+            Self::TopicDormant => "topic_dormant",
+            Self::Contaminated => "contaminated",
+            Self::Holding => "holding",
+        }
+    }
+
+    /// The fields that not every type has, and this one does.
+    fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Summary => &["proposed_type"],
+            Self::NeedsUser | Self::NeedsOrchestrator => &["action", "blocking", "refused"],
+            Self::Contaminated => &["session", "reason", "state", "evidence", "by"],
+
+            // `enforce_from` isn't named, as a record of any type can have it.
+            Self::Decision | Self::TopicDormant | Self::Holding => &[],
+        }
+    }
 }
 
 /// A record's type, with the fields that only it has.
@@ -113,7 +164,7 @@ pub struct Mark {
 pub enum Kind {
     Summary {
         /// The type that the writer would have used if there were one.
-        proposed_type: Option<String>,
+        proposed_type: Option<Text>,
     },
     Decision,
     NeedsUser(Ask),
@@ -123,63 +174,22 @@ pub enum Kind {
 
     /// Holding marked sessions was switched on at a time.
     Holding {
-        enforce_from: DateTime<Utc>,
+        enforce_from: Moment,
     },
 }
 
 impl Kind {
-    /// The type as a record names it.
-    pub fn name(&self) -> &'static str {
+    pub fn record_type(&self) -> Type {
         match self {
-            Self::Summary { .. } => "summary",
-            Self::Decision => "decision",
-            Self::NeedsUser(_) => "needs_user",
-            Self::NeedsOrchestrator(_) => "needs_orchestrator",
-            Self::TopicDormant => "topic_dormant",
-            Self::Contaminated(_) => "contaminated",
-            Self::Holding { .. } => "holding",
+            Self::Summary { .. } => Type::Summary,
+            Self::Decision => Type::Decision,
+            Self::NeedsUser(_) => Type::NeedsUser,
+            Self::NeedsOrchestrator(_) => Type::NeedsOrchestrator,
+            Self::TopicDormant => Type::TopicDormant,
+            Self::Contaminated(_) => Type::Contaminated,
+            Self::Holding { .. } => Type::Holding,
         }
     }
-}
-
-/// A record. Its times are to the second, and its texts aren't empty and have no space around
-/// them.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Record {
-    /// When it was written.
-    pub time: DateTime<Utc>,
-    pub subject: Subject,
-    pub kind: Kind,
-    pub topic: Slug,
-
-    /// The topic's title, which can change as the topic does.
-    pub title: String,
-
-    /// What happened, in a few sentences.
-    pub text: String,
-
-    /// Who may see it.
-    pub audience: String,
-
-    /// How things stand, in a few words.
-    pub status: Option<String>,
-
-    /// Links that the session showed.
-    pub links: Vec<String>,
-
-    /// The topic that this one goes on from, and others that have to do with it.
-    pub continues: Option<Slug>,
-    pub related: Vec<Slug>,
-
-    pub source: Option<Source>,
-
-    /// When what it's about happened, if that's well before `time`.
-    pub as_of: Option<DateTime<Utc>>,
-
-    /// Whether it was written while catching up, so that it isn't news.
-    pub backfill: bool,
-
-    pub extra: Extra,
 }
 
 /// Why JSON isn't a record: the first problem that was found.
@@ -190,39 +200,95 @@ pub struct Invalid {
     pub problem: &'static str,
 }
 
-/// What a record that doesn't say its subject or its time gets.
-#[derive(Clone, Debug, Default)]
-pub struct Defaults {
-    pub subject: Option<Subject>,
-    pub time: Option<DateTime<Utc>>,
+impl Invalid {
+    /// What's wrong with something that has no fields.
+    fn not_an_object() -> Self {
+        Self {
+            field: "record".to_owned(),
+            problem: "isn't a JSON object",
+        }
+    }
+}
+
+/// Why a line of a store's log can't be read, by what a reader has to make of it.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Unreadable {
+    /// It isn't a JSON object in UTF-8. Nothing says what it was, so it could have been a mark.
+    #[error("isn't a JSON object")]
+    Line,
+
+    /// It's of no type that this version knows. A reader passes over it, as a newer version may
+    /// have more types.
+    #[error(transparent)]
+    Type(Invalid),
+
+    /// A record of a known type has something else wrong with it. If it's a mark, it stands,
+    /// and if it switched holding on, that's on from the start.
+    #[error("{invalid}")]
+    Fields { of_type: Type, invalid: Invalid },
+}
+
+/// A record. Whoever writes one to a store has to see to what depends on two fields: `as_of`
+/// isn't after `time`, and a proposed type isn't one that there is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Record {
+    /// When it was written.
+    pub time: Moment,
+    pub subject: Subject,
+    pub kind: Kind,
+    pub topic: Slug,
+
+    /// The topic's title, which can change as the topic does.
+    pub title: Text,
+
+    /// What happened, in a few sentences.
+    pub text: Text,
+
+    /// Who may see it.
+    pub audience: Text,
+
+    /// How things stand, in a few words.
+    pub status: Option<Text>,
+
+    /// Links that the session showed.
+    pub links: Vec<Text>,
+
+    /// The topic that this one goes on from, and others that have to do with it.
+    pub continues: Option<Slug>,
+    pub related: Vec<Slug>,
+
+    pub source: Option<Source>,
+
+    /// When what it's about happened, if that's well before `time`.
+    pub as_of: Option<Moment>,
+
+    /// Whether it was written while catching up, so that it isn't news.
+    pub backfill: bool,
+
+    pub extra: Extra,
 }
 
 impl Record {
-    /// The record that `object` is.
-    pub fn read(object: &Object<'_>, defaults: &Defaults) -> Result<Self, Invalid> {
-        read::record(object, defaults)
+    /// The record that the JSON of a new one is. It has to be of `subject`, if there is one,
+    /// and it's from `now` unless it says otherwise.
+    pub fn read_new(json: &str, subject: Option<&Subject>, now: Moment) -> Result<Self, Invalid> {
+        read::new(json, subject, now)
     }
 
     /// The record that a line of a store's log is. A mark from before marks had reasons comes
     /// back as one for a stopped reply.
-    pub fn read_stored(line: &[u8]) -> Result<Self, Invalid> {
-        let current = read::as_current(line);
-        let object = Object::parse(&current).ok_or_else(|| Invalid {
-            field: "record".to_owned(),
-            problem: "isn't a JSON object",
-        })?;
-
-        Self::read(&object, &Defaults::default())
+    pub fn read_stored(line: &[u8]) -> Result<Self, Unreadable> {
+        read::stored(line)
     }
 
     /// When what it's about happened.
-    pub fn happened(&self) -> DateTime<Utc> {
+    pub fn happened(&self) -> Moment {
         self.as_of.unwrap_or(self.time)
     }
 
     /// The record as a line of a store's log, without the newline. Fields that say nothing are
     /// left out.
-    pub fn to_json(&self) -> String {
+    pub fn to_json(&self) -> Json {
         write::record(self)
     }
 }
@@ -230,7 +296,6 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time;
 
     /// The fields that every record has, but for its type.
     const COMMON: &str =
@@ -243,9 +308,29 @@ mod tests {
         )
     }
 
-    /// The record that `json` is.
-    fn read(json: &str) -> Result<Record, Invalid> {
+    /// The record that a line of a log is.
+    fn read(json: &str) -> Result<Record, Unreadable> {
         Record::read_stored(json.as_bytes())
+    }
+
+    /// What's written of the record that a line of a log is.
+    fn rewrite(json: &str) -> String {
+        read(json).unwrap().to_json().to_string()
+    }
+
+    /// The field that keeps JSON from being a record, whether it's new or from a log.
+    fn wrong_field(json: &str) -> String {
+        let invalid = match read(json).unwrap_err() {
+            Unreadable::Line => Invalid::not_an_object(),
+            Unreadable::Type(invalid) | Unreadable::Fields { invalid, .. } => invalid,
+        };
+
+        assert_eq!(
+            Record::read_new(json, None, Moment::now()),
+            Err(invalid.clone())
+        );
+
+        invalid.field
     }
 
     #[test]
@@ -278,12 +363,12 @@ mod tests {
             json("holding", r#","enforce_from":"2026-12-02T00:00:00Z""#),
             json(
                 "summary",
-                r#","priority":1.5,"owner":{"name": "Ada", "on": null}"#,
+                r#","priority":1.5,"owner":{"name":"Ada","on":null}"#,
             ),
         ];
 
         for json in records {
-            assert_eq!(read(&json).unwrap().to_json(), json);
+            assert_eq!(rewrite(&json), json);
         }
     }
 
@@ -307,7 +392,7 @@ mod tests {
             ),
         );
 
-        assert_eq!(read(&record).unwrap().to_json(), written);
+        assert_eq!(rewrite(&record), written);
     }
 
     #[test]
@@ -324,10 +409,7 @@ mod tests {
             r#","action":"Merge it"}"#,
         );
 
-        let record = record.unwrap();
-
-        assert_eq!(record.to_json(), written);
-        assert_eq!(Some(record.time), time::parse("2026-12-01T12:30:05Z"));
+        assert_eq!(record.unwrap().to_json().as_str(), written);
     }
 
     #[test]
@@ -335,32 +417,51 @@ mod tests {
         let record = read(&json("summary", r#","a":1,"b":2,"a":3,"topic":"other""#)).unwrap();
 
         assert_eq!(record.topic.as_str(), "other");
-        assert_eq!(
-            record.extra,
-            [
-                ("a".to_owned(), "3".to_owned()),
-                ("b".to_owned(), "2".to_owned())
-            ]
-        );
+        assert!(record.to_json().as_str().ends_with(r#","a":3,"b":2}"#));
     }
 
     #[test]
-    fn read_gives_a_subject_and_a_time_to_a_record_without() {
-        let defaults = Defaults {
-            subject: Subject::parse("beta"),
-            time: time::parse("2026-12-24T00:00:00Z"),
-        };
+    fn to_json_writes_null_for_what_json_doesnt_have() {
+        let stop = r#"{"message":"m","time":"t","transcript":"t","a":NaN}"#;
+        let mark = r#","session":"s","reason":"refusal","state":"cleared""#;
+        let record = json(
+            "contaminated",
+            &format!(r#"{mark},"evidence":[{stop}],"b":[1e400]"#),
+        );
+        let written = record.replace("NaN", "null").replace("1e400", "null");
 
+        assert_eq!(rewrite(&record), written);
+    }
+
+    #[test]
+    fn read_new_gives_a_subject_and_a_time_to_a_record_without() {
+        let beta = Subject::parse("beta").unwrap();
+        let alpha = Subject::parse("alpha").unwrap();
+        let now = Moment::parse("2026-12-24T00:00:00Z").unwrap();
         let bare = format!(r#"{{"type":"decision",{COMMON}}}"#);
         let own = json("decision", "");
 
-        let bare = Record::read(&Object::parse(bare.as_bytes()).unwrap(), &defaults).unwrap();
-        let own = Record::read(&Object::parse(own.as_bytes()).unwrap(), &defaults).unwrap();
+        let given = Record::read_new(&bare, Some(&beta), now).unwrap();
+        let kept = Record::read_new(&own, Some(&alpha), now).unwrap();
 
-        assert_eq!(bare.subject.as_str(), "beta");
-        assert_eq!(Some(bare.time), defaults.time);
-        assert_eq!(own.subject.as_str(), "alpha");
-        assert_eq!(own.time, time::parse("2026-12-01T12:00:00Z").unwrap());
+        assert_eq!((given.subject, given.time), (beta, now));
+        assert_eq!(kept.subject, alpha);
+        assert_eq!(kept.time.to_string(), "2026-12-01T12:00:00Z");
+        assert_eq!(
+            Record::read_new(&bare, None, now).unwrap_err().field,
+            "subject"
+        );
+        assert!(read(&bare).is_err());
+    }
+
+    #[test]
+    fn read_new_refuses_another_subjects_record() {
+        let beta = Subject::parse("beta").unwrap();
+        let own = json("decision", "");
+
+        let invalid = Record::read_new(&own, Some(&beta), Moment::now()).unwrap_err();
+
+        assert_eq!(invalid.field, "subject");
     }
 
     #[test]
@@ -406,6 +507,7 @@ mod tests {
             ),
             // A type that there isn't, and one that's proposed though there is.
             ("risk", String::new(), "type"),
+            ("decision ", String::new(), "type"),
             (
                 "summary",
                 r#","proposed_type":"decision""#.to_owned(),
@@ -463,24 +565,49 @@ mod tests {
             ("summary", format!(r#","evidence":[{stop}]"#), "evidence"),
             ("decision", r#","by":"Ada""#.to_owned(), "by"),
             (
-                "summary",
-                r#","enforce_from":"2026-12-01T12:00:00Z""#.to_owned(),
+                "decision",
+                r#","enforce_from":"soon""#.to_owned(),
                 "enforce_from",
             ),
         ];
 
         for (kind, more, field) in cases {
-            let invalid = read(&json(kind, &more)).unwrap_err();
-
-            assert_eq!(invalid.field, field, "{kind}{more}");
+            assert_eq!(wrong_field(&json(kind, &more)), field, "{kind}{more}");
         }
     }
 
+    /// The Python writes one with a record of any type, if it's given one.
     #[test]
-    fn read_stored_needs_an_object() {
+    fn read_keeps_another_types_enforce_from() {
+        let on = r#","enforce_from":"2026-12-02T00:00:00Z","other":1"#;
+        let ask = json("needs_user", &format!(r#","action":"Merge it"{on}"#));
+
+        assert_eq!(rewrite(&ask), ask);
+    }
+
+    #[test]
+    fn read_stored_tells_what_cant_be_read() {
+        let of_type = |kind: &str, more: &str| match read(&json(kind, more)) {
+            Err(Unreadable::Fields { of_type, .. }) => Some(of_type),
+            _ => None,
+        };
+
         for line in ["", "[]", "{", "null"] {
-            assert_eq!(read(line).unwrap_err().field, "record", "{line:?}");
+            assert_eq!(read(line), Err(Unreadable::Line), "{line:?}");
         }
+
+        // A session's ID that's cut inside a character, which would name another session.
+        let (start, end) = (br#"{"type":"contaminated","session":"local_"#, br#""}"#);
+        let cut = [&start[..], b"\xe9", end].concat();
+
+        assert_eq!(Record::read_stored(&cut), Err(Unreadable::Line));
+
+        assert!(matches!(read("{}"), Err(Unreadable::Type(_))));
+        assert!(matches!(read(&json("risk", "")), Err(Unreadable::Type(_))));
+        assert_eq!(of_type("contaminated", ""), Some(Type::Contaminated));
+        assert_eq!(of_type("flagged", ""), Some(Type::Contaminated));
+        assert_eq!(of_type("holding", ""), Some(Type::Holding));
+        assert_eq!(of_type("decision", r#","by":"Ada""#), Some(Type::Decision));
     }
 
     #[test]
@@ -499,21 +626,21 @@ mod tests {
                 &format!(r#","session":"local_1","state":"{old}","refusals":[{stop}],"by":"Ada""#),
             );
 
+            let mark = format!(r#","session":"local_1","reason":"refusal","state":"{new}""#);
             let current = json(
                 "contaminated",
-                &format!(
-                    r#","session":"local_1","reason":"refusal","state":"{new}","evidence":[{stop}],"by":"Ada""#
-                ),
+                &format!(r#"{mark},"evidence":[{stop}],"by":"Ada""#),
             )
             .replace(r#""release""#, r#""contaminated_refusal_local_1""#);
 
-            assert_eq!(read(&flagged).unwrap().to_json(), current);
+            assert_eq!(rewrite(&flagged), current);
+
+            // A new one has to say its reason.
+            assert!(Record::read_new(&flagged, None, Moment::now()).is_err());
+
+            // What's wrong with it stays wrong.
+            assert!(read(&flagged.replace(r#""Ada""#, "NaN")).is_err());
         }
-
-        // Without its session it says nothing, so it isn't a mark.
-        let unnamed = read(&json("flagged", r#","state":"flagged""#)).unwrap_err();
-
-        assert_eq!(unnamed.field, "session");
     }
 
     #[test]
@@ -524,6 +651,6 @@ mod tests {
 
         assert_eq!(news.happened(), news.time);
         assert_eq!(just_now.happened(), news.time);
-        assert_eq!(old.happened(), time::parse("2026-11-30T08:00:00Z").unwrap());
+        assert_eq!(old.happened().to_string(), "2026-11-30T08:00:00Z");
     }
 }

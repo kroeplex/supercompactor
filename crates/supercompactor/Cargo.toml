@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # Times: the calendar, and a type for them.
-chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 
 # The error types, as the style guide has them in a library.
 thiserror = "2"

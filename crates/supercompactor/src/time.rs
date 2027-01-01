@@ -1,12 +1,15 @@
 //! Times as Python's `datetime.fromisoformat` reads them: most of ISO 8601, such as
 //! `2026-12-01T12:00:00.123Z`, `20261201T1200+0530` and `2026-W49-2`.
 
+use std::fmt;
+
 use chrono::DateTime;
 use chrono::Datelike as _;
 use chrono::Days;
 use chrono::NaiveDate;
 use chrono::NaiveDateTime;
 use chrono::NaiveTime;
+use chrono::SubsecRound as _;
 use chrono::TimeDelta;
 use chrono::Utc;
 use chrono::Weekday;
@@ -179,9 +182,40 @@ pub fn parse_as_utc(text: &str) -> Option<DateTime<Utc>> {
     Some((time - ahead.unwrap_or_default()).and_utc())
 }
 
-/// A time as supercompactor writes it: in UTC, to the second.
-pub fn format(time: DateTime<Utc>) -> String {
-    time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+/// A time that a record can have: to the second, and in a year from 1 to 9999, which is what
+/// both versions can read back.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Moment(DateTime<Utc>);
+
+impl Moment {
+    /// The moment that `time` is, or `None` if it's too far off.
+    pub fn new(time: DateTime<Utc>) -> Option<Self> {
+        (1..=9999)
+            .contains(&time.year())
+            .then(|| Self(time.trunc_subsecs(0)))
+    }
+
+    /// The moment that it is now.
+    pub fn now() -> Self {
+        Self(Utc::now().trunc_subsecs(0))
+    }
+
+    /// The moment that `text` gives, or `None` if it doesn't give one, or doesn't say how far
+    /// from UTC it is.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::new(parse(text)?)
+    }
+
+    /// The moment as a time.
+    pub fn time(self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+impl fmt::Display for Moment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0.format("%Y-%m-%dT%H:%M:%SZ"))
+    }
 }
 
 #[cfg(test)]
@@ -290,5 +324,29 @@ mod tests {
         for text in broken {
             assert_eq!(read(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn moment_is_one_that_can_be_read_back() {
+        let moment = |text| Moment::parse(text).map(|moment| moment.to_string());
+
+        assert_eq!(
+            moment("2026-12-01T14:30:05.987+02:00").as_deref(),
+            Some("2026-12-01T12:30:05Z")
+        );
+        assert_eq!(
+            moment("0001-01-01T05:00+05:00").as_deref(),
+            Some("0001-01-01T00:00:00Z")
+        );
+        assert_eq!(moment("0001-01-01T00:00+05:00"), None);
+        assert_eq!(moment("9999-12-31T23:59-05:00"), None);
+        assert_eq!(moment("2026-12-01T12:00:00"), None);
+
+        // It's what it's written as, without a fraction that only this version would know of.
+        let now = Moment::now();
+        let cut = Moment::parse("2026-12-01T12:30:05.987Z");
+
+        assert_eq!(Moment::parse(&now.to_string()), Some(now));
+        assert_eq!(cut, Moment::parse("2026-12-01T12:30:05Z"));
     }
 }
