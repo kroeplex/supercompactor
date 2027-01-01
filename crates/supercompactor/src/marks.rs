@@ -83,9 +83,9 @@ impl Entry<'_> {
         stops::read(evidence.filter(|item| self.is_clear() || item.kind != Slug::MARK))
     }
 
-    /// Whether this surely came after `other`, which is before it in the subject's log. Only
-    /// the order of a branch's own records is certain. Between branches, it's by their
-    /// machines' clocks, and one that's ahead takes the records after it along.
+    /// Whether this came after `other`, which is before it in the subject's log: on the same
+    /// branch, or by its time. Between branches, the log's order isn't enough, as a record whose
+    /// clock was ahead takes the records after it along.
     fn is_after(&self, other: &Self) -> bool {
         let is_later = self
             .written
@@ -1037,7 +1037,7 @@ mod tests {
     /// Between two branches, a record from the future takes those after it along, so that the
     /// log has them after what was written later on the other branch.
     #[test]
-    fn judge_holds_for_a_person_if_no_clear_surely_came_later() {
+    fn judge_holds_for_a_person_if_no_clear_came_later() {
         let setting = Ok(Some(moment(0)));
         let future = switch_on(&at(0)).replace("2026", "2030");
         let clear = |hour| mark(hour, "cleared", &[], "");

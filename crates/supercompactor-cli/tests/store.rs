@@ -554,9 +554,12 @@ fn hold_differs_from_one_that_is_just_being_made() {
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path();
 
+    // Both holds are written a second after such a mark, unless one knows of the other.
+    let ahead = mark("refusal").replace("2026-", "2999-");
+
     install_slow_git(directory);
     make_store(directory);
-    commit_log(directory, &format!("{}\n", mark("refusal")));
+    commit_log(directory, &format!("{ahead}\n"));
 
     let mut first = decide(directory, "hold", &[]);
     first.env(SLOW, "update-ref").stdout(Stdio::null());

@@ -510,7 +510,8 @@ mod tests {
         }
     }
 
-    /// The Python's clears can't list a record, so those go by what surely came later.
+    /// The Python's clears can't list a record, so those go by what came later: on the same
+    /// branch, or by its time.
     #[test]
     fn decide_to_clear_covers_a_record_it_cant_list_in_an_earlier_version() {
         let old = stop("m-1", &at("13:00"));
