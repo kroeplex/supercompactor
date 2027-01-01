@@ -18,9 +18,15 @@ chrono = { version = "0.4", default-features = false, features = ["now", "serde"
 postcard = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
+# What keys and tokens look like.
+regex = "1"
+
 # The error types, as the style guide has them in a library.
 thiserror = "2"
 
 [dev-dependencies]
+# Made-up keys and tokens.
+supercompactor-conformance = { path = "../supercompactor-conformance" }
+
 # Made-up trees of records and transcripts.
 tempfile = "3.27.0"

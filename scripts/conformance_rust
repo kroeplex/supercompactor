@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+##
+## `scripts/conformance_rust`: Build the Rust version, and run the conformance
+## suite's tests of the commands it has so far against it.
+##
+
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/base.sh"
+
+## Each is a file of tests, under `crates/supercompactor-conformance/tests/`.
+_TESTS=(blank)
+
+_main() {
+  cd "${BASE__ROOT_DIR}"
+
+  cargo build --package supercompactor-cli
+  SUPERCOMPACTOR_BIN=target/debug/supercompactor \
+    ./scripts/conformance "${_TESTS[@]/#/--test=}"
+}
+
+_main

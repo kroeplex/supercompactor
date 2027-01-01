@@ -66,3 +66,5 @@ to 1.0:
   what was added is read.
 - From the indexes of a session's transcripts, it tells when its turns ended, what the
   safeguards stopped, and what its latest turn left open.
+- It blanks keys and tokens, and the `supercompactor-cli` crate has the first command,
+  `blank`, which the suite also runs against.

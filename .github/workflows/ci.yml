@@ -63,3 +63,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run the conformance suite against the Python version
         run: ./scripts/conformance
+      - name: Run its tests of the commands that the Rust version has
+        run: ./scripts/conformance_rust
