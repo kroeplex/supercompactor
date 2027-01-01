@@ -750,9 +750,11 @@ def describe(flag: _record.Record, *, legacy: bool = False) -> dict[str, object]
 
 def _adds_stop(flag: _record.Record, history: Sequence[_record.Record]) -> bool:
     """Whether a new ``contaminated`` record lists a stop the session's records
-    before it don't."""
+    before it don't. One that's carried over is the same, even if nothing in it
+    tells which reply it was."""
     known = [refused for record in history for refused in record.evidence]
-    return bool(_leave_out_known(flag.evidence, known))
+    unlisted = [refused for refused in flag.evidence if refused not in known]
+    return bool(_leave_out_known(unlisted, known))
 
 
 _REPORT_SECONDS = 60

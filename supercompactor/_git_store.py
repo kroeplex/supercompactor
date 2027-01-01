@@ -60,6 +60,10 @@ _LOCK_NAME = 'supercompactor.lock'
 _STALE_LOCK_SECONDS = 60
 """A git lock file this old, seen under the append lock, is a dead writer's."""
 
+_BROKEN_REF = 'ignoring broken ref'
+"""In git's warning on a ref it leaves out, as one whose file holds no commit ID. It
+still succeeds."""
+
 _BRANCHES = 'refs/heads/'
 """Where the writers' branches are: every branch here is one."""
 
@@ -255,16 +259,17 @@ class GitStore:
             )
         return store
 
-    async def _run_bytes(
+    async def _run_process(
         self,
         *command: str,
         stdin: bytes = b'',
-    ) -> bytes:
+    ) -> tuple[bytes, str]:
+        """What a command that succeeds prints, and its warnings, in English."""
         environment = {
             name: value
             for name, value in os.environ.items()
             if name not in _REPO_VARIABLES
-        }
+        } | {'LC_ALL': 'C'}
         process = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,
@@ -275,10 +280,10 @@ class GitStore:
         stdout, stderr = await process.communicate(stdin)
         if process.returncode != 0:
             raise GitError(f'git failed: {stderr.decode().strip()}')
-        return stdout
+        return stdout, stderr.decode(errors='replace')
 
     async def _run(self, *command: str) -> str:
-        return (await self._run_bytes(*command)).decode()
+        return (await self._run_process(*command))[0].decode()
 
     def _find_git_dir(self) -> Path:
         git_dir = self.path / '.git'
@@ -288,13 +293,13 @@ class GitStore:
             )
         return git_dir
 
-    async def _git_bytes(
+    async def _git_process(
         self,
         *args: str,
         stdin: bytes = b'',
-    ) -> bytes:
+    ) -> tuple[bytes, str]:
         """Run git on this store's repo only, whatever repo encloses it."""
-        return await self._run_bytes(
+        return await self._run_process(
             'git',
             '-C',
             str(self.path),
@@ -303,6 +308,9 @@ class GitStore:
             *args,
             stdin=stdin,
         )
+
+    async def _git_bytes(self, *args: str, stdin: bytes = b'') -> bytes:
+        return (await self._git_process(*args, stdin=stdin))[0]
 
     async def _git(self, *args: str) -> str:
         return (await self._git_bytes(*args)).decode()
@@ -345,19 +353,28 @@ class GitStore:
         """The ref holding this store's branch's asks (see ``NEEDS_PREFIX``)."""
         return f'{NEEDS_PREFIX}{await self.read_branch()}'
 
-    async def _list_refs(self, prefix: str) -> dict[str, str]:
-        """The refs under ``prefix``, by name in order without it, with their commits."""
-        listing = await self._git(
+    async def _list_refs(self, prefix: str) -> tuple[dict[str, str], list[str]]:
+        """The refs under ``prefix``, by name in order without it, with their
+        commits; and git's warning on each that it leaves out as broken."""
+        listing, warnings = await self._git_process(
             'for-each-ref',
             '--format=%(refname) %(objectname)',
             prefix,
         )
-        tips = (line.partition(' ') for line in listing.splitlines())
-        return {ref.removeprefix(prefix): commit for ref, _, commit in sorted(tips)}
+        tips = (line.partition(' ') for line in listing.decode().splitlines())
+        refs = {ref.removeprefix(prefix): commit for ref, _, commit in sorted(tips)}
+        return refs, [line for line in warnings.splitlines() if _BROKEN_REF in line]
 
     async def list_branches(self) -> dict[str, str]:
-        """Each writer's branch, by name in order, with the commit at its tip."""
-        return await self._list_refs(_BRANCHES)
+        """Each writer's branch, by name in order, with the commit at its tip.
+
+        Raises:
+            StoreError: One of them is broken.
+        """
+        branches, broken = await self._list_refs(_BRANCHES)
+        if broken:
+            raise _store.StoreError(f'git can\'t read a branch: {'; '.join(broken)}')
+        return branches
 
     async def list_needs_refs(self) -> dict[str, str]:
         """Each branch's asks ref that exists, in order, with the commit at its tip.
@@ -365,7 +382,7 @@ class GitStore:
         A reader of every writer's asks waits on each, and runs this when its set
         of waits might be out of date, such as after copying in other branches.
         """
-        chains = await self._list_refs(NEEDS_PREFIX)
+        chains, _ = await self._list_refs(NEEDS_PREFIX)
         return {f'{NEEDS_PREFIX}{branch}': tip for branch, tip in chains.items()}
 
     @contextlib.asynccontextmanager
@@ -783,7 +800,8 @@ class GitStore:
         read them all, merged as it merges them."""
         logs: list[bytes | None] = []
         with contextlib.suppress(_store.StoreError):
-            for branch, tip in (await self.list_branches()).items():
+            branches, _ = await self._list_refs(_BRANCHES)
+            for branch, tip in branches.items():
                 with contextlib.suppress(_store.StoreError):
                     logs.extend(
                         (await self._read_logs(subject, {branch: tip})).values()

@@ -459,6 +459,27 @@ async def test_check_subject__a_branch_git_cant_read(
     }
 
 
+async def test_check_subject__a_broken_branch(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    """git leaves such a branch out with no more than a warning."""
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record()])
+    subprocess.run(
+        ['git', '-C', str(store.path), 'checkout', '-q', '-b', 'other'], check=True
+    )
+    await _append_raw(store, _mark('local_2'))
+    (store.path / '.git' / 'refs' / 'heads' / 'main').write_text('broken')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert {flag.session: flag.held for flag in status.flags} == {
+        'local_1': True,
+        'local_2': True,
+    }
+    assert status.note is not None
+    assert 'refs/heads/main' in status.note
+
+
 async def test_check_subject__an_unreadable_flag_that_was_cleared(
     tmp_path: Path, options: _status.Options
 ) -> None:
