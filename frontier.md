@@ -13,23 +13,22 @@ and when anything about a stopped session is in doubt, it holds the session.
 
 ## In view
 
-**The conformance suite, second part: marks and holds.** `contamination list`,
-`scan`, `clear` and `hold`, `flag list` and `scan`, and what `snapshot` leaves out
-during a hold. It includes each thing that can't be read: a mark, a mark's stop, a
-mark without a session, a line of a log, and a log that git has lost.
-
-It needs made-up sessions: session records and transcripts, including a stopped
-reply, a rewind and a subagent's transcript. The harness already sets `HOME`, which
-is how `status` finds them, since it has no option for it.
+**The conformance suite, third part: transcripts and `status`.** `claude-code
+transcript`, `turns` and `stops`, and `status`, on made-up sessions: rewinds,
+handoffs to a new transcript, subagents, prompts that arrive mid-turn, a line still
+being written, and what a session waits on. Every kind of entry that the Python
+reads needs a case, since the Rust decides in one module what each means.
 
 ## Next
 
-The suite covers `blank` and the commands that read and write the store. Besides the
-suite, the Rust finds a session and reads its transcripts' lines. From here to 1.0:
+The suite covers `blank`, the commands that read and write the store, and marks.
+Besides the suite, the Rust finds a session and reads its transcripts' lines. From here
+to 1.0:
 
-- **The suite for transcripts:** `claude-code transcript`, `turns` and `stops`, and
-  `status`.
 - **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
+- **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
+  go into a file of their own in the suite, which the job that runs it against the
+  Python leaves out.
 - **What the rest shares:** whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
@@ -56,8 +55,8 @@ suite, the Rust finds a session and reads its transcripts' lines. From here to 1
 ## Done
 
 - The conformance suite runs any `supercompactor` command from outside, and passes
-  against the Python for `blank`, `init`, `append`, `read`, `needs-refs` and
-  `snapshot`.
+  against the Python for `blank`, `init`, `append`, `read`, `needs-refs`,
+  `snapshot`, and the marks that hold a session.
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
