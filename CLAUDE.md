@@ -27,6 +27,13 @@ the [README](README.md) and the design proposal, [0001](docs/issues/0001.md).
   transcript, session record or store goes into a fixture.
 - **Terms:** a *subject* is a watched session; a *summarizer* (σ) follows one
   subject; a *record* (δ) is one typed entry; the *stream* (Σ) is all records.
+- **Version 1.0 is a rewrite in Rust,** on the `v1` branch, beside the Python
+  that it will replace ([0003](docs/issues/0003.md)). [`frontier.md`](frontier.md)
+  says where it stands. `main` takes only fixes to the Python.
+- **The conformance suite** (`crates/supercompactor-conformance`) runs a
+  `supercompactor` command from outside, and both versions have to pass it. Run
+  it with `scripts/conformance`. A promise that someone outside the program relies
+  on is tested there.
 - **Issue tracker:** [`docs/issues/`](docs/issues/); regenerate its index with
   `scripts/render_issues`.
 

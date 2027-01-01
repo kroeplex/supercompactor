@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 ##
 ## `scripts/ci`: Run the full CI suite locally (mypy, pytest, pylint, isort,
-## black).
+## black, cargo fmt, clippy, the Rust tests and the conformance suite).
 ##
 ## This is the *local* convenience runner; GitHub CI runs each tool as its own
 ## job (see `.github/workflows/ci.yml`).  Any extra arguments are forwarded to
@@ -41,6 +41,21 @@ _black() {
   poetry run black --check --color --diff .
 }
 
+_cargo_fmt() {
+  base::show_banner 'Running cargo fmt ...'
+  cargo fmt --all --check
+}
+
+_cargo_clippy() {
+  base::show_banner 'Running cargo clippy ...'
+  cargo clippy --workspace --all-targets -- --deny warnings
+}
+
+_cargo_test() {
+  base::show_banner 'Running cargo test ...'
+  cargo test --workspace
+}
+
 ## Verify the generated issue index matches the issues on disk.
 ##
 ## `render_issues --check` re-renders and diffs rather than writing, so a
@@ -64,6 +79,10 @@ _main() {
   _pylint
   _isort
   _black
+  _cargo_fmt
+  _cargo_clippy
+  _cargo_test
+  ./scripts/conformance
   _render_issues
 
   base::show_banner 'Done.'

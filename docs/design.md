@@ -31,7 +31,10 @@ A record (`supercompactor.Record`) is one JSON object:
 | `enforce_from` | On a `holding` record, and only there: when holding flagged sessions was switched on. |
 
 A record keeps fields it doesn't know, and `to_json` leaves out optional fields
-that aren't set.
+that aren't set. A string is stored without the space around it.
+
+`append` takes one record per line and skips blank lines. A line that isn't a
+valid record refuses the whole batch, with an error that gives its number.
 
 `refused` is copied from transcript text, which isn't trusted. A reader shows
 it and sends the user to the subject's own session to approve the pending
@@ -50,9 +53,9 @@ this one. A cursor is opaque to readers.
 - **Layout:** `<subject>/log.jsonl`, one record per line. Other files in the
   repo are ignored.
 - **Branches:** each branch under `refs/heads/` is one writer's, such as one
-  machine's, and a store appends to the branch checked out: `init --branch`
-  names it, `main` by default, and refuses an existing store that writes
-  another. A writer's branch is only appended to, never rebased or merged, so a
+  machine's, and a store appends to the branch checked out, or fails if there
+  is none: `init --branch` names it, `main` by default, and refuses an existing
+  store that writes another. A writer's branch is only appended to, never rebased or merged, so a
   reader that keeps a commit can read the branch from there. Copying branches
   between stores is left to the caller: since each branch has one writer,
   pushing one's own and fetching the others' never conflicts. A store can't see
