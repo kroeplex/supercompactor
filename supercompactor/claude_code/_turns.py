@@ -295,14 +295,13 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 
 def _is_in_range(
-    entry: dict[str, object],
-    since: datetime | None,
-    until: datetime | None,
+    time: datetime | None, since: datetime | None, until: datetime | None
 ) -> bool:
-    """Whether a message's time is in the range, or it has none."""
-    timestamp = _parse_timestamp(entry.get('timestamp'))
-    return timestamp is None or (
-        (since is None or timestamp >= since) and (until is None or timestamp < until)
+    """Whether a message from ``time`` is in the range. One from a time that's
+    unknown is in every range without a start: the start can be when a person
+    cleared a stop, and the message could hold the stopped text."""
+    return (since is None or (time is not None and time >= since)) and (
+        until is None or time is None or time < until
     )
 
 
@@ -429,7 +428,8 @@ def read_turns(
 
     The range filters each message by its own time, since a session's
     transcripts aren't always in time order: one moved into a session can
-    hold older messages than the one it replaced. A message whose ID the read
+    hold older messages than the one it replaced. One without a time counts as
+    from when the one before it in its transcript is. A message whose ID the read
     has already seen is skipped, since a transcript can replay a span with the
     same IDs; a cursor is then always a message's first copy.
 
@@ -449,11 +449,14 @@ def read_turns(
     reader = _Reader()
     window = _Window(max_chars)
     scope = transcripts if after is not None or since is not None else transcripts[-1:]
+    times: dict[str, datetime | None] = {}
     for transcript, entry, unread in _read_after(scope, after):
         _note_tools(reader, entry)
+        time = _parse_timestamp(entry.get('timestamp')) or times.get(transcript)
+        times[transcript] = time
         # Only what's kept is described, as blanking and shortening a whole
         # history costs far more than parsing it.
-        if unread and _is_in_range(entry, since, until):
+        if unread and _is_in_range(time, since, until):
             if not window.add(transcript, entry, _describe(reader, entry)):
                 break
     return window.to_turns(after)
