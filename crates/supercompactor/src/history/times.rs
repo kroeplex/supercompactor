@@ -61,9 +61,8 @@ impl History<'_> {
 mod tests {
     use super::*;
 
+    use crate::testing;
     use crate::testing::Session;
-    use crate::testing::last_reply;
-    use crate::testing::prompt;
     use crate::time;
 
     /// Noon on this day of December.
@@ -78,11 +77,11 @@ mod tests {
     #[test]
     fn times_tells_the_ends_after_a_message_from_those_before() {
         let session = Session::new(&[&[
-            prompt("m1", 1),
-            last_reply("m2", 2),
-            prompt("m3", 3),
-            last_reply("m4", 5),
-            last_reply("m5", 4),
+            testing::prompt("m1", 1),
+            testing::last_reply("m2", 2),
+            testing::prompt("m3", 3),
+            testing::last_reply("m4", 5),
+            testing::last_reply("m5", 4),
         ]]);
 
         assert_eq!(
@@ -99,7 +98,7 @@ mod tests {
 
     #[test]
     fn times_without_the_message_gives_the_last_end_alone() {
-        let session = Session::new(&[&[prompt("m1", 1), last_reply("m2", 2)]]);
+        let session = Session::new(&[&[testing::prompt("m1", 1), testing::last_reply("m2", 2)]]);
 
         let last = Times {
             last_turn_end: noon(2),
@@ -114,11 +113,15 @@ mod tests {
     fn times_counts_a_copy_once_and_leaves_out_what_was_undone() {
         let session = Session::new(&[
             &[
-                last_reply("m1", 1),
-                last_reply("m2", 2),
-                last_reply("m3", 9),
+                testing::last_reply("m1", 1),
+                testing::last_reply("m2", 2),
+                testing::last_reply("m3", 9),
             ],
-            &[last_reply("m1", 1), last_reply("m2", 2), prompt("m4", 3)],
+            &[
+                testing::last_reply("m1", 1),
+                testing::last_reply("m2", 2),
+                testing::prompt("m4", 3),
+            ],
         ]);
 
         let times = times(&session, "m2");
@@ -129,8 +132,8 @@ mod tests {
 
     #[test]
     fn times_passes_over_an_end_without_a_time() {
-        let timeless = last_reply("m1", 1).replace("2026", "soon");
-        let session = Session::new(&[&[timeless, last_reply("m2", 2)]]);
+        let timeless = testing::last_reply("m1", 1).replace("2026", "soon");
+        let session = Session::new(&[&[timeless, testing::last_reply("m2", 2)]]);
 
         assert_eq!(
             times(&session, "m1"),

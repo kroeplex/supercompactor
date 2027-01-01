@@ -91,6 +91,14 @@ impl Index {
         self.own.found()
     }
 
+    /// The transcript's last line, if it was cut off in the middle. Once nothing writes to the
+    /// transcript any more, it's a line that can't be read, like any other.
+    pub fn cut_line(&self) -> Option<Stop> {
+        self.own
+            .cut()
+            .map(|place| self.contents().stops.nameless(place))
+    }
+
     /// The stops in its subagents' transcripts, in order, each with the ID of its transcript.
     pub fn subagent_stops(&self) -> impl Iterator<Item = (String, &Stop)> {
         self.subagents.iter().flat_map(|(path, subagent)| {

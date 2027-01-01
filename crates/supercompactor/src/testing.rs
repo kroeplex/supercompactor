@@ -103,6 +103,9 @@ pub fn stopped_reply(id: &str, day: u32) -> String {
     message("assistant", id, day, r#""stop_reason": "refusal""#)
 }
 
+/// Ends a transcript in the middle of a line.
+pub const CUT: &str = "<cut>";
+
 /// A session with these transcripts, whose IDs are `t1`, `t2` and so on. Each of its
 /// subagents' has the ID of its transcript, a hyphen and its number.
 pub struct Session {
@@ -126,7 +129,10 @@ impl Session {
         let file = |name: &str, lines: &[String]| {
             let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
 
-            write(&tree.path().join(format!("{name}.jsonl")), &text)
+            // A line that ends in `CUT` was cut off there.
+            let text = text.split(CUT).next().unwrap_or_default();
+
+            write(&tree.path().join(format!("{name}.jsonl")), text)
         };
 
         let open = |(number, (lines, subagents)): (usize, &(&[String], &[&[String]]))| {

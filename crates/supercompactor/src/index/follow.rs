@@ -131,12 +131,22 @@ pub struct Followed<F> {
     /// all the same. The next read takes that line again.
     #[serde(skip)]
     ahead: Option<F>,
+
+    /// Where the last line starts, if it lacks its newline and isn't an entry.
+    #[serde(skip)]
+    cut: Option<u64>,
 }
 
 impl<F: Findings> Followed<F> {
     /// What the file holds.
     pub fn found(&self) -> &F {
         self.ahead.as_ref().unwrap_or(&self.whole)
+    }
+
+    /// The byte where the last line starts, if it was cut off in the middle or is still being
+    /// written. What the file holds says nothing of it.
+    pub fn cut(&self) -> Option<u64> {
+        self.cut
     }
 
     /// Whether nothing has happened to the file since all of it was read.
@@ -163,10 +173,11 @@ impl<F: Findings> Followed<F> {
         };
         let mut lines = Lines::new(BufReader::with_capacity(BUFFER, &mut pieces), start);
         self.ahead = None;
+        self.cut = None;
 
         while let Some((place, line)) = lines.read()? {
             match line {
-                Line::Unfinished(None) => {}
+                Line::Unfinished(None) => self.cut = Some(place),
                 Line::Unfinished(Some(_)) => {
                     let mut ahead = self.whole.clone();
                     ahead.note(place, &line, file)?;

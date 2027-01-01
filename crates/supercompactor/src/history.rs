@@ -14,11 +14,7 @@ use crate::index::Index;
 use crate::index::event::Event;
 use crate::index::message::Message;
 use crate::index::message::MessageId;
-
-/// A message that isn't in any of a session's transcripts.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("{0} is in none of the session's transcripts")]
-pub struct UnknownMessage(pub MessageId);
+use crate::index::stop::Stop;
 
 /// For each transcript's messages, oldest transcript first, the place of the last one that a
 /// rewind left. `None` if no later transcript copies any, so that none were undone.
@@ -59,19 +55,19 @@ struct Part<'a> {
 
     /// The place of the last message that a rewind left, if one undid the rest.
     end: Option<u64>,
+
+    /// The last line, if it was cut off in the middle and a later transcript follows, so that
+    /// nothing will finish it.
+    cut_line: Option<Stop>,
 }
 
 impl<'a> Part<'a> {
-    /// Whether no rewind undid what's on the line at byte `place`.
-    fn is_live(&self, place: u64) -> bool {
-        self.end.is_none_or(|end| place <= end)
-    }
-
     /// The messages that no rewind undid.
-    fn live_messages(&self) -> impl Iterator<Item = &'a Message> {
+    fn live_messages(&self) -> impl Iterator<Item = &'a Message> + use<'a> {
+        let end = self.end;
         let messages = self.index.contents().messages.iter();
 
-        messages.take_while(|message| self.is_live(message.place))
+        messages.take_while(move |message| end.is_none_or(|end| message.place <= end))
     }
 }
 
@@ -81,6 +77,11 @@ pub struct Unread<'a> {
     pub index: &'a Index,
     pub message: &'a Message,
 }
+
+/// A message that isn't in any of a session's transcripts.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{0} is in none of the session's transcripts")]
+pub struct UnknownMessage(pub MessageId);
 
 /// A session's transcripts, oldest first.
 #[derive(Debug)]
@@ -94,10 +95,17 @@ impl<'a> History<'a> {
             .map(|index| index.contents().messages.as_slice())
             .collect();
 
+        let last = indexes.len().saturating_sub(1);
+
         let parts = indexes
             .iter()
             .zip(live_ends(&messages))
-            .map(|(index, end)| Part { index, end })
+            .enumerate()
+            .map(|(number, (index, end))| Part {
+                index,
+                end,
+                cut_line: index.cut_line().filter(|_| number < last),
+            })
             .collect();
 
         Self(parts)
@@ -227,6 +235,13 @@ mod tests {
         let session = session(&[&["m1", "m2", "m3"], &["m1", "m2", "m4"], &["m1", "m5"]]);
 
         assert_eq!(unread(&session, None).unwrap(), ["t1 m1", "t1 m2", "t3 m5"]);
+    }
+
+    #[test]
+    fn unread_takes_a_copy_in_any_later_transcript() {
+        let session = session(&[&["m1", "m2"], &["m3"], &["m1", "m4"]]);
+
+        assert_eq!(unread(&session, None).unwrap(), ["t1 m1", "t2 m3", "t3 m4"]);
     }
 
     #[test]

@@ -1,9 +1,7 @@
-//! What a session's latest turn left open: the step it's on, and what will wake it.
-//!
-//! A turn that ends with a step in progress means to carry on with that step, unless the
-//! session wrapped up. What wakes it to do so is what it started and hasn't heard back from: a
-//! background task, or a scheduled prompt. Unlike everything else here, this takes in what a
-//! rewind undid, since a task that was started there goes on all the same.
+//! What a session's latest turn left open: the step it means to carry on with, unless it
+//! wrapped up, and the background tasks and scheduled prompts that will wake it. Unlike the
+//! rest, this takes in what a rewind undid, as a task started there goes on all the same. So
+//! does the list of steps, though nothing here tells whether the app keeps that.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -356,11 +354,6 @@ mod tests {
 
     use crate::testing;
     use crate::testing::Session;
-    use crate::testing::call;
-    use crate::testing::last_reply;
-    use crate::testing::result;
-    use crate::testing::run;
-    use crate::testing::schedule;
 
     const PLAN: &str = "mcp__ccd_turn__update_plan";
 
@@ -377,13 +370,13 @@ mod tests {
     /// A command that goes on in the background as the task `id`.
     fn command(id: &str) -> [String; 2] {
         [
-            call(
+            testing::call(
                 &format!("call-{id}"),
                 id,
                 "Bash",
                 &format!(r#""command": "make\n {id}""#),
             ),
-            result(
+            testing::result(
                 &format!("result-{id}"),
                 id,
                 1,
@@ -402,13 +395,22 @@ mod tests {
     fn plan() -> [String; 2] {
         let items = r#""items": [{"content": "Write", "status": "in_progress"}, {"content": "Ship", "status": "pending"}]"#;
 
-        [call("plan", "9", PLAN, items), result("ok", "9", 1, "ok")]
+        [
+            testing::call("plan", "9", PLAN, items),
+            testing::result("ok", "9", 1, "ok"),
+        ]
     }
 
-    fn step(lines: &[&[String]]) -> Option<String> {
-        let work = Session::new(&[&lines.concat()]).history().work().unwrap();
+    /// The open step of a session with these transcripts.
+    fn step_of(transcripts: &[&[String]]) -> Option<String> {
+        let work = Session::new(transcripts).history().work().unwrap();
 
         work.step.map(|step| step.0)
+    }
+
+    /// The open step of a session with one transcript, which has all these lines.
+    fn step(lines: &[&[String]]) -> Option<String> {
+        step_of(&[&lines.concat()])
     }
 
     #[test]
@@ -419,7 +421,7 @@ mod tests {
     #[test]
     fn work_waits_on_tasks_and_then_prompts_in_the_order_they_started() {
         let lines = [
-            schedule("01", "check", "Scheduled one-shot task 01"),
+            testing::schedule("01", "check", "Scheduled one-shot task 01"),
             command("b1"),
             command("b2"),
             command("b3"),
@@ -461,8 +463,8 @@ mod tests {
 
     #[test]
     fn work_ends_a_prompt_that_runs_in_a_later_transcript() {
-        let once = schedule("01", "check the build", "Scheduled one-shot task 01");
-        let daily = schedule(
+        let once = testing::schedule("01", "check the build", "Scheduled one-shot task 01");
+        let daily = testing::schedule(
             "02",
             "check",
             "Scheduled recurring job 02. Auto-expires after 3 days",
@@ -471,10 +473,10 @@ mod tests {
 
         let waits = |lines: &[String]| waits_on(&[&set, lines]).len();
 
-        assert_eq!(waits(&[run("m1", 2, "check")]), 2);
-        assert_eq!(waits(&[run("m1", 2, "check the build")]), 1);
-        assert_eq!(waits(&[run("m1", 4, "check")]), 1);
-        assert_eq!(waits(&[run("m1", 4, "check the build")]), 0);
+        assert_eq!(waits(&[testing::run("m1", 2, "check")]), 2);
+        assert_eq!(waits(&[testing::run("m1", 2, "check the build")]), 1);
+        assert_eq!(waits(&[testing::run("m1", 4, "check")]), 1);
+        assert_eq!(waits(&[testing::run("m1", 4, "check the build")]), 0);
         assert_eq!(waits(&[testing::snapshot("m1", "02")]), 1);
     }
 
@@ -482,12 +484,12 @@ mod tests {
     fn work_describes_a_resumed_subagent_by_its_first_call() {
         let resumed = r#"{\"resumedAgentId\": \"a1b2\"}"#;
         let first = [
-            call("m1", "1", "Agent", r#""description": "Review""#),
-            result("m2", "1", 1, "Looks right. agentId: a1b2"),
+            testing::call("m1", "1", "Agent", r#""description": "Review""#),
+            testing::result("m2", "1", 1, "Looks right. agentId: a1b2"),
         ];
         let second = [
-            call("m3", "2", "SendMessage", r#""summary": "Look again""#),
-            result("m4", "2", 1, resumed),
+            testing::call("m3", "2", "SendMessage", r#""summary": "Look again""#),
+            testing::result("m4", "2", 1, resumed),
         ];
 
         assert!(waits_on(&[&first]).is_empty());
@@ -498,10 +500,10 @@ mod tests {
     #[test]
     fn work_gives_the_step_in_progress_once_the_turn_ends() {
         let plan = plan();
-        let end = [last_reply("m1", 1)];
+        let end = [testing::last_reply("m1", 1)];
         let advance = [
-            call("m2", "2", PLAN, r#""advance": true"#),
-            result("m3", "2", 1, "ok"),
+            testing::call("m2", "2", PLAN, r#""advance": true"#),
+            testing::result("m3", "2", 1, "ok"),
         ];
 
         assert_eq!(step(&[&plan]), None);
@@ -513,8 +515,8 @@ mod tests {
     #[test]
     fn work_gives_no_step_after_a_wrap_up_until_the_list_changes() {
         let plan = plan();
-        let end = [last_reply("m1", 1)];
-        let wrap_up = [call("m2", "2", "mcp__ccd_turn__wrap_up", "")];
+        let end = [testing::last_reply("m1", 1)];
+        let wrap_up = [testing::call("m2", "2", "mcp__ccd_turn__wrap_up", "")];
 
         assert_eq!(step(&[&plan, &wrap_up, &end]), None);
         assert_eq!(step(&[&wrap_up, &plan, &end]).unwrap(), "Write");
@@ -527,5 +529,33 @@ mod tests {
         testing::write(path, "{}\n");
 
         assert_eq!(session.history().work().unwrap_err().path, path);
+    }
+
+    #[test]
+    fn work_tells_by_the_last_transcript_whether_a_turn_is_under_way() {
+        let first = [plan().as_slice(), &[testing::last_reply("m1", 1)]].concat();
+        let prompt = [testing::prompt("m2", 1)];
+        let answered = [testing::prompt("m2", 1), testing::last_reply("m3", 1)];
+
+        assert_eq!(step_of(&[&first, &prompt]), None);
+        assert_eq!(step_of(&[&first, &answered]).unwrap(), "Write");
+    }
+
+    #[test]
+    fn work_gives_the_last_of_two_steps_in_progress() {
+        let start = [
+            testing::call("m2", "2", PLAN, r#""start": 2"#),
+            testing::result("m3", "2", 1, "ok"),
+        ];
+        let end = [testing::last_reply("m1", 1)];
+
+        assert_eq!(step(&[&plan(), &start, &end]).unwrap(), "Ship");
+    }
+
+    #[test]
+    fn work_describes_a_task_thats_started_again_by_its_last_call() {
+        let again = command("b1").map(|line| line.replace("-b1", "-again").replace("make", "test"));
+
+        assert_eq!(waits_on(&[&command("b1"), &again]), ["Bash: test b1"]);
     }
 }

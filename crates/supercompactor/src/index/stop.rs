@@ -38,13 +38,13 @@ pub struct Stops {
 }
 
 impl Stops {
-    /// Notes a stop without an ID, on the line at byte `place`.
-    fn note_nameless(&mut self, place: u64) {
-        self.stops.push(Stop {
+    /// A stop without an ID that follows these, on the line at byte `place`.
+    pub fn nameless(&self, place: u64) -> Stop {
+        Stop {
             id: None,
             place,
             time: self.last_time.clone(),
-        });
+        }
     }
 
     fn note_entry(&mut self, place: u64, entry: &Entry<'_>) {
@@ -58,7 +58,7 @@ impl Stops {
                     place,
                     time: written(),
                 }),
-                None => self.note_nameless(place),
+                None => self.stops.push(self.nameless(place)),
             }
         }
 
@@ -72,7 +72,7 @@ impl Findings for Stops {
     fn note(&mut self, place: u64, line: &Line<'_>, _: &File) -> io::Result<()> {
         match line {
             Line::Entry(entry) | Line::Unfinished(Some(entry)) => self.note_entry(place, entry),
-            Line::Broken => self.note_nameless(place),
+            Line::Broken => self.stops.push(self.nameless(place)),
             Line::Blank | Line::Unfinished(None) => {}
         }
 

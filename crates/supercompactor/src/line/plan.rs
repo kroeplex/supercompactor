@@ -148,6 +148,23 @@ mod tests {
         PlanUpdate::of(&Object::parse(json.as_bytes()).unwrap())
     }
 
+    /// The statuses of a list of steps with these, once each change is made to it.
+    fn statuses(before: &[Status], changes: &[&str]) -> Vec<Status> {
+        let mut steps = before
+            .iter()
+            .map(|status| Step {
+                text: String::new(),
+                status: *status,
+            })
+            .collect();
+
+        for change in changes {
+            update(change).apply(&mut steps);
+        }
+
+        steps.iter().map(|step| step.status).collect()
+    }
+
     #[test]
     fn of_reads_a_whole_list() {
         let update = update(
@@ -195,22 +212,6 @@ mod tests {
     fn of_advances_only_on_true() {
         assert!(!update(r#"{"advance": 1, "start": 0}"#).advance);
         assert_eq!(update(r#"{"advance": 1, "start": 0}"#).start, None);
-    }
-    /// The statuses of a list of steps with these, once each change is made to it.
-    fn statuses(before: &[Status], changes: &[&str]) -> Vec<Status> {
-        let mut steps = before
-            .iter()
-            .map(|status| Step {
-                text: String::new(),
-                status: *status,
-            })
-            .collect();
-
-        for change in changes {
-            update(change).apply(&mut steps);
-        }
-
-        steps.iter().map(|step| step.status).collect()
     }
 
     #[test]
