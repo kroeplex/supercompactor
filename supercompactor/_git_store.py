@@ -12,6 +12,7 @@ others' never conflicts.
 
 import asyncio
 import contextlib
+import contextvars
 import fcntl
 import heapq
 import json
@@ -28,6 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import IO
 
 LOG_NAME = 'log.jsonl'
 """Each subject's log, at ``<subject>/log.jsonl``."""
@@ -56,6 +58,14 @@ _LOG_PATHSPEC = f':(glob)*/{LOG_NAME}'
 
 _LOCK_NAME = 'supercompactor.lock'
 """The append lock, in the repo's git directory."""
+
+_held_lock: contextvars.ContextVar[IO[str] | None] = contextvars.ContextVar(
+    'held_lock',
+    default=None,
+)
+"""The append lock's file while this task holds it, which its git commands then hold
+too: if this process is killed, a commit that it started still runs to its end, and
+the next writer has to wait for that."""
 
 _STALE_LOCK_SECONDS = 60
 """A git lock file this old, seen under the append lock, is a dead writer's."""
@@ -289,7 +299,9 @@ class GitStore:
         *command: str,
         stdin: bytes = b'',
     ) -> tuple[bytes, str]:
-        """What a command that succeeds prints, and its warnings, in English."""
+        """What a command that succeeds prints, and its warnings, in English. Without
+        ``stdin``, it holds the append lock if this task does."""
+        lock = None if stdin else _held_lock.get()
         environment = {
             name: value
             for name, value in os.environ.items()
@@ -297,12 +309,12 @@ class GitStore:
         } | {'LC_ALL': 'C'}
         process = await asyncio.create_subprocess_exec(
             *command,
-            stdin=asyncio.subprocess.PIPE,
+            stdin=lock or asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=environment,
         )
-        stdout, stderr = await process.communicate(stdin)
+        stdout, stderr = await process.communicate(None if lock else stdin)
         if process.returncode != 0:
             raise GitError(f'git failed: {stderr.decode().strip()}')
         return stdout, stderr.decode(errors='replace')
@@ -420,14 +432,19 @@ class GitStore:
             f'{_BRANCHES}{branch}.lock',
             f'{NEEDS_PREFIX}{branch}.lock',
         )
-        with open(git_dir / _LOCK_NAME, 'w', encoding='utf-8') as lock:
+        # For reading too, as git reads the end of it as its stdin.
+        with open(git_dir / _LOCK_NAME, 'w+', encoding='utf-8') as lock:
             await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
             for name in git_locks:
                 with contextlib.suppress(FileNotFoundError):
                     git_lock = git_dir / name
                     if time.time() - git_lock.stat().st_mtime > _STALE_LOCK_SECONDS:
                         git_lock.unlink()
-            yield
+            _held_lock.set(lock)
+            try:
+                yield
+            finally:
+                _held_lock.set(None)
 
     async def _restore(self, paths: Sequence[str]) -> None:
         """Undo uncommitted changes to ``paths``, such as a partial line.
