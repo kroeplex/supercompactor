@@ -176,8 +176,10 @@ are listed last, apart, with their type, since they may be stale.
   line starts each transcript's part.
   - **A time range** keeps the messages within it, judged one by one, since a
     session's transcripts aren't always in time order: one moved into a
-    session can hold older messages than the one it replaced. A start time
-    without a message ID reads every transcript.
+    session can hold older messages than the one it replaced. A message without a
+    time counts as from when the one before it in its transcript is. Without one
+    before it either, no range with a start has it. A start time without a message
+    ID reads every transcript.
   - **A repeated message ID** is read once: a transcript can replay a span
     with the same IDs, so a read skips any ID it has already seen, and a
     cursor is always a message's first copy. A message with no offset on its
@@ -228,7 +230,7 @@ are listed last, apart, with their type, since they may be stale.
   setting earlier than every recorded one is recorded too. A record or a
   setting that can't be read holds every flag, as does a setting whose file could
   be in a directory that can't be read. Such a setting is never recorded, and
-  `drive` retries until its file can be read, without moving past what it holds.
+  `drive` retries until it can be read, without moving past what only it holds.
   `snapshot` and prompts leave `holding` records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from

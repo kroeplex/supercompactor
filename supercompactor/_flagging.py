@@ -132,18 +132,18 @@ def _read_switch_ons(raw_records: Iterable[dict[str, object]]) -> list[datetime]
     ]
 
 
-def _read_local_switch_on() -> tuple[datetime | None, OSError | None]:
+def _read_local_switch_on() -> tuple[datetime | None, Exception | None]:
     """This machine's switch-on, or :data:`UNREADABLE_SWITCH_ON` for a
-    setting that isn't a time or can't be read; and why it can't be read, if it
-    can't."""
-    unread = None
+    setting that isn't a time or can't be read; and what's wrong with it, if
+    anything is."""
+    wrong: Exception | None = None
     try:
         local = find_local_enforce_from()
     except (ValueError, OSError) as error:
         _LOGGER.warning('holding every flag: %s', error)
         local = UNREADABLE_SWITCH_ON
-        unread = error if isinstance(error, OSError) else None
-    return local, unread
+        wrong = error
+    return local, wrong
 
 
 def _find_earliest(
@@ -523,8 +523,12 @@ class Judgement:
     enforce_from: datetime | None
     """When holding was switched on, if it is."""
 
-    unread_setting: OSError | None
-    """Why this machine's setting can't be read, if it can't."""
+    recorded_from: datetime | None
+    """When holding was switched on as the subject's records have it, whatever
+    this machine's setting says."""
+
+    setting_error: Exception | None
+    """What's wrong with this machine's setting, if anything is."""
 
     @property
     def history(self) -> list[_record.Record]:
@@ -547,10 +551,14 @@ class Judgement:
         return is_held(self.history, self.enforce_from)
 
     @property
-    def doubt(self) -> OSError | None:
-        """Why the session may turn out not to be held after all, if it may: this
-        machine's setting can't be read."""
-        return self.unread_setting if self.held else None
+    def doubt(self) -> Exception | None:
+        """Why the session may turn out not to be held after all, if it may:
+        what's wrong with this machine's setting, if nothing else holds it."""
+        return (
+            self.setting_error
+            if self.held and not is_held(self.history, self.recorded_from)
+            else None
+        )
 
     @property
     def since(self) -> datetime | None:
@@ -597,7 +605,7 @@ def judge(
     records."""
     flags = claude_code.read_flags(transcripts)
     earlier = read_history(raw_records, session)
-    local, unread_setting = _read_local_switch_on()
+    local, setting_error = _read_local_switch_on()
     return Judgement(
         subject=subject,
         session=session,
@@ -607,7 +615,8 @@ def judge(
         new_flag=update(subject, session, flags, earlier, audience),
         new_switch_on=record_switch_on(subject, raw_records, audience),
         enforce_from=_find_earliest(raw_records, local),
-        unread_setting=unread_setting,
+        recorded_from=_find_earliest(raw_records, None),
+        setting_error=setting_error,
     )
 
 

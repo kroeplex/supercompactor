@@ -737,11 +737,8 @@ class Driver:
         session's flag stands, and append what comes back, after any change to
         the flag. Returns whether there's more to read: the read said so, or a
         turn ended after the cursor it moved to, which a wait that starts now
-        wouldn't see.
-
-        Raises:
-            OSError: The session may not be held after all. The window stays unread.
-        """
+        wouldn't see. If nothing holds the session but a setting that can't be
+        read, the window stays unread, and what's wrong with the setting is raised."""
         session_id = _read_session(state)
         session = claude_code.find_session(session_id, self.options.sessions_dir)
         transcripts = claude_code.list_transcripts(session, self.options.projects_dir)
@@ -777,10 +774,11 @@ class Driver:
                 await self._report_flag(records[-1], judgement.history, judgement)
             raise
         end = window.turns.cursor if window.turns.cursor != cursor else None
-        records = [*judgement.new_records, *summaries]
+        if judgement.doubt is not None:
+            end = None
         await _finish(
             state.name,
-            self._commit(state, records, None if judgement.doubt else end),
+            self._commit(state, [*judgement.new_records, *summaries], end),
         )
         if judgement.new_flag is not None:
             await self._report_flag(judgement.new_flag, judgement.earlier, judgement)

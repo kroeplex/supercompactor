@@ -513,27 +513,47 @@ def test_read_turns__a_timestamp_without_an_offset_is_utc(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize('time', [None, 'soon'])
-def test_read_turns__a_stopped_reply_without_a_time(
-    tmp_path: Path, time: str | None
-) -> None:
-    """It could be from before the start, which is when a person cleared it."""
-    transcript = write_transcript(
-        tmp_path,
-        'a',
-        [
-            _timed(prompt('u1', 'Before'), '2026-12-01T08:00:00Z'),
-            {**refusal('r1'), 'timestamp': time},
-            {**prompt('u2', 'Untimed'), 'timestamp': time},
-            _timed(prompt('u3', 'After'), '2026-12-01T10:00:00Z'),
-        ],
+def test_read_turns__a_message_without_a_time(tmp_path: Path, time: str | None) -> None:
+    """It's from when the one before it in its transcript is. Without one, it could be
+    from before the start, which is when a person cleared a stop."""
+
+    def untimed(uuid: str, text: str) -> dict[str, object]:
+        return {**reply(uuid, {'type': 'text', 'text': text}), 'timestamp': time}
+
+    def read(since: datetime | None, until: datetime | None) -> list[str]:
+        turns = claude_code.read_turns(transcripts, since=since, until=until)
+        printed = '\n'.join(turns.lines)
+        words = ('First', 'Early', 'Stopped', 'Late', 'After', 'Moved', 'Old')
+        return [word for word in words if word in printed]
+
+    transcripts = [
+        write_transcript(
+            tmp_path,
+            'a',
+            [
+                untimed('a0', 'First'),
+                _timed(prompt('u1', 'Early'), '2026-12-01T08:00:00Z'),
+                untimed('a1', 'Stopped'),
+                _timed(prompt('u2', 'Late'), '2026-12-01T10:00:00Z'),
+                untimed('a2', 'After'),
+            ],
+        ),
+        write_transcript(
+            tmp_path,
+            'b',
+            [
+                untimed('b0', 'Moved'),
+                _timed(prompt('v1', 'Old'), '2026-12-01T07:00:00Z'),
+            ],
+        ),
+    ]
+    early, middle, late = (
+        datetime(2026, 12, 1, hour, tzinfo=UTC) for hour in (8, 9, 10)
     )
-    since = claude_code.read_turns(
-        [transcript], since=datetime(2026, 12, 1, 9, tzinfo=UTC)
-    )
-    printed = '\n'.join(since.lines)
-    assert 'After' in printed and 'Untimed' in printed
-    assert 'Before' not in printed and 'API Error' not in printed
-    assert 'API Error' in '\n'.join(claude_code.read_turns([transcript]).lines)
+    assert read(middle, None) == ['Late', 'After']
+    assert read(middle, late) == []
+    assert read(early, late) == ['Early', 'Stopped']
+    assert read(None, late) == ['Moved', 'Old']  # only the last transcript
 
 
 def test_read_turns__stamps_the_printed_messages(tmp_path: Path) -> None:
