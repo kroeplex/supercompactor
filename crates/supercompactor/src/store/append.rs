@@ -539,15 +539,6 @@ mod tests {
     use crate::testing::Locked;
     use crate::testing::Repo;
 
-    /// An empty store, where git knows who commits.
-    fn repo() -> Repo {
-        let repo = Repo::new();
-        repo.git(&["config", "user.name", "Ada"]);
-        repo.git(&["config", "user.email", "ada@example.com"]);
-
-        repo
-    }
-
     /// A record's JSON, of a minute after noon, with more fields if there are any.
     fn json(minute: u32, subject: &str, kind: &str, topic: &str, more: &str) -> String {
         format!(
@@ -586,7 +577,7 @@ mod tests {
 
     #[test]
     fn append_adds_a_line_for_each_record_in_one_commit() {
-        let repo = repo();
+        let repo = Repo::new();
         let first = json(0, "alpha", "summary", "notes", "");
 
         let more = [
@@ -622,7 +613,7 @@ mod tests {
 
     #[test]
     fn append_writes_a_log_as_it_is_in_the_commit() {
-        let repo = repo();
+        let repo = Repo::new();
         let attributes = repo.path().join(".git/attributes");
         testing::write(&attributes, "*.jsonl filter=upper");
 
@@ -646,7 +637,7 @@ mod tests {
     /// Neither what a program that died left behind nor a filter of the user's gets in.
     #[test]
     fn append_takes_nothing_from_the_stores_directory() {
-        let repo = repo();
+        let repo = Repo::new();
         let first = json(0, "alpha", "summary", "notes", "");
         let next = json(1, "alpha", "summary", "notes", "");
         add(&repo, std::slice::from_ref(&first));
@@ -677,7 +668,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn append_runs_no_hook() {
-        let repo = repo();
+        let repo = Repo::new();
         let record = || [json(0, "alpha", "needs_user", "notes", "")];
 
         for hook in [
@@ -716,7 +707,7 @@ mod tests {
             json(0, "alpha", "summary", "notes", ""),
         ];
 
-        let repo = repo();
+        let repo = Repo::new();
 
         assert_eq!(refusal(&repo, &[]), "there are no records to add");
 
@@ -764,7 +755,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn append_refuses_to_replace_what_isnt_a_log() {
-        let repo = repo();
+        let repo = Repo::new();
         let record = || [json(0, "alpha", "summary", "notes", "")];
         let directory = repo.path().join("alpha");
         let log = directory.join("log.jsonl");
@@ -810,7 +801,7 @@ mod tests {
     #[test]
     fn append_refuses_a_subject_that_shares_its_files_with_another() {
         let of = |subject| json(0, subject, "summary", "notes", "");
-        let repo = repo();
+        let repo = Repo::new();
         repo.git(&["config", "core.ignorecase", "true"]);
 
         let refused = append(&repo, &[of("alpha"), of("ALPHA")]).unwrap_err();
@@ -843,7 +834,7 @@ mod tests {
         let record = || [json(0, "alpha", "summary", "notes", "")];
 
         for name in ["HEAD", "index", "refs/heads/main"] {
-            let repo = repo();
+            let repo = Repo::new();
             let lock = repo.path().join(format!(".git/{name}.lock"));
             let file = File::create(&lock).unwrap();
             let error = append(&repo, &record()).unwrap_err();
@@ -865,7 +856,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn append_only_tells_of_a_problem_once_the_records_are_in() {
-        let repo = repo();
+        let repo = Repo::new();
         let asks = |minute| {
             [json(
                 minute,
@@ -909,7 +900,7 @@ mod tests {
     /// The chain has an empty commit for each commit with a new ask, which names it and its asks.
     #[test]
     fn append_adds_to_the_chain_for_each_new_ask() {
-        let repo = repo();
+        let repo = Repo::new();
         let ask = |minute, topic| json(minute, "alpha", "needs_user", topic, "");
 
         let first = add(
@@ -956,7 +947,7 @@ mod tests {
     /// An answer on another branch makes the next ask a new one, and so does what's only there.
     #[test]
     fn append_knows_a_repeated_ask_only_if_every_view_has_it() {
-        let repo = repo();
+        let repo = Repo::new();
         let ask = |minute| json(minute, "alpha", "needs_user", "deploy", "");
 
         repo.git(&["checkout", "-q", "--orphan", "studio"]);
@@ -984,7 +975,7 @@ mod tests {
     /// A summary says something new each time.
     #[test]
     fn append_calls_only_an_ask_repeated() {
-        let repo = repo();
+        let repo = Repo::new();
         let batch = |minute| {
             [
                 json(minute, "alpha", "summary", "notes", ""),
@@ -1003,7 +994,7 @@ mod tests {
 
     #[test]
     fn append_takes_an_ask_for_new_if_it_cant_tell() {
-        let repo = repo();
+        let repo = Repo::new();
         let ask = json(0, "alpha", "needs_user", "deploy", "");
         add(&repo, std::slice::from_ref(&ask));
         repo.git(&["checkout", "-q", "-b", "studio"]);
@@ -1034,7 +1025,7 @@ mod tests {
         let elsewhere = "Asks\n\nCommit: 0123456789012345678901234567890123456789";
 
         for chain in [None, Some(elsewhere)] {
-            let repo = repo();
+            let repo = Repo::new();
             add(&repo, &asks(0));
             add(&repo, &asks(1));
             repo.git(&["update-ref", "-d", "refs/needs/main"]);

@@ -488,6 +488,12 @@ impl Repo {
         let repo = Self(tempfile::tempdir().unwrap());
         repo.git(&[&["init", "-q", "-b", "main"], options].concat());
 
+        // For what commits to it without `git`.
+        let config = repo.path().join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let user = "[user]\n\tname = Ada\n\temail = ada@example.com\n";
+        std::fs::write(config, text + user).unwrap();
+
         repo
     }
 
@@ -502,7 +508,6 @@ impl Repo {
         command
             .arg("-C")
             .arg(self.path())
-            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
             .args(arguments)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
