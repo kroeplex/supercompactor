@@ -12,7 +12,11 @@ workspace = true
 
 [dependencies]
 # Times: the calendar, and a type for them.
-chrono = { version = "0.4", default-features = false, features = ["now"] }
+chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
+
+# The format of the cache's files, which nothing else reads.
+postcard = { version = "1", default-features = false }
+serde = { version = "1", features = ["derive"] }
 
 # The error types, as the style guide has them in a library.
 thiserror = "2"
