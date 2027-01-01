@@ -1,0 +1,580 @@
+//! Finds a session by its ID, and the transcripts it has written. The Claude desktop app keeps
+//! a record of each session, `<session ID>.json`, two directories deep in
+//! `claude-code-sessions`, which names its current transcript and the ones before it. Several
+//! copies of the app can run at once, each with a profile of its own. None of it is a
+//! documented contract, so this reads only the fields it needs.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use crate::environment::Environment;
+use crate::environment::NoHome;
+use crate::environment::System;
+use crate::files::Place;
+use crate::files::Unreadable;
+use crate::id::Id;
+use crate::json::Object;
+use crate::json::Value;
+use crate::projects::Listing;
+use crate::projects::Transcript;
+
+/// What the name of a directory with a profile of the app starts with.
+const PROFILE: &str = "Claude";
+
+/// The directory in a profile that holds its records.
+const RECORDS: &str = "claude-code-sessions";
+
+/// Where the desktop app keeps its records of sessions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Records {
+    /// In this directory.
+    Directory(PathBuf),
+
+    /// In each of the app's profiles, which are in this directory: `Claude`, and any other
+    /// whose name starts so.
+    Profiles(PathBuf),
+}
+
+impl Records {
+    /// Where the app keeps them on this system: in each of its profiles.
+    pub fn of(environment: &Environment) -> Result<Self, NoHome> {
+        let directory = match environment.system {
+            System::MacOs => environment.home()?.join("Library/Application Support"),
+            System::Windows => match environment.path("APPDATA") {
+                Some(directory) => directory,
+                None => environment.home()?.join("AppData").join("Roaming"),
+            },
+            System::Other => match environment.path("XDG_CONFIG_HOME") {
+                Some(directory) => directory,
+                None => environment.home()?.join(".config"),
+            },
+        };
+
+        Ok(Self::Profiles(directory))
+    }
+
+    /// What's directly in each directory of records, sorted.
+    fn outer(&self) -> Result<Vec<Place>, Unreadable> {
+        match self {
+            Self::Directory(directory) => Place::new(directory).inside(),
+            Self::Profiles(directory) => {
+                let mut outer = Vec::new();
+
+                for profile in Place::new(directory).inside()? {
+                    let name = profile.name().as_encoded_bytes();
+
+                    if name.starts_with(PROFILE.as_bytes()) {
+                        outer.extend(profile.join(RECORDS).inside()?);
+                    }
+                }
+
+                Ok(outer)
+            }
+        }
+    }
+}
+
+impl fmt::Display for Records {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Directory(directory) => directory.display().fmt(formatter),
+            Self::Profiles(directory) => directory
+                .join(format!("{PROFILE}*"))
+                .join(RECORDS)
+                .display()
+                .fmt(formatter),
+        }
+    }
+}
+
+/// Why a session or its transcript wasn't found.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// No record has its ID, so it isn't one of this computer's.
+    #[error("no session record for {id} in {records}")]
+    NoRecord { id: Id, records: Records },
+
+    /// A record with its ID isn't one that can be read, so the session's transcripts aren't
+    /// known.
+    #[error("{} isn't a session record: {fault}", path.display())]
+    BrokenRecord { path: PathBuf, fault: &'static str },
+
+    /// It has written no transcript yet.
+    #[error("session {0} has no transcript yet")]
+    NoTranscriptYet(Id),
+
+    /// Its record names earlier transcripts, but not the one that it's writing.
+    #[error("session {0} has no current transcript, only earlier ones")]
+    NoCurrentTranscript(Id),
+
+    /// The transcript that it's writing, by this ID, is nowhere.
+    #[error("no transcript {0}")]
+    NoTranscript(Id),
+
+    /// What could hold its record or a transcript can't be read.
+    #[error(transparent)]
+    Unreadable(#[from] Unreadable),
+}
+
+/// A session, as the desktop app's record has it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Session {
+    pub id: Id,
+
+    /// The ID of the transcript that it's writing, once it has one.
+    pub current: Option<Id>,
+
+    /// The IDs of the transcripts before that one, oldest first.
+    pub prior: Vec<Id>,
+
+    /// When it was last active, in milliseconds since the epoch, or 0 if that isn't known.
+    last_active: i64,
+}
+
+/// The ID that `value` holds.
+fn id(value: Value<'_>) -> Option<Id> {
+    Id::parse(&value.text()?).ok()
+}
+
+impl Session {
+    /// The session with this ID that a record's JSON describes, or what's wrong with it.
+    fn parse(session: &Id, json: &[u8]) -> Result<Self, &'static str> {
+        let record = Object::parse(json).ok_or("it isn't a JSON object")?;
+
+        // `null` is the same as no value.
+        let field = |key| record.get(key).filter(|value| !value.is_null());
+
+        field("sessionId")
+            .and_then(Value::text)
+            .ok_or("it has no sessionId")?;
+
+        let current = field("cliSessionId")
+            .map(|value| id(value).ok_or("its cliSessionId isn't an ID"))
+            .transpose()?;
+
+        let prior = field("priorCliSessionIds")
+            .map_or_else(
+                || Some(Vec::new()),
+                |value| value.items()?.into_iter().map(id).collect(),
+            )
+            .ok_or("its priorCliSessionIds aren't a list of IDs")?;
+
+        let last_active = field("lastActivityAt")
+            .map_or(Some(0), Value::integer)
+            .ok_or("its lastActivityAt isn't an integer")?;
+
+        Ok(Self {
+            id: session.clone(),
+            current,
+            prior,
+            last_active,
+        })
+    }
+
+    /// The IDs of its transcripts, oldest first, whatever has become of their files.
+    pub fn transcript_ids(&self) -> Vec<&Id> {
+        self.prior.iter().chain(&self.current).collect()
+    }
+
+    /// Its transcripts, oldest first, the one that it's writing last. An earlier one that's gone
+    /// is left out, unless transcripts of its subagents are still there.
+    pub fn transcripts(&self, projects: &Listing) -> Result<Vec<Transcript>, SessionError> {
+        let current = self.current.as_ref().ok_or_else(|| {
+            if self.prior.is_empty() {
+                SessionError::NoTranscriptYet(self.id.clone())
+            } else {
+                SessionError::NoCurrentTranscript(self.id.clone())
+            }
+        })?;
+
+        let found: Result<Vec<Transcript>, Unreadable> = self
+            .transcript_ids()
+            .into_iter()
+            .map(|id| projects.find(id))
+            .collect();
+
+        let mut transcripts = found?;
+
+        if transcripts.last().is_none_or(|last| last.path.is_none()) {
+            Err(SessionError::NoTranscript(current.clone()))
+        } else {
+            transcripts
+                .retain(|transcript| transcript.path.is_some() || !transcript.subagents.is_empty());
+
+            Ok(transcripts)
+        }
+    }
+}
+
+impl Records {
+    /// The session with this ID, by its record, or the one last active if it has several, or
+    /// else the first of those by path.
+    pub fn find(&self, session: &Id) -> Result<Session, SessionError> {
+        let file = format!("{session}.json");
+        let mut found = Vec::new();
+
+        // Any record could be the one last active, so none counts while one of them, or a
+        // directory that could hold one, can't be read.
+        for outer in self.outer()? {
+            for directory in outer.inside()? {
+                let place = directory.join(&file);
+
+                if let Some(json) = place.read()? {
+                    let record = Session::parse(session, &json).map_err(|fault| {
+                        SessionError::BrokenRecord {
+                            path: place.path().to_path_buf(),
+                            fault,
+                        }
+                    })?;
+
+                    found.push(record);
+                }
+            }
+        }
+
+        // The last of equals is the greatest, so the first by path has to come last.
+        found
+            .into_iter()
+            .rev()
+            .max_by_key(|session| session.last_active)
+            .ok_or_else(|| SessionError::NoRecord {
+                id: session.clone(),
+                records: self.clone(),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::Path;
+
+    use crate::projects::Projects;
+    use crate::testing;
+
+    fn id(text: &str) -> Id {
+        Id::parse(text).unwrap()
+    }
+
+    /// A record of `local_1` in the account's directory `account` of a directory of records.
+    fn record(records: &Path, account: &str, fields: &str) -> PathBuf {
+        testing::write(
+            &records.join(account).join("workspace/local_1.json"),
+            &format!(r#"{{"sessionId": "local_1", {fields}}}"#),
+        )
+    }
+
+    /// What `local_1`'s record, with this JSON, says.
+    fn parse(json: &str) -> Result<Session, &'static str> {
+        Session::parse(&id("local_1"), json.as_bytes())
+    }
+
+    fn session(current: &str, prior: &[&str]) -> Session {
+        Session {
+            id: id("local_1"),
+            current: Some(id(current)),
+            prior: prior.iter().map(|text| id(text)).collect(),
+            last_active: 0,
+        }
+    }
+
+    /// Where records are on a system, with these variables set.
+    fn place(system: System, variable: fn(&str) -> Option<std::ffi::OsString>) -> String {
+        let home = Some("/home/ada".into());
+        let environment = Environment {
+            system,
+            home,
+            variable,
+        };
+
+        Records::of(&environment).unwrap().to_string()
+    }
+
+    #[test]
+    fn of_follows_each_systems_conventions() {
+        assert_eq!(
+            place(System::MacOs, |_| Some("/srv/ignored".into())),
+            "/home/ada/Library/Application Support/Claude*/claude-code-sessions"
+        );
+        assert_eq!(
+            place(System::Other, |_| None),
+            "/home/ada/.config/Claude*/claude-code-sessions"
+        );
+        assert_eq!(
+            place(System::Other, |name| {
+                (name == "XDG_CONFIG_HOME").then(|| "/srv/config".into())
+            }),
+            "/srv/config/Claude*/claude-code-sessions"
+        );
+        assert_eq!(
+            place(System::Windows, |_| None),
+            "/home/ada/AppData/Roaming/Claude*/claude-code-sessions"
+        );
+        assert_eq!(
+            place(System::Windows, |name| (name == "APPDATA")
+                .then(|| "/srv/roaming".into())),
+            "/srv/roaming/Claude*/claude-code-sessions"
+        );
+    }
+
+    #[test]
+    fn parse_reads_the_fields_it_needs() {
+        let json = r#"{
+            "sessionId": "local_1",
+            "cliSessionId": "c3",
+            "priorCliSessionIds": ["a1", "b2"],
+            "lastActivityAt": 1796126400000,
+            "title": 7
+        }"#;
+
+        assert_eq!(
+            parse(json).unwrap(),
+            Session {
+                last_active: 1_796_126_400_000,
+                ..session("c3", &["a1", "b2"])
+            }
+        );
+    }
+
+    #[test]
+    fn parse_takes_null_as_missing() {
+        let bare = parse(r#"{"sessionId": "local_1"}"#).unwrap();
+        let nulls = parse(
+            r#"{"sessionId": "local_1", "cliSessionId": null, "priorCliSessionIds": null, "lastActivityAt": null}"#,
+        );
+
+        assert_eq!(bare.current, None);
+        assert!(bare.transcript_ids().is_empty());
+        assert_eq!(nulls.unwrap(), bare);
+    }
+
+    #[test]
+    fn parse_refuses_what_it_cant_be_sure_of() {
+        let broken = [
+            "",
+            "[]",
+            r#"{"sessionId": "local_1""#,
+            "{}",
+            r#"{"sessionId": 1}"#,
+            r#"{"sessionId": "local_1", "cliSessionId": "../a1"}"#,
+            r#"{"sessionId": "local_1", "cliSessionId": ["a1"]}"#,
+            r#"{"sessionId": "local_1", "priorCliSessionIds": "a1"}"#,
+            r#"{"sessionId": "local_1", "priorCliSessionIds": ["a1", null]}"#,
+            r#"{"sessionId": "local_1", "priorCliSessionIds": ["a1", "*"]}"#,
+            r#"{"sessionId": "local_1", "lastActivityAt": "soon"}"#,
+        ];
+
+        for json in broken {
+            assert!(parse(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn find_takes_the_record_last_active_or_the_first_by_path() {
+        let tree = tempfile::tempdir().unwrap();
+        let records = Records::Directory(tree.path().to_path_buf());
+        let current = || records.find(&id("local_1")).unwrap().current.unwrap();
+        let at_5 = |current| format!(r#""cliSessionId": "{current}", "lastActivityAt": 5"#);
+
+        record(tree.path(), "b", r#""cliSessionId": "b2""#);
+        assert_eq!(current(), id("b2"));
+
+        record(tree.path(), "c", &at_5("c3"));
+        assert_eq!(current(), id("c3"));
+
+        record(tree.path(), "a", &at_5("a1"));
+        assert_eq!(current(), id("a1"));
+    }
+
+    #[test]
+    fn find_looks_in_every_profile() {
+        let tree = tempfile::tempdir().unwrap();
+        let records = Records::Profiles(tree.path().to_path_buf());
+        testing::write(&tree.path().join("Claude.log"), "");
+        std::fs::create_dir(tree.path().join("Claude-empty")).unwrap();
+
+        record(
+            &tree.path().join("Claude/claude-code-sessions"),
+            "a",
+            r#""cliSessionId": "a1""#,
+        );
+        record(
+            &tree.path().join("Claude-work/claude-code-sessions"),
+            "a",
+            r#""cliSessionId": "b2", "lastActivityAt": 5"#,
+        );
+        record(
+            &tree.path().join("Other/claude-code-sessions"),
+            "a",
+            r#""cliSessionId": "c3", "lastActivityAt": 9"#,
+        );
+
+        let found = records.find(&id("local_1")).unwrap();
+        assert_eq!(found.current, Some(id("b2")));
+    }
+
+    #[test]
+    fn find_says_when_the_session_isnt_here() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "a", r#""cliSessionId": "a1""#);
+        testing::write(&tree.path().join("b/workspace/notes.txt"), "");
+        testing::write(&tree.path().join("notes.txt"), "");
+
+        let missing = Records::Directory(tree.path().to_path_buf())
+            .find(&id("local_2"))
+            .unwrap_err();
+        let nowhere = Records::Profiles(tree.path().join("gone")).find(&id("local_1"));
+
+        assert_eq!(
+            missing.to_string(),
+            format!("no session record for local_2 in {}", tree.path().display())
+        );
+        assert!(matches!(nowhere, Err(SessionError::NoRecord { .. })));
+    }
+
+    #[test]
+    fn find_fails_on_a_broken_record_even_beside_another() {
+        let tree = tempfile::tempdir().unwrap();
+        let broken = record(tree.path(), "a", r#""cliSessionId": "#);
+        record(tree.path(), "b", r#""cliSessionId": "b2""#);
+
+        let failed = Records::Directory(tree.path().to_path_buf())
+            .find(&id("local_1"))
+            .unwrap_err();
+
+        assert_eq!(
+            failed.to_string(),
+            format!(
+                "{} isn't a session record: it isn't a JSON object",
+                broken.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_fails_while_anything_that_could_hold_a_record_cant_be_read() {
+        let tree = tempfile::tempdir().unwrap();
+        let profiles = Records::Profiles(tree.path().to_path_buf());
+        record(
+            &tree.path().join("Claude/claude-code-sessions"),
+            "a",
+            r#""cliSessionId": "a1""#,
+        );
+
+        let hidden = record(
+            &tree.path().join("Claude-work/claude-code-sessions"),
+            "a",
+            r#""cliSessionId": "b2""#,
+        );
+
+        // The record, and each directory from its own up to the one the profiles are in.
+        for path in hidden.ancestors().take(6) {
+            if let Some(_locked) = testing::Locked::new(path) {
+                assert!(
+                    matches!(
+                        profiles.find(&id("local_1")),
+                        Err(SessionError::Unreadable(_))
+                    ),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_fails_on_a_link_to_nowhere() {
+        let tree = tempfile::tempdir().unwrap();
+        let records = Records::Directory(tree.path().join("records"));
+        let unmounted = tree.path().join("unmounted");
+        let kept = record(&tree.path().join("records"), "a", r#""cliSessionId": "a1""#);
+
+        for link in [
+            tree.path().join("records/b"),
+            tree.path().join("records/a/other"),
+            kept.parent().unwrap().join("local_2.json"),
+        ] {
+            std::os::unix::fs::symlink(&unmounted, &link).unwrap();
+            let found = records.find(&id("local_2"));
+
+            assert!(
+                matches!(found, Err(SessionError::Unreadable(_))),
+                "{}",
+                link.display()
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn transcript_ids_go_by_the_record_alone() {
+        assert_eq!(
+            session("c3", &["a1", "b2"]).transcript_ids(),
+            [&id("a1"), &id("b2"), &id("c3")]
+        );
+    }
+
+    #[test]
+    fn transcripts_leave_out_earlier_ones_that_are_gone() {
+        let tree = tempfile::tempdir().unwrap();
+        let first = testing::write(&tree.path().join("b/a1.jsonl"), "");
+        let current = testing::write(&tree.path().join("a/c3.jsonl"), "");
+        let subagent = testing::write(&tree.path().join("a/b3/subagents/agent-a9.jsonl"), "");
+
+        let listing = Projects(tree.path().to_path_buf()).list().unwrap();
+
+        let transcripts = session("c3", &["a1", "b2", "b3"])
+            .transcripts(&listing)
+            .unwrap();
+
+        let transcript = |id, path, subagents| Transcript {
+            id,
+            path,
+            subagents,
+        };
+
+        assert_eq!(
+            transcripts,
+            [
+                transcript(id("a1"), Some(first), Vec::new()),
+                transcript(id("b3"), None, vec![subagent]),
+                transcript(id("c3"), Some(current), Vec::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn transcripts_need_the_current_one() {
+        let tree = tempfile::tempdir().unwrap();
+        testing::write(&tree.path().join("a/a1.jsonl"), "");
+        let listing = Projects(tree.path().to_path_buf()).list().unwrap();
+
+        let gone = session("c3", &["a1"]);
+        let without_current = |prior| Session {
+            current: None,
+            ..session("c3", prior)
+        };
+
+        assert_eq!(
+            gone.transcripts(&listing).unwrap_err().to_string(),
+            "no transcript c3"
+        );
+        assert_eq!(
+            without_current(&[])
+                .transcripts(&listing)
+                .unwrap_err()
+                .to_string(),
+            "session local_1 has no transcript yet"
+        );
+        assert_eq!(
+            without_current(&["a1"])
+                .transcripts(&listing)
+                .unwrap_err()
+                .to_string(),
+            "session local_1 has no current transcript, only earlier ones"
+        );
+    }
+}

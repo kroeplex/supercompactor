@@ -4,3 +4,11 @@
 pub mod json;
 pub mod time;
 pub mod line;
+pub mod files;
+pub mod environment;
+pub mod id;
+pub mod projects;
+pub mod session;
+
+#[cfg(test)]
+mod testing;
