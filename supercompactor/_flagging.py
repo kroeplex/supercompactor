@@ -627,13 +627,11 @@ def find_holds(
 
 
 def _list_named_transcripts(session: str, sessions_dir: Path | None) -> list[str]:
-    """A session's transcripts' IDs, as its record on this machine names them, or
-    none if it isn't here. They hold even if their files can't be found."""
+    """A session's transcripts' IDs, as its records on this machine name them, or
+    none if it isn't here."""
     try:
-        found = claude_code.find_session(session, sessions_dir)
-        current = [found.cli_session_id] if found.cli_session_id else []
-        transcripts = [*(found.prior_cli_session_ids or ()), *current]
-    except LookupError, ValueError:
+        transcripts = claude_code.list_known_transcripts(session, sessions_dir)
+    except ValueError:
         transcripts = []
     return transcripts
 

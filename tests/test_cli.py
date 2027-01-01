@@ -24,6 +24,7 @@ from tests._claude_code import prompt
 from tests._claude_code import refusal
 from tests._claude_code import reply
 from tests._claude_code import write_history
+from tests._claude_code import write_session
 from tests._records import make_clear
 from tests._records import make_record
 from tests._tokens import BEGIN
@@ -693,6 +694,20 @@ def test_main__flag_scan__of_a_session_not_here(
     )
     assert not run(*scan)
     assert not run('read', '--store', str(store_dir))
+
+
+def test_main__flag_scan__with_a_broken_session_record(
+    run: Run, tmp_path: Path, store_dir: Path
+) -> None:
+    """The session may be here, with a stop."""
+    run('init', str(store_dir))
+    write_session(tmp_path, 'account', sessionId='local_1').write_text('{')
+    scan = (
+        *('flag', 'scan', '--store', str(store_dir), '--subject', 'alpha'),
+        *('--session', 'local_1', '--sessions-dir', str(tmp_path)),
+    )
+    with pytest.raises(SystemExit):
+        run(*scan)
 
 
 def test_main__flag_hold__with_a_bad_switch_on(

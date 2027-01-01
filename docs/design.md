@@ -150,17 +150,19 @@ are listed last, apart, with their type, since they may be stale.
   Support/Claude`), and those of any other profile of the app, in a `Claude*`
   directory beside it, such as one started with its own `--user-data-dir`. If
   there's more than one, such as after an account switch, the one with the
-  latest `lastActivityAt` wins; one that can't be parsed, or whose transcript
-  IDs aren't IDs, is skipped.
+  latest `lastActivityAt` wins. One that can't be read or parsed, or whose
+  transcript IDs aren't IDs, is an error, since it could be the latest. Only what
+  a hold covers goes by every record that can be read.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
   exist, then its `cliSessionId`. One that isn't found, when a directory it could
-  be in can't be read, is an error, and so is a `subagents` directory that can't
-  be read: either could hide a stopped reply. A link to a file or a directory that
-  isn't there counts as one that can't be read, since it could be on a disk that's
-  gone for now. When a transcript is found, a directory that can't be read is
-  ignored, though it could have a newer copy, so that it doesn't stop every
+  be in can't be read, is an error, and so is a directory of its subagents'
+  transcripts that can't be read: either could hide a stopped reply. A workflow's
+  subagents have a directory of their own, below the others'. A link to a file or a
+  directory that isn't there counts as one that can't be read, since it could be on
+  a disk that's gone for now. When a transcript is found, a directory that can't be
+  read is ignored, though it could have a newer copy, so that it doesn't stop every
   session. What needs only the current one, as `transcript` without `--all` does,
   doesn't look for the others.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
