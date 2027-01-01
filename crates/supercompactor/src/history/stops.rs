@@ -180,6 +180,10 @@ pub struct SessionStops {
 
     /// `None` without a stop.
     pub state: Option<State>,
+
+    /// Whether that's for a reply that's still in what a model reads, and not only for a line
+    /// that could be hiding one.
+    pub is_reply_live: bool,
 }
 
 impl History<'_> {
@@ -202,24 +206,20 @@ impl History<'_> {
         first_copies(stops)
     }
 
-    /// Whether any of these stops in the session's own transcripts is still in its context, or
-    /// that can't be told.
-    fn has_live(&self, stops: &[StopIn]) -> bool {
+    /// Whether any of these stops in the session's own transcripts is a reply that's still in its
+    /// context.
+    fn has_live_reply(&self, stops: &[StopIn]) -> bool {
         // By their messages and not their places, since not every copy of one may be a stop.
         let ids: BTreeSet<&MessageId> = stops
             .iter()
             .filter_map(|stop| stop.stop.id.as_ref())
             .collect();
 
-        let is_any_nameless = stops.iter().any(|stop| stop.stop.id.is_none());
-
-        is_any_nameless
-            || self
-                .0
-                .iter()
-                .flat_map(Part::live_messages)
-                .filter_map(|message| message.id.as_ref())
-                .any(|id| ids.contains(id))
+        self.0
+            .iter()
+            .flat_map(Part::live_messages)
+            .filter_map(|message| message.id.as_ref())
+            .any(|id| ids.contains(id))
     }
 
     /// Every stop, and whether any is still in what the model reads.
@@ -227,17 +227,23 @@ impl History<'_> {
         let own = self.own_stops();
         let delegated = self.delegated_stops();
 
-        let state = if delegated.is_empty() && !self.has_live(&own) {
-            State::LooksClean
-        } else {
-            State::Contaminated
-        };
+        let is_line = |stop: &StopIn| stop.stop.id.is_none();
+        let is_reply_live = self.has_live_reply(&own) || !delegated.iter().all(is_line);
 
         let stops: Vec<StopIn> = own.into_iter().chain(delegated).collect();
+
+        // A line counts wherever it is: it could be hiding the very message that tells how far a
+        // rewind went.
+        let state = if is_reply_live || stops.iter().any(is_line) {
+            State::Contaminated
+        } else {
+            State::LooksClean
+        };
 
         SessionStops {
             state: (!stops.is_empty()).then_some(state),
             stops,
+            is_reply_live,
         }
     }
 

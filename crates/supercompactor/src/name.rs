@@ -54,6 +54,12 @@ impl Slug {
     /// The kind of a stopped call of `drive`'s.
     pub const CALL: Self = Self(Cow::Borrowed("call"));
 
+    /// The kind of a line that can't be read, or of a stopped reply without an ID.
+    pub const LINE: Self = Self(Cow::Borrowed("line"));
+
+    /// The topic of the records that say since when marked sessions are held.
+    pub const HOLDING: Self = Self(Cow::Borrowed("holding"));
+
     /// What stands for a slug that can't be read.
     pub const UNKNOWN: Self = Self(Cow::Borrowed("unknown"));
 

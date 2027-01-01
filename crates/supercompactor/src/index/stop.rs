@@ -22,9 +22,21 @@ pub struct Stop {
     /// The byte where its line starts.
     pub place: u64,
 
-    /// When it was, as the transcript writes it, if that's a time. Without an ID, it's when the
-    /// last message before it with a time was written.
+    /// When it was, as the transcript writes it, if that's a time. It's never known of a line
+    /// that can't be read.
     pub time: Option<String>,
+
+    /// Without an ID, when the messages with a time were written that come last before it and
+    /// first after it, so that it's from between the two.
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
+impl Stop {
+    /// The earliest that it can be from, as far as that's known.
+    pub fn earliest(&self) -> Option<&str> {
+        self.time.as_deref().or(self.after.as_deref())
+    }
 }
 
 /// A transcript's stops. It's all that's kept of a subagent's transcript.
@@ -35,35 +47,57 @@ pub struct Stops {
 
     /// When the last message with a time was written, as the transcript writes it.
     last_time: Option<String>,
+
+    /// Which of them no message with a time has followed yet.
+    waiting: Vec<usize>,
 }
 
 impl Stops {
-    /// A stop without an ID that follows these, on the line at byte `place`.
+    /// A stop without an ID or a time that follows these, on the line at byte `place`.
     pub fn nameless(&self, place: u64) -> Stop {
         Stop {
             id: None,
             place,
-            time: self.last_time.clone(),
+            time: None,
+            after: self.last_time.clone(),
+            before: None,
         }
+    }
+
+    fn note_nameless(&mut self, place: u64, time: Option<String>) {
+        if time.is_none() {
+            self.waiting.push(self.stops.len());
+        }
+
+        let stop = self.nameless(place);
+        self.stops.push(Stop { time, ..stop });
     }
 
     fn note_entry(&mut self, place: u64, entry: &Entry<'_>) {
         let id = MessageId::of_entry(entry);
-        let written = || entry.time().and(entry.timestamp()).map(Cow::into_owned);
+        let time = entry.time().and(entry.timestamp()).map(Cow::into_owned);
+
+        if id.is_some() && time.is_some() {
+            for waiting in self.waiting.drain(..) {
+                self.stops[waiting].before.clone_from(&time);
+            }
+        }
 
         if entry.is_stopped_reply() {
             match &id {
                 Some(id) => self.stops.push(Stop {
                     id: Some(id.clone()),
                     place,
-                    time: written(),
+                    time: time.clone(),
+                    after: None,
+                    before: None,
                 }),
-                None => self.stops.push(self.nameless(place)),
+                None => self.note_nameless(place, time.clone()),
             }
         }
 
         if id.is_some() {
-            self.last_time = written().or(self.last_time.take());
+            self.last_time = time.or(self.last_time.take());
         }
     }
 }
@@ -72,7 +106,7 @@ impl Findings for Stops {
     fn note(&mut self, place: u64, line: &Line<'_>, _: &File) -> io::Result<()> {
         match line {
             Line::Entry(entry) | Line::Unfinished(Some(entry)) => self.note_entry(place, entry),
-            Line::Broken => self.stops.push(self.nameless(place)),
+            Line::Broken => self.note_nameless(place, None),
             Line::Blank | Line::Unfinished(None) => {}
         }
 
@@ -98,6 +132,8 @@ mod tests {
             id: id.map(MessageId::of),
             place: place as u64,
             time: time.map(str::to_owned),
+            after: None,
+            before: None,
         }
     }
 
@@ -128,20 +164,36 @@ mod tests {
     }
 
     #[test]
-    fn note_gives_what_has_no_id_the_time_of_the_message_before_it() {
-        let nameless = r#"{"type": "assistant", "timestamp": "2026-12-01T12:09:00Z", "message": {"stop_reason": "refusal"}}"#;
-        let timed = r#"{"uuid": "m1", "timestamp": "2026-12-01T12:00:00Z"}"#;
+    fn note_says_between_which_messages_a_line_is_that_cant_be_read() {
+        let message = |id: &str, time: &str| {
+            format!(r#"{{"uuid": "{id}", "timestamp": "2026-12-01T{time}:00Z"}}"#)
+        };
+        let (first, last) = (message("m1", "12:00"), message("m3", "13:00"));
         let timeless = r#"{"uuid": "m2", "timestamp": "soon"}"#;
+        let refusal = r#""type": "assistant", "message": {"stop_reason": "refusal"}"#;
+        let nameless = format!("{{{refusal}}}");
+        let timed = format!(r#"{{{refusal}, "timestamp": "2026-12-01T12:09:00Z"}}"#);
+        let named = format!(r#"{{{refusal}, "uuid": "m4"}}"#);
         let broken = r#"{"uuid": "m3"#;
-        let first = broken.len() + 1;
-        let second = first + timed.len() + timeless.len() + 2;
+
+        let found: Vec<[Option<String>; 3]> = stops(&[
+            broken, &first, timeless, broken, &nameless, &timed, &named, &last, broken,
+        ])
+        .into_iter()
+        .filter(|stop| stop.id.is_none())
+        .map(|stop| [stop.time, stop.after, stop.before])
+        .collect();
+
+        let at = |time: &str| Some(format!("2026-12-01T{time}:00Z"));
 
         assert_eq!(
-            stops(&[broken, timed, timeless, broken, nameless]),
+            found,
             [
-                stop(None, 0, None),
-                stop(None, second, Some("2026-12-01T12:00:00Z")),
-                stop(None, second + first, Some("2026-12-01T12:00:00Z")),
+                [None, None, at("12:00")],
+                [None, at("12:00"), at("13:00")],
+                [None, at("12:00"), at("13:00")],
+                [at("12:09"), at("12:00"), None],
+                [None, at("13:00"), None],
             ]
         );
     }

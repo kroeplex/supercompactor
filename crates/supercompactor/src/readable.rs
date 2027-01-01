@@ -313,6 +313,24 @@ mod tests {
     }
 
     #[test]
+    fn readable_is_nothing_over_a_line_that_cant_be_read() {
+        let lines = [
+            testing::prompt("m1", 2),
+            r#"{"type": "assis"#.to_owned(),
+            testing::prompt("m3", 3),
+        ];
+        let session = Session::new(&[&lines]);
+        let empty = store(&[Some(&[])]);
+
+        for store in [Some(&empty), None] {
+            let read = |setting| read(store, &setting, &session);
+
+            assert_eq!(read(Ok(Some(day(1)))), Err(Some(day(2))));
+            assert_eq!(read(Ok(None)), Ok(None));
+        }
+    }
+
+    #[test]
     fn readable_goes_by_every_log_with_a_mark_whatever_the_subject_is_said_to_be() {
         let held = [switch_on(1), mark(2, "contaminated")];
         let cleared = cleared_on(3);

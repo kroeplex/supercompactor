@@ -61,7 +61,7 @@ impl<'a> From<&'a StopIn> for Delegated<'a> {
     fn from(stop: &'a StopIn) -> Self {
         Self {
             message: stop.name().to_string(),
-            time: stop.stop.time.as_deref().unwrap_or_default(),
+            time: stop.stop.earliest().unwrap_or_default(),
             transcript: &stop.transcript,
         }
     }
