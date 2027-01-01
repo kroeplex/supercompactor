@@ -6,6 +6,7 @@
 
 pub mod times;
 pub mod stops;
+pub mod files;
 pub mod work;
 
 use std::collections::BTreeSet;
@@ -109,6 +110,17 @@ impl<'a> History<'a> {
             .collect();
 
         Self(parts)
+    }
+
+    /// The session's current transcript by itself, in which nothing was undone.
+    pub fn current(&self) -> Self {
+        let current = self.0.last().map(|part| Part {
+            index: part.index,
+            end: None,
+            cut_line: None,
+        });
+
+        Self(current.into_iter().collect())
     }
 
     /// The messages to read after this one, or all of them without one, in order: the first

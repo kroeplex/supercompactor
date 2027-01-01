@@ -69,3 +69,5 @@ to 1.0:
   safeguards stopped, and what its latest turn left open.
 - It blanks keys and tokens, and the `supercompactor-cli` crate has the first command,
   `blank`, which the suite also runs against.
+- It reads a session's turns, after a message, within a time range or up to a size, as
+  they're printed for a model.
