@@ -23,21 +23,21 @@ const USAGE: u8 = 2;
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Create a store.
-    Init(init::InitArgs),
+    Init(init::InitArguments),
 
     /// Append records, one JSON object per line on stdin, as one commit.
     ///
     /// It prints the cursor after them. A record without a time gets the current one. If a line
     /// isn't a valid record, none is appended.
-    Append(append::AppendArgs),
+    Append(append::AppendArguments),
 
     /// Print records after a cursor, one per line with its cursor.
-    Read(read::ReadArgs),
+    Read(read::ReadArguments),
 
     /// Print each branch's asks ref and its tip, one per line.
     ///
     /// A program that waits on each of them hears of every new ask.
-    NeedsRefs(needs_refs::NeedsRefsArgs),
+    NeedsRefs(needs_refs::NeedsRefsArguments),
 
     /// Copy stdin to stdout with keys and tokens blanked.
     #[command(long_about = blank::description())]
@@ -63,10 +63,10 @@ struct Arguments {
 
 fn main() -> ExitCode {
     let done = match Arguments::parse().command {
-        Command::Init(args) => init::run(&args),
-        Command::Append(args) => append::run(&args),
-        Command::Read(args) => read::run(&args),
-        Command::NeedsRefs(args) => needs_refs::run(&args),
+        Command::Init(arguments) => init::run(&arguments),
+        Command::Append(arguments) => append::run(&arguments),
+        Command::Read(arguments) => read::run(&arguments),
+        Command::NeedsRefs(arguments) => needs_refs::run(&arguments),
         Command::Blank => blank::run(),
         Command::ClaudeCode(command) => claude_code::run(&command, &Environment::current()),
     };

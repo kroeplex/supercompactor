@@ -21,13 +21,13 @@ pub fn parse_subject(text: &str) -> Result<Subject, &'static str> {
 
 /// Which store.
 #[derive(Args, Debug)]
-pub struct StoreArgs {
+pub struct StoreArguments {
     /// The store's directory [default: $SUPERCOMPACTOR_STORE].
     #[arg(long, value_name = "DIR")]
     store: Option<PathBuf>,
 }
 
-impl StoreArgs {
+impl StoreArguments {
     pub fn open(&self) -> anyhow::Result<Store> {
         let path = self
             .store

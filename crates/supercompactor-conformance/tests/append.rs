@@ -2,7 +2,6 @@
 //! that nothing else on the machine gets in the way.
 
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::fs::Permissions;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -370,7 +369,7 @@ fn append_waits_for_the_lock() {
 }
 
 /// What a writer that crashed left uncommitted isn't in the store, even if git already has it
-/// staged: no reader shows it, an append to another subject leaves it out, and the next one
+/// staged: `read` doesn't show it, an append to another subject leaves it out, and the next one
 /// to the same log drops it, whole lines too.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -383,21 +382,11 @@ fn append_drops_a_crashed_writers_lines() {
         store.append(&[of("alpha", "Kept.")]);
 
         for subject in ["alpha", "beta"] {
-            let path = store.log(subject);
-            let directory = path.parent().expect("a log is in its subject's directory");
-            let left = format!("{}\n{{\"time\": \"2026-12-", of(subject, "Left."));
-
-            std::fs::create_dir_all(directory).expect("creating a subject's directory");
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut log| log.write_all(left.as_bytes()))
-                .expect("writing what a crash leaves");
+            let left = of(subject, "Left.");
+            store.leave(subject, &format!("{left}\n{{\"time\": \"2026-12-"));
         }
 
         assert_eq!(store.read_field("text", &[]), ["Kept."]);
-        assert!(!store.succeed(&["snapshot"], &[]).text().contains("Left."));
 
         store.git(&["add", "--force", "beta"]);
         store.append(&[of("gamma", "Other.")]);
@@ -585,7 +574,7 @@ fn append_ignores_the_users_git_settings() {
             ".gitconfig",
             "[commit]\n\tgpgsign = true\n\
              [gpg]\n\tprogram = false\n\
-             [core]\n\texcludesFile = ~/ignored\n\
+             [core]\n\tautocrlf = true\n\texcludesFile = ~/ignored\n\
              [color]\n\tui = always\n\
              [diff]\n\tnoprefix = true\n\texternal = false\n\
              [log]\n\tshowSignature = true\n\
@@ -616,6 +605,11 @@ fn append_ignores_the_users_git_settings() {
                 .text()
                 .starts_with("refs/needs/main ")
         );
+
+        // Another program may read the logs themselves.
+        let log = std::fs::read_to_string(store.log("alpha")).expect("reading a log");
+
+        assert!(!log.contains('\r'), "{log:?}");
     });
 }
 

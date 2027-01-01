@@ -13,12 +13,12 @@ use supercompactor::stream::Entry;
 
 use crate::output;
 use crate::usage;
-use crate::usage::StoreArgs;
+use crate::usage::StoreArguments;
 
 #[derive(Args, Debug)]
-pub struct ReadArgs {
+pub struct ReadArguments {
     #[command(flatten)]
-    store: StoreArgs,
+    store: StoreArguments,
 
     /// The last cursor read.
     #[arg(long, value_name = "CURSOR")]
@@ -60,12 +60,12 @@ fn render(entry: &Entry) -> Option<String> {
     Some(escape(&secrets::blank(line.finish().as_str())) + "\n")
 }
 
-pub fn run(args: &ReadArgs) -> anyhow::Result<ExitCode> {
-    let subjects: BTreeSet<Subject> = args.subject.iter().cloned().collect();
+pub fn run(arguments: &ReadArguments) -> anyhow::Result<ExitCode> {
+    let subjects: BTreeSet<Subject> = arguments.subject.iter().cloned().collect();
 
-    let added = args.store.open()?.read(Query {
-        branch: args.branch.as_deref(),
-        since: args.since.as_deref(),
+    let added = arguments.store.open()?.read(Query {
+        branch: arguments.branch.as_deref(),
+        since: arguments.since.as_deref(),
         subjects: Some(&subjects).filter(|subjects| !subjects.is_empty()),
     })?;
 

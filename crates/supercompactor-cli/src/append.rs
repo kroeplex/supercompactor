@@ -14,13 +14,13 @@ use supercompactor::time::Moment;
 
 use crate::output;
 use crate::usage;
-use crate::usage::StoreArgs;
+use crate::usage::StoreArguments;
 use crate::usage::UsageError;
 
 #[derive(Args, Debug)]
-pub struct AppendArgs {
+pub struct AppendArguments {
     #[command(flatten)]
-    store: StoreArgs,
+    store: StoreArguments,
 
     /// The subject of records that name none. Those that do have to name this one.
     #[arg(long, value_parser = usage::parse_subject)]
@@ -53,14 +53,14 @@ fn read(input: &[u8], subject: Option<&Subject>, now: Moment) -> Result<Vec<Reco
     Ok(records)
 }
 
-pub fn run(args: &AppendArgs) -> anyhow::Result<ExitCode> {
+pub fn run(arguments: &AppendArguments) -> anyhow::Result<ExitCode> {
     let mut input = Vec::new();
     io::stdin()
         .read_to_end(&mut input)
         .context("reading stdin")?;
 
-    let records = read(&input, args.subject.as_ref(), Moment::now())?;
-    let Appended { cursor, problems } = args.store.open()?.append(&records)?;
+    let records = read(&input, arguments.subject.as_ref(), Moment::now())?;
+    let Appended { cursor, problems } = arguments.store.open()?.append(&records)?;
 
     // The records are in the store, so none of these makes the command fail.
     for problem in problems {

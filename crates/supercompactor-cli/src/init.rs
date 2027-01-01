@@ -7,7 +7,7 @@ use clap::Args;
 use supercompactor::store::Store;
 
 #[derive(Args, Debug)]
-pub struct InitArgs {
+pub struct InitArguments {
     /// The store's directory.
     #[arg(value_name = "STORE")]
     directory: PathBuf,
@@ -18,8 +18,8 @@ pub struct InitArgs {
     branch: Option<String>,
 }
 
-pub fn run(args: &InitArgs) -> anyhow::Result<ExitCode> {
-    Store::init(&args.directory, args.branch.as_deref())?;
+pub fn run(arguments: &InitArguments) -> anyhow::Result<ExitCode> {
+    Store::init(&arguments.directory, arguments.branch.as_deref())?;
 
     Ok(ExitCode::SUCCESS)
 }

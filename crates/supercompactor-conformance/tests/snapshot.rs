@@ -28,6 +28,20 @@ fn names(topics: Vec<(String, String)>) -> Vec<String> {
     topics.into_iter().map(|(name, _)| name).collect()
 }
 
+/// What a writer that crashed left uncommitted isn't in the store.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_leaves_out_what_isnt_committed() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let on = |topic: &str| record::record(&serde_json::json!({"topic": topic}));
+        store.append(&[on("kept")]);
+        store.leave("alpha", &format!("{}\n", on("left")));
+
+        assert_eq!(names(topics(&store, &[])), ["kept"]);
+    });
+}
+
 /// The Markdown is what a model's prompt holds, so it's compared whole.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]

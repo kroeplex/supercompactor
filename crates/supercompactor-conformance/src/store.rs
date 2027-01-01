@@ -1,6 +1,8 @@
 //! A store under test, made by the command itself, and looked at with git, as another program
 //! that shares it would.
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -125,6 +127,21 @@ impl<'a> Store<'a> {
     /// The path of `subject`'s log.
     pub fn log(&self, subject: &str) -> PathBuf {
         self.path.join(subject).join("log.jsonl")
+    }
+
+    /// Adds `text` to `subject`'s log without committing it, as a writer that crashes does.
+    pub fn leave(&self, subject: &str, text: &str) {
+        let log = self.log(subject);
+        let directory = log.parent().expect("a log is in its subject's directory");
+
+        std::fs::create_dir_all(directory).expect("creating a subject's directory");
+
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut log| log.write_all(text.as_bytes()))
+            .expect("writing what a crash leaves");
     }
 
     /// Replaces `subject`'s log with `contents`, and commits it, as a program other than

@@ -41,15 +41,17 @@ pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
     "GIT_WORK_TREE",
 ];
 
-/// The settings that keep git from running a hook, the user's or the repo's, whether it's in a
-/// directory or in git's config: nobody is there to answer one. These are the events that what's
-/// run here has.
-const NO_HOOKS: [&str; 5] = [
+/// Settings that take the place of the user's and the repo's. None of them may run a hook, whether
+/// it's in a directory or in git's config, as nobody is there to answer one, and a file is written
+/// just as a commit has it. The events are those that the commands here have.
+const SETTINGS: [&str; 7] = [
     "core.hooksPath=/dev/null",
     "hook.post-checkout.enabled=false",
     "hook.post-index-change.enabled=false",
     "hook.pre-auto-gc.enabled=false",
     "hook.reference-transaction.enabled=false",
+    "core.autocrlf=false",
+    "core.attributesFile=/dev/null",
 ];
 
 /// Git's file for the refs that have no file of their own.
@@ -249,9 +251,13 @@ impl Git {
     /// that would lead it elsewhere.
     fn bare_command(&self) -> Command {
         let mut command = Command::new("git");
-        command.env("LC_ALL", "C").arg("-C").arg(&self.repo);
+        command
+            .env("LC_ALL", "C")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(&self.repo);
 
-        for setting in NO_HOOKS {
+        for setting in SETTINGS {
             command.args(["-c", setting]);
         }
 

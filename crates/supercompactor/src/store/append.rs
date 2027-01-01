@@ -517,6 +517,29 @@ mod tests {
         assert_eq!(repo.git(&["status", "--porcelain"]), "");
     }
 
+    #[test]
+    fn append_writes_a_log_as_it_is_in_the_commit() {
+        let repo = repo();
+        let attributes = repo.path().join(".git/attributes");
+        testing::write(&attributes, "*.jsonl filter=upper");
+
+        for (name, value) in [
+            ("core.autocrlf", "true"),
+            ("core.attributesFile", attributes.to_str().unwrap()),
+            ("filter.upper.smudge", "tr a-z A-Z"),
+        ] {
+            repo.git(&["config", name, value]);
+        }
+
+        let first = json(0, "alpha", "summary", "notes", "");
+        add(&repo, std::slice::from_ref(&first));
+
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("alpha/log.jsonl")).unwrap(),
+            format!("{}\n", record(&first).to_json())
+        );
+    }
+
     /// Neither what a program that died left behind nor a filter of the user's gets in.
     #[test]
     fn append_takes_nothing_from_the_stores_directory() {

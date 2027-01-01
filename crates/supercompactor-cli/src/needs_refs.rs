@@ -5,16 +5,16 @@ use std::process::ExitCode;
 use clap::Args;
 
 use crate::output;
-use crate::usage::StoreArgs;
+use crate::usage::StoreArguments;
 
 #[derive(Args, Debug)]
-pub struct NeedsRefsArgs {
+pub struct NeedsRefsArguments {
     #[command(flatten)]
-    store: StoreArgs,
+    store: StoreArguments,
 }
 
-pub fn run(args: &NeedsRefsArgs) -> anyhow::Result<ExitCode> {
-    let refs = args.store.open()?.asks()?;
+pub fn run(arguments: &NeedsRefsArguments) -> anyhow::Result<ExitCode> {
+    let refs = arguments.store.open()?.asks()?;
 
     let lines: String = refs
         .tips
