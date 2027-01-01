@@ -57,6 +57,66 @@ pub fn reply(id: &str, clock: &str, text: &str) -> serde_json::Value {
     )
 }
 
+/// A reply of `blocks` that its turn goes on after, such as one that calls a tool.
+pub fn reply_blocks(id: &str, clock: &str, blocks: &serde_json::Value) -> serde_json::Value {
+    entry(
+        "assistant",
+        id,
+        clock,
+        &serde_json::json!({"message": {
+            "role": "assistant",
+            "content": blocks,
+            "stop_reason": "tool_use",
+        }}),
+    )
+}
+
+/// A call of the tool `name`, as the call `call`.
+pub fn tool_call(
+    id: &str,
+    clock: &str,
+    call: &str,
+    name: &str,
+    input: &serde_json::Value,
+) -> serde_json::Value {
+    let block = serde_json::json!({"type": "tool_use", "id": call, "name": name, "input": input});
+
+    reply_blocks(id, clock, &serde_json::json!([block]))
+}
+
+/// What the call `call` gave.
+pub fn tool_result(
+    id: &str,
+    clock: &str,
+    call: &str,
+    content: &serde_json::Value,
+) -> serde_json::Value {
+    let block = serde_json::json!({"type": "tool_result", "tool_use_id": call, "content": content});
+
+    entry(
+        "user",
+        id,
+        clock,
+        &serde_json::json!({"message": {"role": "user", "content": [block]}}),
+    )
+}
+
+/// A prompt that arrived while a turn was running, with each of `fields` set.
+pub fn queued(id: &str, clock: &str, text: &str, fields: &serde_json::Value) -> serde_json::Value {
+    let attachment = serde_json::json!({
+        "type": "queued_command",
+        "prompt": text,
+        "commandMode": "prompt",
+    });
+
+    entry(
+        "attachment",
+        id,
+        clock,
+        &serde_json::json!({"attachment": record::with(attachment, fields)}),
+    )
+}
+
 /// A reply that the model's safeguards stopped.
 pub fn stopped(id: &str, clock: &str) -> serde_json::Value {
     entry(
