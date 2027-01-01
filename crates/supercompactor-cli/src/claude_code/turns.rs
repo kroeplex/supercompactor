@@ -71,7 +71,11 @@ pub struct TurnsArguments {
 
 impl TurnsArguments {
     /// Reads what may be printed of the session, by the store if there's one.
-    fn judge(&self, environment: &Environment, history: &History<'_>) -> anyhow::Result<Readable> {
+    fn judge<'a>(
+        &self,
+        environment: &Environment,
+        history: &'a History<'a>,
+    ) -> anyhow::Result<Readable<'a>> {
         let setting = holding::setting(environment);
         let store = self.store.clone().or_else(|| environment.path(STORE));
         let session = &self.session.id;
@@ -115,16 +119,16 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
     let history = History::of(&indexes);
 
     let output = match arguments.judge(environment, &history)? {
-        Readable::From(cleared) => {
+        Readable::Free(permit) => {
             let request = Request {
                 after: arguments.after.as_deref().map(MessageId::of),
                 since: arguments.from,
                 until: arguments.until,
-                cleared,
+                cleared: permit.cleared(),
                 max_chars: arguments.max_chars.map(NonZeroUsize::get),
             };
 
-            render(&turns::read(&history, &request)?)
+            render(&turns::read(permit.history(), &request)?)
         }
         Readable::Nothing(stopped) => {
             let stopped = stopped.map_or("an unknown time".to_owned(), |time| time.to_rfc3339());

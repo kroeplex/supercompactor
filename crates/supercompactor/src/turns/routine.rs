@@ -9,16 +9,21 @@ use crate::index::message::MessageId;
 use crate::line::Entry;
 use crate::turns::ReadError;
 
+/// A subject's `skip` can't be used.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error("skip isn't a regular expression: {0}")]
+pub struct InvalidRoutine(#[from] regex::Error);
+
 /// What a session's routine replies look like: a pattern that matches the whole of each text.
 #[derive(Clone, Debug)]
 pub struct Routine(Regex);
 
 impl Routine {
-    pub fn parse(pattern: &str) -> Result<Self, regex::Error> {
+    pub fn parse(pattern: &str) -> Result<Self, InvalidRoutine> {
         // By itself first, since a group around it could mend one that isn't whole.
         Regex::new(pattern)?;
 
-        Regex::new(&format!(r"\A(?:{pattern})\z")).map(Self)
+        Ok(Self(Regex::new(&format!(r"\A(?:{pattern})\z"))?))
     }
 
     /// Whether a message is routine: in the main thread, no prompt from a person or another
@@ -31,7 +36,8 @@ impl Routine {
 }
 
 /// The last end of a turn after this message, if everything since is routine. Tool calls and
-/// their results don't count, and neither does a subagent's thread.
+/// their results don't count, and neither does a subagent's thread. Nor does a stopped reply, so
+/// those have to be looked for first.
 pub fn end(
     history: &History<'_>,
     after: &MessageId,
@@ -139,6 +145,34 @@ mod tests {
 
             assert_eq!(end_after(&lines), None, "{line}");
         }
+    }
+
+    #[test]
+    fn end_judges_every_text_of_every_reply() {
+        let partial = reply("m2", "Done").replace("end_turn", "tool_use");
+        let texts = |first, second| {
+            let text = |text| format!(r#"{{"type": "text", "text": "{text}"}}"#);
+            let both = format!("{}, {}", text(first), text(second));
+
+            reply("m2", "FIRST").replace(&text("FIRST"), &both)
+        };
+
+        for line in [partial, texts("Done", "Waiting"), texts("Waiting", "Done")] {
+            let lines = [line.clone(), reply("m3", "Waiting")];
+
+            assert_eq!(end_after(&lines), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn end_judges_every_transcript_after_the_message() {
+        let first = [testing::prompt("m1", 1), testing::prompt("m2", 1)];
+        let session = Session::new(&[&first, &[reply("m3", "Waiting")]]);
+        let routine = Routine::parse("Waiting").unwrap();
+        let end = |after| end(&session.history(), &MessageId::of(after), &routine).unwrap();
+
+        assert_eq!(end("m1"), None);
+        assert_eq!(end("m2"), Some(MessageId::of("m3")));
     }
 
     #[test]

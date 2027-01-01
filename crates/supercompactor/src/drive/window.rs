@@ -6,6 +6,7 @@ use chrono::Utc;
 use crate::files::Unreadable;
 use crate::history::History;
 use crate::index::message::MessageId;
+use crate::readable::Permit;
 use crate::turns;
 use crate::turns::ReadError;
 use crate::turns::Request;
@@ -54,14 +55,15 @@ fn after(
     }
 }
 
-/// The next window of a session: what follows the cursor, or without one that's found, the
-/// recent past. If a person cleared the session, nothing from before that is in it.
+/// The next window of a session that may be read: what follows the cursor, or without one that's
+/// found, the recent past. If a person cleared the session, nothing from before that is in it.
 pub fn next(
-    history: &History<'_>,
+    permit: Permit<'_>,
     cursor: Option<&MessageId>,
-    cleared: Option<DateTime<Utc>>,
     max_chars: usize,
 ) -> Result<Window, Unreadable> {
+    let (history, cleared) = (permit.history(), permit.cleared());
+
     let mut turns = match cursor {
         Some(cursor) => after(history, Some(cursor), cleared, max_chars)?,
         None => None,
@@ -106,7 +108,9 @@ mod tests {
         let session = Session::new(&[&first, &second]);
         let cursor = cursor.map(MessageId::of);
         let cleared = cleared.map(|day| time::parse(&format!("2026-12-{day}T00:00:00Z")).unwrap());
-        let window = next(&session.history(), cursor.as_ref(), cleared, 1000).unwrap();
+        let history = session.history();
+        let permit = Permit::new(&history, cleared);
+        let window = next(permit, cursor.as_ref(), 1000).unwrap();
 
         assert_eq!(window.after, cursor);
         assert!(!window.is_backfill());
@@ -140,12 +144,71 @@ mod tests {
     #[test]
     fn next_is_backfill_while_theres_more() {
         let session = Session::new(&[&[testing::prompt("m1", 1), testing::prompt("m2", 1)]]);
-        let window = next(&session.history(), None, None, 1).unwrap();
-        assert!(!window.is_backfill());
+        let history = session.history();
 
-        let cleared = time::parse("2026-12-01T00:00:00Z");
-        let window = next(&session.history(), None, cleared, 1).unwrap();
-        assert!(window.is_backfill());
-        assert_eq!(window.turns.stamps.len(), 1);
+        for cleared in [None, time::parse("2026-12-01T00:00:00Z")] {
+            let permit = Permit::new(&history, cleared);
+            let window = |cursor, max_chars| next(permit, cursor, max_chars).unwrap();
+
+            let first = window(None, 1);
+
+            assert!(first.is_backfill());
+            assert_eq!(first.turns.stamps.len(), 1);
+
+            let rest = window(first.turns.cursor.as_ref(), 1);
+
+            assert!(!rest.is_backfill());
+            assert_eq!(rest.turns.cursor, Some(MessageId::of("m2")));
+
+            assert!(!window(None, 1000).is_backfill());
+        }
+    }
+
+    #[test]
+    fn next_has_no_summary_that_retells_what_came_before_a_clear() {
+        let summary =
+            testing::prompt("m2", 2).replace(r#""uuid""#, r#""isCompactSummary": true, "uuid""#);
+        let session = Session::new(&[&[testing::prompt("m1", 1), summary]]);
+        let history = session.history();
+        let permit = Permit::new(&history, time::parse("2026-12-02T00:00:00Z"));
+        let window = next(permit, Some(&MessageId::of("m1")), 1000).unwrap();
+
+        assert_eq!(window.turns.cursor, Some(MessageId::of("m2")));
+        assert!(!window.turns.texts.concat().contains("This is m2"));
+    }
+
+    #[test]
+    fn next_keeps_to_the_limit() {
+        let lines = [
+            testing::prompt("m1", 1),
+            testing::last_reply("m2", 1),
+            testing::prompt("m3", 1),
+            testing::last_reply("m4", 1),
+            testing::prompt("m5", 1),
+        ];
+        let session = Session::new(&[&lines]);
+        let history = session.history();
+
+        for (cursor, last, is_backfill) in [(Some("m2"), "m3", true), (None, "m5", false)] {
+            let cursor = cursor.map(MessageId::of);
+            let window = next(Permit::new(&history, None), cursor.as_ref(), 1).unwrap();
+
+            assert_eq!(window.turns.stamps.len(), 1);
+            assert_eq!(window.turns.cursor, Some(MessageId::of(last)));
+            assert_eq!(window.is_backfill(), is_backfill);
+        }
+    }
+
+    #[test]
+    fn next_fails_if_a_transcript_after_the_cursor_changed() {
+        let first = [testing::prompt("m1", 1), testing::prompt("m2", 1)];
+        let session = Session::new(&[&first, &[testing::prompt("m3", 1)]]);
+        let history = session.history();
+
+        testing::write(session.indexes[0].path().unwrap(), "{}\n");
+
+        let cursor = MessageId::of("m1");
+
+        assert!(next(Permit::new(&history, None), Some(&cursor), 1000).is_err());
     }
 }
