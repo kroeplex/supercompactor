@@ -287,6 +287,32 @@ mod tests {
     }
 
     #[test]
+    fn call_cant_be_made_again_if_nobody_knows_how_it_ended() {
+        let tree = tempfile::tempdir().unwrap();
+        let started = tree.path().join("started");
+        let script = format!("echo $$ > {}; sleep 0.2; exit 77", started.display());
+        let template = Template {
+            program: "sh".to_owned(),
+            arguments: vec!["-c".to_owned(), script],
+        };
+
+        // This takes the exit status before `call` can.
+        let steal = || {
+            let pid = std::fs::read_to_string(&started).unwrap_or_default();
+
+            if let Some(pid) = pid.strip_suffix('\n') {
+                let pid = rustix::process::Pid::from_raw(pid.parse().unwrap());
+                let _ = rustix::process::waitpid(pid, rustix::process::WaitOptions::empty());
+            }
+
+            false
+        };
+        let lost = call(&template, String::new(), Duration::from_secs(60), steal);
+
+        assert!(matches!(lost, Err(CallError::Failed(_))), "{lost:?}");
+    }
+
+    #[test]
     fn files_are_only_for_the_user_to_change() {
         use std::os::unix::fs::PermissionsExt as _;
 

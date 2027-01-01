@@ -17,6 +17,7 @@ use supercompactor::claude::CallError;
 use supercompactor::claude::Options;
 use supercompactor::drive::call;
 use supercompactor::environment::Environment;
+use supercompactor::process::RunError;
 
 use crate::output;
 
@@ -75,7 +76,10 @@ pub fn run(arguments: &CallArguments, environment: &Environment) -> anyhow::Resu
         Ok(answer) => output::finish(format!("{answer}\n").as_bytes()),
         Err(error) => {
             let status = match error {
-                CallError::Passing(_) => ExitCode::from(call::PASSING),
+                // Claude Code can be gone for a moment, as during an update.
+                CallError::Passing(_) | CallError::Run(RunError::Unstarted(_)) => {
+                    ExitCode::from(call::PASSING)
+                }
                 CallError::Stopped => ExitCode::from(call::STOPPED),
                 _ => ExitCode::FAILURE,
             };

@@ -258,9 +258,11 @@ mod tests {
 
         let live = build(&records, &[], false);
         let (_, listed) = live.split_once("# Re-assert\n\n").unwrap();
+
         assert!(listed.contains("\n\n- `review` (needs_user)\n\n# Transcript"));
 
         let backfill = build(&records, &[], true);
+
         assert!(!backfill.contains("# Re-assert"));
         assert!(backfill.contains("\n\nBackfill: "));
         assert!(!build(&records[2..], &[], false).contains("# Re-assert"));
