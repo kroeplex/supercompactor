@@ -825,9 +825,15 @@ def test_main__claude_code_drive(
 ) -> None:
     run('init', str(store_dir))
     drive = mocker.patch.object(_drive, 'drive', autospec=True)
-    run('claude-code', 'drive', '--store', str(store_dir), '--states', str(tmp_path))
+    command = ('claude-code', 'drive', '--store', str(store_dir))
+    run(*command, '--states', str(tmp_path))
     (options,), _ = drive.call_args
     assert options.states == tmp_path.resolve()
+    assert (options.backoff_seconds, options.max_backoff_seconds) == (30, 3600)
+    delays = ('--retry-after', '1s', '--retry-at-most', '5m')
+    run(*command, '--states', str(tmp_path), *delays)
+    (options,), _ = drive.call_args
+    assert (options.backoff_seconds, options.max_backoff_seconds) == (1, 300)
 
 
 def test_main__claude_code_stops(run: Run, tmp_path: Path) -> None:

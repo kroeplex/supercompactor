@@ -236,6 +236,21 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
         metavar='DURATION',
         help='how often to rescan the states for subjects, such as 1m (the' ' default)',
     )
+    parser.add_argument(
+        '--retry-after',
+        type=_parse_duration,
+        default=timedelta(seconds=_drive.Options.backoff_seconds),
+        metavar='DURATION',
+        help='how long to wait after a failure before the first retry, doubling'
+        ' with each one after, such as 30s (the default)',
+    )
+    parser.add_argument(
+        '--retry-at-most',
+        type=_parse_duration,
+        default=timedelta(seconds=_drive.Options.max_backoff_seconds),
+        metavar='DURATION',
+        help='the longest to wait before a retry, such as 1h (the default)',
+    )
     _add_botwatch_argument(parser)
     _add_session_dir_arguments(parser)
 
