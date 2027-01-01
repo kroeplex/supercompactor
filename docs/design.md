@@ -120,9 +120,11 @@ this one. A cursor is opaque to readers.
   they were written, each branch keeping its own order, with ties going to the
   branch first by name. A record on several branches, as when one began as a
   copy of another, is kept as many times as one branch has it. One
-  `git cat-file --batch` reads a subject's log on every branch.
-- **Commits** skip hooks and signing, since nobody is there to answer a prompt,
-  and logs are added even if an excludes pattern matches them.
+  `git cat-file --batch` reads a subject's log on every branch. A branch whose
+  ref is broken is an error, though git only warns as it leaves it out.
+- **Commits** skip signing, and every git command skips hooks, since nobody is
+  there to answer a prompt. Logs are added even if an excludes pattern matches
+  them.
 
 ## Snapshots
 
@@ -156,7 +158,14 @@ are listed last, apart, with their type, since they may be stale.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
-  exist, then its `cliSessionId`.
+  exist, then its `cliSessionId`. One that isn't found, when a directory it could
+  be in can't be read, is an error, and so is a `subagents` directory that can't
+  be read: either could hide a stopped reply. A link to a file or a directory that
+  isn't there counts as one that can't be read, since it could be on a disk that's
+  gone for now. When a transcript is found, a directory that can't be read is
+  ignored, though it could have a newer copy, so that it doesn't stop every
+  session. What needs only the current one, as `transcript` without `--all` does,
+  doesn't look for the others.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
   one up to the rewind point and lists it among the earlier ones. A message
   after the last one a later transcript copies was undone, and `turns`,
@@ -224,13 +233,20 @@ are listed last, apart, with their type, since they may be stale.
   records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
-  before the switch-on holds nothing until a person decides. Each hold runs
-  from an hour before the first stop that started it until the clear that
-  ends it. A record read from one of the session's transcripts and written
-  during a hold stays out of view for good: out of `snapshot` and drive's
-  prompts, even after the clear. The session's transcripts are its files on
-  this machine, its flag's stops' transcripts, and those its records name as
-  read from it. While a flag holds its session, `claude-code turns` prints only
+  before the switch-on holds nothing until a person decides. A `contaminated`
+  record that can't be read, such as one from a newer version, stands, and holds
+  its session until a person clears it. One that doesn't name its session makes
+  the subject's records unreadable, as a line that isn't JSON does. To repair
+  that, commit the log without the line or the record that the error names:
+  `read --since` that commit works, while a read from before it still fails. Two
+  records list the same stop when its message is the same or, if a message can't
+  be read, its time and transcript. Each hold runs from an hour before its first
+  stop, or from 1970 if a stop's time can't be read, until the clear that ends
+  it. A record read from one of the session's transcripts and written during a
+  hold stays out of view for good: out of `snapshot` and drive's prompts, even
+  after the clear. The session's transcripts are those that its record on this
+  machine names, even ones whose files can't be found, its flag's stops'
+  transcripts, and those its records name as read from it. While a flag holds its session, `claude-code turns` prints only
   when it was first stopped, and once it's cleared, nothing from before the
   clear. It reads the
   flag from the subject's records in the store (`--subject`, and `--store` or
@@ -274,7 +290,11 @@ without waiting and releasing it. For each:
   latest first, with its state, its session, the times of its first and last
   stop, how many there are, when it was written, whether it holds the session,
   its holds, its history of decisions, and the session's transcripts: a reader
-  leaves out a record read from one and written during a hold. The text output notes each that stands. Neither changes the state.
+  leaves out a record read from one and written during a hold. `unreadable` says
+  that a record of the flag can't be read, so it may say more than is shown. When
+  the subject's records can't all be read, the session in `session`, and each that
+  the readable ones name, is shown as held since 1970, whether holding is on or
+  not, and a note says why. The text output notes each that stands. Neither changes the state.
 - **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
   `summarizer`, as the adapter reads it, unless the subject is driven; none,
@@ -387,11 +407,11 @@ in a task of its own:
   stops the task until the process restarts.
 - **Failure:** a failed wake, or a wait that fails otherwise, writes the error
   and its time to `STATE/driver-error`, on one line, and retries after a delay
-  doubling from 30 seconds up to an hour. A wake that succeeds removes the
-  file. Every fifth failure in a row of the same window logs an error. A failed
-  call that's the account's also pauses every call not yet started, queued
-  ones included, by the same doubling, until a call succeeds; failures during
-  a pause don't lengthen it.
+  doubling from 30 seconds (`--retry-delay`) up to an hour (`--max-retry-delay`).
+  A wake that succeeds removes the file. Every fifth failure in a row of the
+  same window logs an error. A failed call that's the account's also pauses
+  every call not yet started, queued ones included, by the same doubling, until
+  a call succeeds; failures during a pause don't lengthen it.
 - **A call is retried only after a failure that's the account's,** which is
   temporary: Claude Code's own error for a login, quota, rate limit,
   overload, 502 or 503, or a connection that failed. A call the model's
@@ -514,7 +534,7 @@ batch, and nothing is appended.
 | `contamination hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing mark, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
-| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-contamination COMMAND] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
+| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--retry-delay DURATION] [--max-retry-delay DURATION] [--botwatch PATH] [--on-contamination COMMAND] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
 | `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's, and 77 for a call the model's safeguards stopped. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 

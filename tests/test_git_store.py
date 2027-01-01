@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import pytest
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -217,6 +218,43 @@ async def test_GitStore__despite_the_user_s_git_config(
         file.write('{"partial')
     await store.append([make_record(text='Two.')])
     assert [entry.record['text'] for entry in await store.read()] == ['One.', 'Two.']
+
+
+async def test_GitStore__runs_no_hook(
+    store_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither the user's hooks, in a directory or in git's config, nor the store's
+    own."""
+    hooks = tmp_path / 'hooks'
+    hooks.mkdir()
+    ran = tmp_path / 'ran'
+    settings = [f'[core]\n\thooksPath = {hooks}\n']
+    for event in (
+        'pre-commit',
+        'prepare-commit-msg',
+        'commit-msg',
+        'post-commit',
+        'post-index-change',
+        'reference-transaction',
+    ):
+        hook = hooks / event
+        hook.write_text(f'#!/bin/sh\necho {event} >> "{ran}"\nexit 1\n')
+        hook.chmod(0o755)
+        settings.append(
+            f'[hook "my-{event}"]\n\tevent = {event}\n\tcommand = "{hook}"\n'
+        )
+    config = tmp_path / 'gitconfig'
+    config.write_text(''.join(settings))
+
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user')])
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
+    shutil.copytree(hooks, store_dir / '.git' / 'hooks', dirs_exist_ok=True)
+    await store.append([make_record()])
+
+    assert not ran.exists()
+    assert len(await store.read()) == 2
 
 
 async def test_GitStore__append__refuses_a_log_without_a_final_newline(
@@ -620,6 +658,18 @@ async def _fetch_branch(store_dir: Path, other_dir: Path, branch: str) -> None:
         str(other_dir),
         f'refs/heads/{branch}:refs/heads/{branch}',
     )
+
+
+async def test_GitStore__records__a_broken_branch(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    _git(store_dir, 'branch', 'other')
+    (store_dir / '.git' / 'refs' / 'heads' / 'other').write_text('')
+    with pytest.raises(StoreError, match='refs/heads/other'):
+        await store.records('alpha')
+    with pytest.raises(StoreError, match='refs/heads/other'):
+        await store.subjects()
+    assert await store.append([make_record()])
 
 
 async def test_GitStore__init__writes_the_branch_named(tmp_path: Path) -> None:

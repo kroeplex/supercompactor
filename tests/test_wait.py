@@ -13,6 +13,7 @@ from tests._botwatch import wake
 from tests._claude_code import prompt
 from tests._claude_code import queued
 from tests._claude_code import reply
+from tests._claude_code import unreadable
 from tests._claude_code import write_history
 from tests._claude_code import write_session
 from tests._claude_code import write_transcript
@@ -110,6 +111,21 @@ async def test_wait__ends_on_a_stale_config(
         _wait.STALE_STATUS, b'', _get_transcript(options, 'b')
     )
     assert not botwatch.commands
+
+
+async def test_wait__ends_on_a_stale_config_though_an_earlier_transcript_is_gone(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    """It could be in the directory that can't be read, which doesn't matter here."""
+    options = _make_options(tmp_path, [*READ])
+    assert options.projects_dir is not None
+    _write_config(options.state, _get_transcript(options, 'a'))
+    directory = options.projects_dir / 'elsewhere'
+    directory.mkdir()
+    patch_botwatch(mocker)
+    with unreadable(directory):
+        run = await _wait.wait(options)
+    assert run == _wait.Run(_wait.STALE_STATUS, b'', _get_transcript(options, 'b'))
 
 
 async def test_wait__resolves_the_watched_transcript(

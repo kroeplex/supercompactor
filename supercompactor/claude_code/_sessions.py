@@ -15,12 +15,13 @@ import pydantic
 import pydantic.alias_generators
 import re
 import sys
+from . import _turns
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
 _ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]+$')
-"""A session or transcript ID, which is also used in a glob, so no wildcards."""
+"""A session or transcript ID, which is also used in a path and a glob."""
 
 
 def check_id(value: str) -> str:
@@ -98,7 +99,8 @@ def _pick_latest(paths: Sequence[Path]) -> Path:
 def _read_record(path: Path) -> SessionRecord | None:
     """A session record, or None if it can't be read as one."""
     try:
-        record = SessionRecord.model_validate_json(path.read_bytes())
+        text = path.read_text(encoding='utf-8', errors='replace')
+        record = SessionRecord.model_validate(_turns.parse_line(text))
     except OSError, pydantic.ValidationError:
         record = None
     return record
@@ -126,17 +128,87 @@ def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRe
     return max(records, key=lambda record: record.last_activity_at or 0)
 
 
+def _check_link(path: str | Path) -> None:
+    """Check that a path isn't a link to what isn't there, such as a directory on a
+    disk that's gone.
+
+    Raises:
+        OSError: It is.
+    """
+    if os.path.islink(path):
+        os.stat(path)
+
+
+def list_names(directory: Path) -> list[str]:
+    """What a directory holds, in no order: nothing if there's no such directory.
+    Unlike a glob, which takes a directory it can't read for an empty one.
+
+    Raises:
+        OSError: It can't be read, or it or the one it's in is a link to one that
+            isn't there.
+    """
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError, NotADirectoryError:
+        _check_link(directory)
+        _check_link(directory.parent)
+        names = []
+    return names
+
+
+def _exists(path: str) -> bool:
+    """Whether there's a file, or a link, even one to a file that can't be reached.
+
+    Raises:
+        OSError: That can't be told.
+    """
+    try:
+        os.lstat(path)
+        exists = True
+    except FileNotFoundError, NotADirectoryError:
+        exists = False
+    return exists
+
+
 def find_transcript(cli_session_id: str, projects_dir: Path | None = None) -> Path:
-    """A transcript's path, from its ID.
+    """A transcript's path, from its ID. A directory that can't be read is ignored if
+    another has it.
 
     Raises:
         LookupError: No transcript has that ID.
+        OSError: None was found, but it could be in a directory that can't be read.
     """
-    pattern = f'*/{check_id(cli_session_id)}.jsonl'
-    paths = list((projects_dir or find_projects_dir()).glob(pattern))
+    name = f'{check_id(cli_session_id)}.jsonl'
+    root = projects_dir or find_projects_dir()
+    paths: list[Path] = []
+    errors: list[OSError] = []
+    directories = [f'{root}/{directory}' for directory in list_names(root)]
+    for directory in directories:
+        path = f'{directory}/{name}'
+        try:
+            paths += [Path(path)] if _exists(path) else []
+        except OSError as error:
+            errors.append(error)
     if not paths:
-        raise LookupError(f'no transcript {cli_session_id}')
+        for directory in directories:
+            _check_link(directory)
+        raise errors[0] if errors else LookupError(f'no transcript {cli_session_id}')
     return _pick_latest(paths)
+
+
+def find_current_transcript(
+    session: SessionRecord,
+    projects_dir: Path | None = None,
+) -> Path:
+    """The transcript that a session is writing.
+
+    Raises:
+        LookupError: It has none.
+        OSError: It could be in a directory that can't be read.
+    """
+    if session.cli_session_id is None:
+        raise LookupError(f'session {session.session_id} has no transcript yet')
+    return find_transcript(session.cli_session_id, projects_dir)
 
 
 def list_transcripts(
@@ -147,11 +219,11 @@ def list_transcripts(
 
     Raises:
         LookupError: The session has no current transcript.
+        OSError: One of them could be in a directory that can't be read.
     """
-    if session.cli_session_id is None:
-        raise LookupError(f'session {session.session_id} has no transcript yet')
+    current = find_current_transcript(session, projects_dir)
     prior = []
     for cli_session_id in session.prior_cli_session_ids or ():
         with contextlib.suppress(LookupError):
             prior.append(find_transcript(cli_session_id, projects_dir))
-    return [*prior, find_transcript(session.cli_session_id, projects_dir)]
+    return [*prior, current]

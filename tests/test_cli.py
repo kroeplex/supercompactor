@@ -6,6 +6,7 @@ import pytest_mock
 import subprocess
 import sys
 from collections.abc import Callable
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
@@ -529,14 +530,7 @@ _LEGACY_FLAG = {
 def test_main__flag_clear__clears_a_mark_stored_as_flagged(
     run: Run, store_dir: Path
 ) -> None:
-    asyncio.run(GitStore.init(store_dir))
-    (store_dir / 'alpha').mkdir()
-    (store_dir / 'alpha' / 'log.jsonl').write_text(f'{json.dumps(_LEGACY_FLAG)}\n')
-    for args in (
-        ('add', '-f', 'alpha'),
-        ('-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'),
-    ):
-        subprocess.run(['git', '-C', str(store_dir), *args], check=True)
+    _commit_log(store_dir, _LEGACY_FLAG)
     run(
         'flag',
         'clear',
@@ -585,6 +579,68 @@ def test_main__contamination_list(run: Run, store_dir: Path) -> None:
         ],
     }
     assert [entry['state'] for entry in mark['history']] == ['contaminated']
+
+
+def _commit_log(store_dir: Path, *records: Mapping[str, object]) -> None:
+    """Commit ``records`` as ``alpha``'s log, as another program would."""
+    asyncio.run(GitStore.init(store_dir))
+    (store_dir / 'alpha').mkdir()
+    (store_dir / 'alpha' / 'log.jsonl').write_text(
+        ''.join(f'{json.dumps(record)}\n' for record in records)
+    )
+    for args in (
+        ('add', '-f', 'alpha'),
+        ('-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'),
+    ):
+        subprocess.run(['git', '-C', str(store_dir), *args], check=True)
+
+
+def test_main__contamination_list__shows_an_unreadable_mark_as_held(
+    run: Run, store_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T00:00:00Z')
+    _commit_log(store_dir, {**_LEGACY_FLAG, 'state': 'quarantined'})
+    listing = ('contamination', 'list', '--store', str(store_dir), '--json')
+    (mark,) = json.loads(run(*listing))
+    assert (mark['session'], mark['held'], mark['unreadable']) == (
+        'local_1',
+        True,
+        True,
+    )
+    assert ': contaminated, held, can\'t be read, 1 stopped' in run(*listing[:-1])
+    command = ('contamination', 'clear', '--store', str(store_dir))
+    run(*command, '--subject', 'alpha', '--session', 'local_1', '--by', 'portal')
+    (mark,) = json.loads(run(*listing))
+    assert (mark['state'], mark['held'], mark['unreadable']) == (
+        'cleared',
+        False,
+        False,
+    )
+
+
+@pytest.mark.parametrize('field', ['message', 'time', 'transcript', 'note'])
+def test_main__contamination_clear__with_half_a_character(
+    run: Run, store_dir: Path, field: str
+) -> None:
+    stop = {'message': 'r1', 'time': '2026-12-01T12:01:00Z', 'transcript': 'a'}
+    _commit_log(store_dir, {**_LEGACY_FLAG, 'refusals': [{**stop, field: 'x\ud83d'}]})
+    command = ('contamination', 'clear', '--store', str(store_dir))
+    run(*command, '--subject', 'alpha', '--session', 'local_1', '--by', 'portal')
+    (mark,) = json.loads(
+        run('contamination', 'list', '--store', str(store_dir), '--json')
+    )
+    assert mark['state'] == 'cleared'
+    assert mark['evidence'][0][field] == 'x\ufffd'
+
+
+def test_main__contamination_list__fails_on_a_mark_without_a_session(
+    run: Run, store_dir: Path
+) -> None:
+    flag = {key: value for key, value in _LEGACY_FLAG.items() if key != 'session'}
+    _commit_log(store_dir, flag)
+    with pytest.raises(SystemExit) as excinfo:
+        run('contamination', 'list', '--store', str(store_dir), '--json')
+    assert excinfo.value.code == 1
 
 
 @pytest.mark.parametrize(
@@ -769,9 +825,19 @@ def test_main__claude_code_drive(
 ) -> None:
     run('init', str(store_dir))
     drive = mocker.patch.object(_drive, 'drive', autospec=True)
-    run('claude-code', 'drive', '--store', str(store_dir), '--states', str(tmp_path))
+    command = ('claude-code', 'drive', '--store', str(store_dir))
+    run(*command, '--states', str(tmp_path))
     (options,), _ = drive.call_args
     assert options.states == tmp_path.resolve()
+    assert (options.backoff_seconds, options.max_backoff_seconds) == (30, 3600)
+    delays = ('--retry-delay', '1s', '--max-retry-delay', '5m')
+    run(*command, '--states', str(tmp_path), *delays)
+    (options,), _ = drive.call_args
+    assert (options.backoff_seconds, options.max_backoff_seconds) == (1, 300)
+    # Without a wait, drive would call as fast as it can while the account fails.
+    for option in ('--retry-delay', '--max-retry-delay'):
+        with pytest.raises(SystemExit):
+            run(*command, '--states', str(tmp_path), option, '0s')
 
 
 def test_main__claude_code_stops(run: Run, tmp_path: Path) -> None:

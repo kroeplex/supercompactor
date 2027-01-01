@@ -194,6 +194,30 @@ async def test_Driver__wake__runs_the_on_contamination_command_with_the_reason(
     }
 
 
+@pytest.mark.parametrize('message', ['r1', 'unknown'])
+async def test_report__only_a_new_stop(tmp_path: Path, message: str) -> None:
+    """A mark that changes without one, as after a rewind, runs no command."""
+    out = tmp_path / 'ran'
+    hooks = _flagging.Hooks(
+        on_contamination=(sys.executable, '-c', f'open({str(out)!r}, "a").write("x")')
+    )
+    time = at(4) if message == 'r1' else 'unknown'
+    stop = _record.Evidence(message=message, time=time, transcript='b')
+    other = stop.model_copy(update={'message': 'r2'})
+    marks = [
+        _flagging.make_record('alpha', 'local_1', 'contaminated', [stop], 'team'),
+        _flagging.make_record('alpha', 'local_1', 'looks_clean', [stop], 'team'),
+        _flagging.make_record(
+            'alpha', 'local_1', 'contaminated', [stop, other], 'team'
+        ),
+    ]
+    runs = []
+    for index, mark in enumerate(marks):
+        await _flagging.report(mark, marks[:index], None, hooks)
+        runs.append(out.read_text())
+    assert runs == ['x', 'x', 'xx']
+
+
 async def test_Driver__wake__runs_the_on_flag_command_on_a_stop_while_holding_is_off(
     tmp_path: Path,
 ) -> None:

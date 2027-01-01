@@ -24,7 +24,8 @@ or the transcripts to tell are missing; and ``ok``.
 
 A subject's flags are each session's latest ``contaminated`` record, which ``drive``
 writes when a reply the model's safeguards stopped is in the session, and a
-person ends with ``flag clear``.
+person ends with ``flag clear``. When its records can't be read, neither can
+its flags, so its session is shown as held.
 
 Apart from its state, a subject's latest turn can leave a task-list step in
 progress, with what it waits on to wake it: a step left in progress with
@@ -36,6 +37,7 @@ A driven subject has no session to roll.
 """
 
 import asyncio
+import dataclasses
 import os
 import socket
 from . import _drive
@@ -95,6 +97,10 @@ class Flag:
 
     held: bool
     """Whether the flag holds the session: see :mod:`supercompactor._flagging`."""
+
+    unreadable: bool
+    """Whether one of its records since its last clear can't be read, so it may
+    say more than this."""
 
     transcripts: tuple[str, ...]
     """The session's transcripts' IDs: a record read from one and written
@@ -193,7 +199,6 @@ def _to_flag(
     record: _record.Record,
     enforce_from: datetime | None,
     sessions_dir: Path | None,
-    projects_dir: Path | None,
 ) -> Flag:
     times = _flagging.sort_stop_times(record.evidence)
     history = _flagging.read_history(raw_records, record.session or '')
@@ -204,14 +209,15 @@ def _to_flag(
         evidence=record.evidence,
         first=times[0] if times else None,
         last=times[-1] if times else None,
-        count=len(times),
+        count=len(record.evidence),
         since=record.time,
         held=_flagging.is_held(history, enforce_from),
+        unreadable=_flagging.has_unreadable(history),
         holds=tuple(_flagging.find_holds(history, enforce_from)),
         history=tuple(history),
         transcripts=tuple(
             _flagging.list_transcript_ids(
-                record.session or '', raw_records, sessions_dir, projects_dir
+                record.session or '', raw_records, sessions_dir
             )
         ),
     )
@@ -220,29 +226,98 @@ def _to_flag(
 def read_flags(
     raw_records: Sequence[dict[str, object]],
     sessions_dir: Path | None = None,
-    projects_dir: Path | None = None,
 ) -> tuple[Flag, ...]:
     """A subject's flags, latest first, from its records, with the transcripts
     of its sessions on this machine."""
     enforce_from = _flagging.find_enforce_from(raw_records)
     return tuple(
-        _to_flag(raw_records, record, enforce_from, sessions_dir, projects_dir)
+        _to_flag(raw_records, record, enforce_from, sessions_dir)
         for record in _flagging.list_flags(raw_records)
     )
 
 
+_HOLD_ALL = _flagging.Hold(_flagging.UNKNOWN_TIME, None)
+"""A hold over everything a session did."""
+
+
+def _hold_legible(flag: Flag) -> Flag:
+    """A flag as it's shown when another of the subject's records can't be read,
+    which may be a later one on the same session."""
+    standing = flag.state in _record.STANDING_STATES
+    return dataclasses.replace(
+        flag,
+        state=flag.state if standing else 'contaminated',
+        held=True,
+        unreadable=True,
+        holds=(_HOLD_ALL,),
+    )
+
+
+def _hold_all(
+    legible: Sequence[dict[str, object]], session: str | None, options: Options
+) -> tuple[Flag, ...]:
+    """The flags shown for a subject whose records can't all be read: any of its
+    sessions may have one, so ``session``, its current one, and each that its
+    ``legible`` records name are held, from before everything they did."""
+    named = _flagging.leave_out_nameless(legible)
+    flags = tuple(map(_hold_legible, read_flags(named, options.sessions_dir)))
+    sessions = _flagging.list_sessions(named) | ({session} if session else set())
+    return (
+        *flags,
+        *(
+            Flag(
+                state='contaminated',
+                session=other,
+                reason=_record.REFUSAL,
+                evidence=(),
+                first=None,
+                last=None,
+                count=0,
+                since=_flagging.UNKNOWN_TIME,
+                held=True,
+                unreadable=True,
+                transcripts=tuple(
+                    _flagging.list_transcript_ids(other, named, options.sessions_dir)
+                ),
+                holds=(_HOLD_ALL,),
+                history=(),
+            )
+            for other in sorted(sessions - {flag.session for flag in flags})
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _Records:
+    """What status tells from a subject's records."""
+
+    last: datetime | None
+    """When the summarizer last wrote one."""
+
+    flags: tuple[Flag, ...]
+    notes: list[str]
+    """What can't be read."""
+
+
 async def _read_records(
-    store: _git_store.GitStore, subject: str, options: Options
-) -> tuple[datetime | None, tuple[Flag, ...]]:
-    """When the summarizer last wrote a record, and the subject's flags."""
+    store: _git_store.GitStore, subject: str, session: str | None, options: Options
+) -> _Records:
+    """What the subject's records tell."""
     try:
         raw = await store.records(subject)
-    except _store.StoreError:
-        raw = []
+        flags = read_flags(raw, options.sessions_dir)
+        notes = [
+            f'a flag on {flag.session} can\'t be read'
+            for flag in flags
+            if flag.unreadable
+        ]
+    except _store.StoreError as error:
+        raw = await store.read_legible(subject)
+        flags = _hold_all(raw, session, options)
+        notes = [f'records can\'t be read: {error}']
     stored = (_record.parse_stored(record) for record in raw)
     times = [record.time for record in stored if record is not None]
-    flags = read_flags(raw, options.sessions_dir, options.projects_dir)
-    return max(times, default=None), flags
+    return _Records(max(times, default=None), flags, notes)
 
 
 def _describe_times(cursor: str | None, times: claude_code.Times) -> list[str]:
@@ -314,8 +389,8 @@ def _read_context(summarizer: str, options: Options) -> tuple[int | None, list[s
     """The summarizer's context, or None; and notes on it."""
     try:
         session = claude_code.find_session(summarizer, options.sessions_dir)
-        transcripts = claude_code.list_transcripts(session, options.projects_dir)
-        context = claude_code.read_context(transcripts)
+        transcript = claude_code.find_current_transcript(session, options.projects_dir)
+        context = claude_code.read_context([transcript])
         notes = [] if context is not None else ['context unknown: no request yet']
     except (LookupError, ValueError, OSError) as error:
         context, notes = None, [f'context unknown: {error}']
@@ -407,7 +482,7 @@ async def check_subject(
     summarizer = _wait.read_value(state_dir / 'summarizer')
     cursor = _wait.read_value(state_dir / 'cursor')
     watch = _check_watch(state_dir) if has_state else _Watch(None)
-    records = await _read_records(store, subject, options)
+    records = await _read_records(store, subject, session, options)
     times, work, notes = _read_session(session, cursor, has_state, options)
     context, context_notes = (
         _read_context(summarizer, options)
@@ -423,15 +498,15 @@ async def check_subject(
         last_turn_end=times.last_turn_end if times else None,
         cursor_at=times.message if times else None,
         oldest_unread=times.oldest_unread if times else None,
-        last_record=records[0],
+        last_record=records.last,
         context=context,
         roll=context is not None and context >= options.roll_at,
-        note='; '.join([*notes, *context_notes]) or None,
+        note='; '.join([*notes, *context_notes, *records.notes]) or None,
         driven=watch.driven,
         error=watch.error,
         open_step=work.step,
         waits_on=work.waits_on,
-        flags=records[1],
+        flags=records.flags,
     )
 
 
@@ -471,9 +546,9 @@ def _format_time(time: datetime | None) -> str | None:
 
 def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
     """A mark as `contamination list --json` shows it, with its reason, the
-    reason's label and the evidence; or, ``legacy``, as `status --json` and `flag
-    list --json` show it, by the names from before reasons: no reason, label or
-    evidence, and ``flagged`` for the ``contaminated`` state."""
+    reason's label, the evidence, and whether it can't be read; or, ``legacy``, as
+    `flag list --json` shows it, by the names from before reasons: none of those,
+    and ``flagged`` for the ``contaminated`` state."""
 
     def name_state(state: str | None) -> str | None:
         return _record.name_legacy_state(state) if legacy else state
@@ -485,6 +560,7 @@ def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
             'reason': flag.reason,
             'label': _flagging.name_reason(flag.reason),
             'evidence': [evidence.model_dump() for evidence in flag.evidence],
+            'unreadable': flag.unreadable,
         }
     )
     return {
@@ -512,12 +588,29 @@ def mark_to_json(flag: Flag, *, legacy: bool) -> dict[str, object]:
     }
 
 
+def describe_mark(flag: Flag, *, legacy: bool) -> str:
+    """Where a mark stands, in a few words, its state by the name from before
+    reasons if ``legacy``."""
+    state = _record.name_legacy_state(flag.state) if legacy else flag.state
+    notes = [
+        str(state),
+        *(['held'] if flag.held else []),
+        *(['can\'t be read'] if flag.unreadable else []),
+    ]
+    return ', '.join(notes)
+
+
+def describe_stops(flag: Flag) -> str:
+    """How many stops a mark lists, and when the first was, if it says."""
+    first = f', the first at {flag.first}' if flag.first is not None else ''
+    return f'{flag.count} stopped{first}'
+
+
 def _describe_flags(status: SubjectStatus) -> list[str]:
     """A note on each flag that stands."""
     return [
-        f'flagged ({_record.name_legacy_state(flag.state)}'
-        f'{', held' if flag.held else ''}): session'
-        f' {flag.session}, {flag.count} stopped, the first at {flag.first}'
+        f'flagged ({describe_mark(flag, legacy=True)}): session {flag.session},'
+        f' {describe_stops(flag)}'
         for flag in status.flags
         if flag.state in _record.STANDING_STATES
     ]
@@ -542,7 +635,10 @@ def to_json(statuses: Sequence[SubjectStatus]) -> list[dict[str, object]]:
             'error': status.error,
             'open_step': status.open_step,
             'waits_on': list(status.waits_on),
-            'flags': [mark_to_json(flag, legacy=True) for flag in status.flags],
+            'flags': [
+                {**mark_to_json(flag, legacy=True), 'unreadable': flag.unreadable}
+                for flag in status.flags
+            ],
         }
         for status in statuses
     ]

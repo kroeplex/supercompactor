@@ -92,18 +92,22 @@ async def _list_flags(args: argparse.Namespace) -> None:
     those of the reason from before reasons, as they were shown then."""
     store = _get_store(args)
     listed = [
-        {'subject': subject, **_status.mark_to_json(flag, legacy=args.legacy)}
+        (subject, flag)
         for subject in args.subject or await store.subjects()
         for flag in _status.read_flags(await store.records(subject))
         if not args.legacy or flag.reason == _record.REFUSAL
     ]
     if args.json:
-        print(json.dumps(listed, indent=2))
-    for flag in [] if args.json else listed:
+        marks = [
+            {'subject': subject, **_status.mark_to_json(flag, legacy=args.legacy)}
+            for subject, flag in listed
+        ]
+        print(json.dumps(marks, indent=2))
+    for subject, flag in [] if args.json else listed:
         print(
-            f'{flag['subject']}: {flag['session']}: {flag['state']}'
-            f'{', held' if flag['held'] else ''}, {flag['count']} stopped,'
-            f' the first at {flag['first']}'
+            f'{subject}: {flag.session}:'
+            f' {_status.describe_mark(flag, legacy=args.legacy)},'
+            f' {_status.describe_stops(flag)}'
         )
 
 
@@ -244,8 +248,12 @@ async def _status_command(args: argparse.Namespace) -> None:
 
 async def _transcript(args: argparse.Namespace) -> None:
     session = claude_code.find_session(args.session_id, args.sessions_dir)
-    paths = claude_code.list_transcripts(session, args.projects_dir)
-    for path in paths if args.all else paths[-1:]:
+    paths = (
+        claude_code.list_transcripts(session, args.projects_dir)
+        if args.all
+        else [claude_code.find_current_transcript(session, args.projects_dir)]
+    )
+    for path in paths:
         print(path)
 
 
@@ -366,6 +374,8 @@ async def _drive_command(args: argparse.Namespace) -> None:
         concurrency=args.concurrency,
         call_timeout=args.call_timeout.total_seconds(),
         rescan_seconds=args.rescan.total_seconds(),
+        backoff_seconds=args.retry_delay.total_seconds(),
+        max_backoff_seconds=args.max_retry_delay.total_seconds(),
         botwatch=args.botwatch,
         hooks=_to_hooks(args),
         sessions_dir=args.sessions_dir,
