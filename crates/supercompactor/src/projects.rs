@@ -1,6 +1,6 @@
 //! Where Claude Code keeps transcripts: `<transcript ID>.jsonl`, in a directory for each
-//! project, and those of its subagents in `<transcript ID>/subagents` beside it. Neither is a
-//! documented contract.
+//! project, and those of its subagents in `<transcript ID>/subagents` beside it, where a
+//! workflow's have a directory of their own. None of it is a documented contract.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -61,19 +61,30 @@ impl Projects {
     }
 }
 
-/// The transcripts of a transcript's subagents, by name. One of them that's gone by the time
+/// The transcripts in a directory and in those below it, by path.
+fn transcripts_below(directory: &Path, known: &Path) -> Result<Vec<PathBuf>, Unreadable> {
+    let mut transcripts = Vec::new();
+
+    for name in files::names(directory, known)? {
+        let path = directory.join(&name);
+
+        if name.as_encoded_bytes().ends_with(b".jsonl") {
+            transcripts.push(path);
+        } else {
+            // A file has nothing below it.
+            transcripts.extend(transcripts_below(&path, directory)?);
+        }
+    }
+
+    Ok(transcripts)
+}
+
+/// The transcripts of a transcript's subagents, by path. One of them that's gone by the time
 /// it's read may have been moved, so what it held isn't known.
 pub fn subagent_transcripts(transcript: &Path) -> Result<Vec<PathBuf>, Unreadable> {
     let project = transcript.parent().unwrap_or(Path::new(""));
-    let directory = transcript.with_extension("").join("subagents");
 
-    let transcripts = files::names(&directory, project)?
-        .into_iter()
-        .filter(|name| name.as_encoded_bytes().ends_with(b".jsonl"))
-        .map(|name| directory.join(name))
-        .collect();
-
-    Ok(transcripts)
+    transcripts_below(&transcript.with_extension("").join("subagents"), project)
 }
 
 #[cfg(test)]
@@ -225,14 +236,30 @@ mod tests {
         assert_eq!(subagent_transcripts(&transcript).unwrap(), [first, second]);
     }
 
+    #[test]
+    fn subagent_transcripts_take_in_a_workflows() {
+        let tree = tempfile::tempdir().unwrap();
+        let transcript = testing::write(&tree.path().join("a1.jsonl"), "");
+        let directory = tree.path().join("a1/subagents");
+
+        let own = testing::write(&directory.join("agent-a9.jsonl"), "");
+        let workflows = testing::write(&directory.join("workflows/wf_1/agent-b2.jsonl"), "");
+
+        assert_eq!(subagent_transcripts(&transcript).unwrap(), [own, workflows]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn subagent_transcripts_fail_if_they_cant_be_listed() {
         let tree = tempfile::tempdir().unwrap();
         let transcript = testing::write(&tree.path().join("a1.jsonl"), "");
-        let subagent = testing::write(&tree.path().join("a1/subagents/agent-a9.jsonl"), "");
+        let workflows = tree
+            .path()
+            .join("a1/subagents/workflows/wf_1/agent-a9.jsonl");
+        let subagent = testing::write(&workflows, "");
 
-        for directory in subagent.ancestors().skip(1).take(2) {
+        // Each directory from the workflow's up to the transcript's own.
+        for directory in subagent.ancestors().skip(1).take(4) {
             if let Some(_locked) = testing::Locked::new(directory) {
                 assert!(subagent_transcripts(&transcript).is_err());
             }
