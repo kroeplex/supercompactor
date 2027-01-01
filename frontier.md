@@ -37,7 +37,6 @@ is mostly to write to a store, and `drive`. From here to 1.0:
 - **The user guide** comes before the beta, so that people can move with it.
 - **A `view` command** that leaves out the redacted parts of a transcript, once its
   record type is in the Python.
-- **`scripts/release`** has to build the binaries, before the first alpha.
 
 ## Decisions
 
@@ -78,3 +77,5 @@ is mostly to write to a store, and `drive`. From here to 1.0:
   it tells whether all that came since is routine.
 - It tells the model what a window is about, with the subject's topics, makes the call by
   whatever command is given, and turns the answer into records.
+- `scripts/release` releases the Rust version from `v1`, and GitHub builds the binaries for macOS
+  and Linux.
