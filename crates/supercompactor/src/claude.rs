@@ -23,6 +23,7 @@ use crate::json::Object;
 use crate::json::Value;
 use crate::process;
 use crate::process::Ends;
+use crate::process::RunError;
 
 /// The variable that says where the calls' config directory is.
 const CONFIG: &str = "SUPERCOMPACTOR_CLAUDE_CONFIG_DIR";
@@ -90,6 +91,9 @@ pub enum CallError {
         doing: &'static str,
         source: io::Error,
     },
+
+    #[error("running claude")]
+    Run(#[from] RunError),
 }
 
 /// The line of a text that's an error that passes. What's around it may be the model's words.
@@ -266,7 +270,7 @@ fn command(
 }
 
 /// An empty directory for a call, which only the user can write to.
-fn directory() -> io::Result<tempfile::TempDir> {
+pub(crate) fn directory() -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("supercompactor-call-");
 
@@ -283,16 +287,16 @@ pub fn call(
     prompt: Vec<u8>,
     is_over: impl Fn() -> bool,
 ) -> Result<Json, CallError> {
-    let io = |doing| move |source| CallError::Io { doing, source };
-
-    let directory = directory().map_err(io("making a directory for the call"))?;
+    let directory = directory().map_err(|source| CallError::Io {
+        doing: "making a directory for the call",
+        source,
+    })?;
     let variables = std::env::vars_os().map(|(name, _)| name);
     let command = command(options, directory.path(), variables)?;
 
     // It stays in this process's group, and so ends with it if `drive` ends that.
-    let finished = process::run(command, prompt, Ends::Program, is_over)
-        .map_err(io("running claude"))?
-        .ok_or(CallError::Ended)?;
+    let finished =
+        process::run(command, prompt, Ends::Program, is_over)?.ok_or(CallError::Ended)?;
 
     let outcome = finished.outcome("claude");
 
@@ -338,7 +342,7 @@ mod tests {
             CallError::Failed(_) => "failed",
             CallError::Ended => "ended",
             CallError::Unreadable(_) => "unreadable",
-            CallError::Io { .. } => "io",
+            CallError::Io { .. } | CallError::Run(_) => "io",
         };
 
         let source = std::error::Error::source(error);

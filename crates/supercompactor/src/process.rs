@@ -176,6 +176,18 @@ pub fn tail(text: &str) -> String {
     text[start.map_or(0, |(start, _)| start)..].to_owned()
 }
 
+/// Why there's no telling what a program did.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// It never started, so it did nothing.
+    #[error("it can't be started")]
+    Unstarted(#[source] io::Error),
+
+    /// It ran, but how it ended isn't known.
+    #[error("there's no telling how it ended")]
+    Lost(#[source] io::Error),
+}
+
 /// What a program that ended left.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Finished {
@@ -207,7 +219,7 @@ pub fn run(
     input: Vec<u8>,
     ends: Ends,
     is_over: impl Fn() -> bool,
-) -> io::Result<Option<Finished>> {
+) -> Result<Option<Finished>, RunError> {
     #[cfg(unix)]
     if ends == Ends::Group {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -218,7 +230,7 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = start(&mut command)?;
+    let mut child = start(&mut command).map_err(RunError::Unstarted)?;
 
     let stdin = child.stdin.take();
     let (stdout, stdout_thread) = read(child.stdout.take());
@@ -234,7 +246,7 @@ pub fn run(
     let status = loop {
         let is_read = stdout_thread.is_finished() && stderr_thread.is_finished();
 
-        if let Some(status) = running.child.try_wait()? {
+        if let Some(status) = running.child.try_wait().map_err(RunError::Lost)? {
             let ended: &mut Instant = ended.get_or_insert_with(Instant::now);
 
             if is_read || ended.elapsed() >= REST {

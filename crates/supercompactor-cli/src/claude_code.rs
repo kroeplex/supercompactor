@@ -41,7 +41,8 @@ pub enum Command {
     /// It runs claude -p with no tools, the instructions as the system prompt and the schema for
     /// the output, under a config directory of its own. The prompt comes from stdin. It prints
     /// {"records": [...], "usage": {...}}. It exits with 75 if the account or the service failed,
-    /// such as for a rate limit, and with 77 if the model's safeguards stopped the call.
+    /// such as for a rate limit, or if Claude Code can't be started, and with 77 if the model's
+    /// safeguards stopped the call.
     Call(call::CallArguments),
 }
 

@@ -15,16 +15,11 @@ use signal_hook::consts::SIGTERM;
 use supercompactor::claude;
 use supercompactor::claude::CallError;
 use supercompactor::claude::Options;
+use supercompactor::drive::call;
 use supercompactor::environment::Environment;
+use supercompactor::process::RunError;
 
 use crate::output;
-
-/// The exit status if the account or the service failed, or a connection was dropped, so that
-/// the call can be tried again.
-const PASSING: u8 = 75;
-
-/// The exit status if the model's safeguards stopped the call, so that it mustn't be.
-const STOPPED: u8 = 77;
 
 #[derive(Args, Debug)]
 pub struct CallArguments {
@@ -81,8 +76,11 @@ pub fn run(arguments: &CallArguments, environment: &Environment) -> anyhow::Resu
         Ok(answer) => output::finish(format!("{answer}\n").as_bytes()),
         Err(error) => {
             let status = match error {
-                CallError::Passing(_) => ExitCode::from(PASSING),
-                CallError::Stopped => ExitCode::from(STOPPED),
+                // Claude Code can be gone for a moment, as during an update.
+                CallError::Passing(_) | CallError::Run(RunError::Unstarted(_)) => {
+                    ExitCode::from(call::PASSING)
+                }
+                CallError::Stopped => ExitCode::from(call::STOPPED),
                 _ => ExitCode::FAILURE,
             };
 

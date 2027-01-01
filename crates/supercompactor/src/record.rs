@@ -150,7 +150,7 @@ impl Type {
     }
 
     /// The fields that not every type has, and this one does.
-    fn fields(self) -> &'static [&'static str] {
+    pub(crate) fn fields(self) -> &'static [&'static str] {
         match self {
             Self::Summary => &["proposed_type"],
             Self::NeedsUser | Self::NeedsOrchestrator => &["action", "blocking", "refused"],
