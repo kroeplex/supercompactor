@@ -18,6 +18,7 @@ from tests import _differences
 from tests import _digesting_model
 from tests import compare
 from tests._claude_code import prompt
+from tests._claude_code import refusal
 from tests._claude_code import reply
 from tests._claude_code import write_history
 from tests._records import make_record
@@ -33,6 +34,9 @@ _STOPPED = '2026-12-01T12:00:00Z'
         ('{"a": 1, "b": [2]}', '{"b":[2],"a":1}', []),
         ('{"a": {"b": [1, 2]}}', '{"a": {"b": [1, 3]}}', ['$.a.b[1]']),
         ('{"a": 1}', '{"a": true}', ['$.a']),
+        ('{"a": 1}', '{"a": 1.0}', ['$.a']),
+        ('{"a": "\ufffd"}', '{"a": "\udcff"}', ['$.a']),
+        ('{"a": 1}\n{"b": 2}\n', '{"a": 1}\n{"b": 2}', ['the newline at the end']),
         ('{"a": 1}', '{"b": 1}', ['$.a is missing', '$.b is new']),
         ('[1, 2]', '[1]', ['$ has 1 items, not 2']),
         ('{"Ship it!": 1}', '{"Ship it!": 2}', ['$.[a key]']),
@@ -43,7 +47,8 @@ _STOPPED = '2026-12-01T12:00:00Z'
     ],
 )
 def test_find_differences(old: str, new: str, places: list[str]) -> None:
-    found = _differences.find_differences(old.encode(), new.encode())
+    before, after = (text.encode('utf-8', 'surrogateescape') for text in (old, new))
+    found = _differences.find_differences(before, after)
     assert sorted(difference.place for difference in found) == places
 
 
@@ -260,6 +265,72 @@ async def test_main__finds_a_wrong_decision(
     only = '--only=^contamination clear$'
     assert compare.main([_CURRENT, altered, *arguments, only]) == 1
     assert f'          {found}\n' in capsys.readouterr().out
+
+
+_HOLDS_NOTHING = (
+    'from supercompactor import _flagging\n'
+    '_flagging._find_earliest = lambda records, local: None'
+)
+
+
+def _alter_holding(history: str, enforce_from: str) -> str:
+    """The code to go by these in place of what says whether a session is held."""
+    return (
+        'from datetime import UTC\n'
+        'from datetime import datetime\n'
+        'from supercompactor import _flagging\n'
+        'is_held = _flagging.is_held\n'
+        '_flagging.is_held = lambda history, enforce_from: '
+        f'is_held({history}, {enforce_from})'
+    )
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        # A person's hold holds nothing.
+        (
+            'contamination hold',
+            _alter_holding(
+                '[x.model_copy(update={"by": None}) for x in history]',
+                'enforce_from',
+            ),
+            'the marks as the version that wrote them reads them: $[0].held',
+        ),
+        # Every stop holds its session, also from before holding was switched on.
+        (
+            'contamination hold',
+            _alter_holding(
+                'history',
+                'datetime(2000, 1, 1, tzinfo=UTC)',
+            ),
+            'the marks: $[0].held',
+        ),
+        ('flag list --json while holding', _HOLDS_NOTHING, 'stdout: $[0].held'),
+        ('claude-code turns while holding', _HOLDS_NOTHING, 'stdout: 11 lines, not 1'),
+        (
+            'claude-code drive while holding',
+            _HOLDS_NOTHING,
+            'the call\'s alpha/prompt 1: only one version has it',
+        ),
+    ],
+)
+@pytest.mark.timeout(120)
+async def test_main__finds_a_version_that_holds_the_wrong_sessions(
+    tmp_path: Path,
+    store_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    case: tuple[str, str, str],
+) -> None:
+    command, change, found = case
+    arguments = await _make_arguments(tmp_path, store_dir)
+    (transcript,) = (tmp_path / 'projects').rglob('b.jsonl')
+    with transcript.open('a', encoding='utf-8') as file:
+        file.write(f'{json.dumps(refusal('r1'))}\n')
+    altered = _make_altered(tmp_path, change)
+    only = f'--only=^{command}$'
+    assert compare.main([_CURRENT, altered, *arguments, only]) == 1
+    assert found in capsys.readouterr().out
 
 
 @pytest.mark.timeout(60)

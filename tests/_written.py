@@ -1,6 +1,7 @@
 """What a command did to a store, in words that two versions can be compared by."""
 
 import contextlib
+import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -71,7 +72,11 @@ def _list_asks(store: Path, commit: str) -> list[str]:
     ]
 
 
-def _describe_ref(store: Path, before: str | None, after: str | None) -> str:
+def _describe_ref(
+    store: Path,
+    before: str | None,
+    after: str | None,
+) -> str:
     if after is None:
         description = 'is gone'
     elif before is None:
@@ -94,6 +99,14 @@ def _list_locks(store: Path) -> list[str]:
         for path in directory.rglob('*.lock')
         if path.name != 'supercompactor.lock' and 'objects' not in path.parts
     )
+
+
+def _list_uncommitted(store: Path) -> list[str]:
+    lines = _copies.run_git(
+        store, 'status', '--porcelain', '--untracked-files=all', '--ignored'
+    ).splitlines()
+    # Whether an untracked file is ignored is up to the user's git config.
+    return [re.sub('^!!', '??', line) for line in lines]
 
 
 def describe_changes(store: Path, before: Mapping[str, str]) -> dict[str, str]:
@@ -127,9 +140,7 @@ def describe_changes(store: Path, before: Mapping[str, str]) -> dict[str, str]:
             f'{ref} {_describe_ref(store, before.get(ref), after.get(ref))}'
             for ref in sorted({*before, *after})
         ],
-        'files that differ from the last commit': _copies.run_git(
-            store, 'status', '--porcelain', '--untracked-files=all'
-        ).splitlines(),
+        'files that differ from the last commit': _list_uncommitted(store),
         'locks left': _list_locks(store),
     }
     return {name: '\n'.join(lines) for name, lines in parts.items()}

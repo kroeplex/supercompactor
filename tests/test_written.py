@@ -35,13 +35,17 @@ async def test_describe_changes__is_the_same_with_any_git_config(
     await store.append([make_record()])
     before = _written.read_refs(store_dir)
     await store.append([_ASK])
+    (store_dir / 'alpha' / 'log.jsonl.tmp').touch()
     changes = _written.describe_changes(store_dir, before)
-    config = tmp_path / 'gitconfig'
+    assert '?? alpha/log.jsonl.tmp' in changes.values()
+    config, ignored = tmp_path / 'gitconfig', tmp_path / 'ignored'
+    ignored.write_text('*.tmp\n')
     config.write_text(
         '[color]\nui = always\n'
         '[diff]\nexternal = true\nnoprefix = true\n'
         '[log]\nshowSignature = true\n'
         '[status]\nshort = true\nbranch = true\n'
+        f'[core]\nexcludesFile = {ignored}\n'
     )
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
     assert _written.describe_changes(store_dir, before) == changes

@@ -5,7 +5,12 @@
 ``OLD`` and ``NEW`` are the commands to run, each split as a shell would. A script that
 wraps one has to ``exec`` it, or its exit status and memory are the script's. Every
 command that a consumer depends on runs with both, side by side, and what they print,
-how they exit and what they write has to match.
+how they exit and what they write has to match. What goes by the marks on sessions runs
+once more with marked sessions held.
+
+**It doesn't try everything.** It leaves out ``claude-code wait`` and ``claude-code
+call``, the commands that a new stop is handed to, and options such as ``snapshot
+--audience`` and ``read --branch``. The conformance suite is for those that 1.0 has.
 
 **Nothing real changes.** Everything runs on a copy of the store, the state
 directories and the sessions' transcripts, which also keeps a live session from growing
@@ -106,10 +111,12 @@ _MAX_AHEAD = timedelta(seconds=5)
 _GOING_BY_MARKS = (
     'status',
     'snapshot',
-    'contamination list',
-    'claude-code turns --subject',
+    'contamination',
+    'flag',
+    'claude-code turns',
+    'claude-code drive',
 )
-"""How the commands start that only read, and show a held session in another way."""
+"""How the commands start that do something else if a session is held."""
 
 _MAX_CHARS = 100_000
 """The most a window holds, as ``drive`` reads one by default."""
@@ -137,10 +144,9 @@ class Version:
     name: str
     command: tuple[str, ...]
 
-    def hold(self) -> Self:
-        """The same version, with marked sessions held, whatever this machine or a store
-        says."""
-        setting = f'SUPERCOMPACTOR_ENFORCE_FLAGS_FROM={_HELD_SINCE}'
+    def hold(self, since: str = _HELD_SINCE) -> Self:
+        """The same version, with sessions held that had a stop after this time."""
+        setting = f'SUPERCOMPACTOR_ENFORCE_FLAGS_FROM={since}'
         return replace(self, command=('env', setting, *self.command))
 
 
@@ -472,10 +478,16 @@ class Bench:
         return marks
 
     def decide(self, name: str, version: Version) -> Outcome:
-        """Clear or hold every mark that stands, as a person, where marked sessions are
-        held. Then both versions read what this one wrote."""
+        """Clear or hold every mark that stands, as a person. Then both versions read what
+        this one wrote."""
         outcome = Outcome()
-        version = version.hold()
+        # A clear is for a session that's held, and a hold for one that isn't.
+        held_since = (
+            _HELD_SINCE
+            if name == 'clear'
+            else self.started.strftime('%Y-%m-%dT%H:%M:%SZ')
+        )
+        version = version.hold(held_since)
         store = self._copy_own_store(version)
         marks = self._add_marks(outcome, version, store, 'the marks')
         standing = [mark for mark in marks if mark.get('state') != 'cleared']
@@ -495,7 +507,7 @@ class Bench:
             )
             self._add_changes(outcome, store, before, prefix)
             _set_stops_apart(outcome, prefix)
-        for reader in (reader.hold() for reader in self.versions):
+        for reader in (reader.hold(held_since) for reader in self.versions):
             who = (
                 'the version that wrote them'
                 if reader == version
@@ -723,10 +735,11 @@ def list_cases(bench: Bench) -> Iterator[Case]:
     yield Case('init', bench.init)
     yield Case('append', bench.append)
     for name in ('contamination', 'flag'):
-        yield Case(f'{name} scan', functools.partial(bench.scan, name))
+        scan = functools.partial(bench.scan, name)
+        yield from _list_settings(Case(f'{name} scan', scan))
     for name in ('clear', 'hold'):
         yield Case(f'contamination {name}', functools.partial(bench.decide, name))
-    yield Case('claude-code drive', bench.drive)
+    yield from _list_settings(Case('claude-code drive', bench.drive))
 
 
 # ----------------------------------------------------------------------- Report

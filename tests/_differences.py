@@ -31,7 +31,12 @@ def _describe(old: object, new: object, show: bool) -> str:
     return f': {repr(old)[:_SHOWN_CHARS]} -> {repr(new)[:_SHOWN_CHARS]}' if show else ''
 
 
-def _walk(old: Json, new: Json, place: str, show: bool) -> Iterator[Difference]:
+def _walk(
+    old: Json,
+    new: Json,
+    place: str,
+    show: bool,
+) -> Iterator[Difference]:
     """Each place where two JSON values part."""
     if isinstance(old, dict) and isinstance(new, dict):
         for key in {**old, **new}:
@@ -49,7 +54,7 @@ def _walk(old: Json, new: Json, place: str, show: bool) -> Iterator[Difference]:
             yield Difference(f'{place} has {len(new)} items, not {len(old)}')
         for i, (old_item, new_item) in enumerate(zip(old, new)):
             yield from _walk(old_item, new_item, f'{place}[{i}]', show)
-    elif old != new or isinstance(old, bool) != isinstance(new, bool):
+    elif old != new or type(old) is not type(new):
         yield Difference(f'{place}{_describe(old, new, show)}')
 
 
@@ -62,7 +67,11 @@ def parse(text: str) -> Json | ValueError:
     return value
 
 
-def _compare_lines(old: str, new: str, show: bool) -> Iterator[Difference]:
+def _compare_lines(
+    old: str,
+    new: str,
+    show: bool,
+) -> Iterator[Difference]:
     """Each line where two texts part, by its fields if both are JSON there."""
     old_lines, new_lines = old.splitlines(), new.splitlines()
     if len(old_lines) != len(new_lines):
@@ -76,11 +85,17 @@ def _compare_lines(old: str, new: str, show: bool) -> Iterator[Difference]:
                 yield Difference(f'line {i}{_describe(old_line, new_line, show)}')
 
 
-def find_differences(old: bytes, new: bytes, show: bool = False) -> list[Difference]:
+def find_differences(
+    old: bytes,
+    new: bytes,
+    show: bool = False,
+) -> list[Difference]:
     """Where two outputs part, quoting neither unless ``show``."""
     places: list[Difference] = []
     if old != new:
-        old_text, new_text = (text.decode('utf-8', 'replace') for text in (old, new))
+        old_text, new_text = (
+            text.decode('utf-8', 'surrogateescape') for text in (old, new)
+        )
         old_value, new_value = parse(old_text), parse(new_text)
         if isinstance(old_value, ValueError) or isinstance(new_value, ValueError):
             places = list(_compare_lines(old_text, new_text, show))
@@ -88,6 +103,8 @@ def find_differences(old: bytes, new: bytes, show: bool = False) -> list[Differe
                 places = [Difference('the line endings')]
         else:
             places = list(_walk(old_value, new_value, '$', show))
+        if not places and old_text.endswith('\n') != new_text.endswith('\n'):
+            places = [Difference('the newline at the end')]
     return places
 
 
