@@ -90,8 +90,8 @@ impl Harness {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Sam Writer")
             .env("GIT_AUTHOR_EMAIL", "sam@example.com")
-            .env("GIT_COMMITTER_NAME", "Sam Writer")
-            .env("GIT_COMMITTER_EMAIL", "sam@example.com")
+            .env("GIT_COMMITTER_NAME", "Kim Keeper")
+            .env("GIT_COMMITTER_EMAIL", "kim@example.com")
             .envs(self.environment.borrow().iter());
         command
     }

@@ -1,6 +1,11 @@
 //! The `supercompactor` command.
 
 mod output;
+mod usage;
+mod init;
+mod append;
+mod read;
+mod needs_refs;
 mod blank;
 mod claude_code;
 
@@ -10,8 +15,30 @@ use clap::Parser;
 use clap::Subcommand;
 use supercompactor::environment::Environment;
 
+use crate::usage::UsageError;
+
+/// The exit status if a command is used wrongly, as clap has it.
+const USAGE: u8 = 2;
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Create a store.
+    Init(init::InitArguments),
+
+    /// Append records, one JSON object per line on stdin, as one commit.
+    ///
+    /// It prints the cursor after them. A record without a time gets the current one. If a line
+    /// isn't a valid record, none is appended.
+    Append(append::AppendArguments),
+
+    /// Print records after a cursor, one per line with its cursor.
+    Read(read::ReadArguments),
+
+    /// Print each branch's asks ref and its tip, one per line.
+    ///
+    /// A program that waits on each of them hears of every new ask.
+    NeedsRefs(needs_refs::NeedsRefsArguments),
+
     /// Copy stdin to stdout with keys and tokens blanked.
     #[command(long_about = blank::description())]
     Blank,
@@ -35,15 +62,25 @@ struct Arguments {
 }
 
 fn main() -> ExitCode {
+    let environment = Environment::current();
+
     let done = match Arguments::parse().command {
+        Command::Init(arguments) => init::run(&arguments),
+        Command::Append(arguments) => append::run(&arguments, &environment),
+        Command::Read(arguments) => read::run(&arguments, &environment),
+        Command::NeedsRefs(arguments) => needs_refs::run(&arguments, &environment),
         Command::Blank => blank::run(),
-        Command::ClaudeCode(command) => claude_code::run(&command, &Environment::current()),
+        Command::ClaudeCode(command) => claude_code::run(&command, &environment),
     };
 
     done.unwrap_or_else(|error| {
         eprintln!("supercompactor: {error:#}");
 
-        ExitCode::FAILURE
+        if error.is::<UsageError>() {
+            ExitCode::from(USAGE)
+        } else {
+            ExitCode::FAILURE
+        }
     })
 }
 

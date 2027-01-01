@@ -28,8 +28,8 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
   Python leaves out.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
-- **Writing:** `init`, `append`, and scanning, clearing and holding marks. `init` has to
-  keep git's refs in files, whatever git's default is.
+- **Writing marks:** scanning a session's transcripts for stops, and a person's clears and
+  holds.
 - **`drive`** and its model call, then a beta.
 - **A week on a real fleet,** then the switch and 1.0.0.
 
@@ -58,6 +58,8 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
 - It reads a subject's log from every branch of a store, and says what of it can't be read.
   From a single branch, it reads what was added since a cursor.
+- It makes a store, and adds records to it in one commit, with one more on the branch's
+  chain of asks if any is new. What was left by a process that died is cleared first.
 - It judges which sessions a subject's marks hold, and over which times, by the log and by
   this machine's setting.
 - It shows how a subject stands, as Markdown or JSON, and leaves out what was read from a
@@ -69,8 +71,9 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
 - It blanks keys and tokens.
 - It reads a session's turns, after a message, within a time range or up to a size, as
   they're printed for a model.
-- The `supercompactor-cli` crate has the commands `blank`, and `claude-code`'s
-  `transcript`, `stops`, `turns` and `call`. `turns` holds back a session that was stopped.
-  The suite also runs against `blank`.
+- The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs` and
+  `blank`, and `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a
+  session that was stopped. The suite also runs against all of them but `transcript`, `turns`
+  and `call`.
 - It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
   it tells whether all that came since is routine.
