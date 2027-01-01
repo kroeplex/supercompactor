@@ -216,9 +216,14 @@ impl Records {
 
         for outer in self.outer()? {
             for directory in outer.inside()? {
-                let place = directory.join(&file);
+                // By the names that the directory has, as some systems open a file by its name in
+                // other letter case, and then the session's marks wouldn't be found.
+                let files = directory.inside()?;
+                let named = files.iter().find(|place| *place.name() == *file);
 
-                if let Some(json) = place.read()? {
+                if let Some(place) = named
+                    && let Some(json) = place.read()?
+                {
                     let record = Session::parse(session, &json).map_err(|fault| {
                         SessionError::BrokenRecord {
                             path: place.path().to_path_buf(),
@@ -437,6 +442,24 @@ mod tests {
             format!("no session record for local_2 in {}", tree.path().display())
         );
         assert!(matches!(nowhere, Err(SessionError::NoRecord { .. })));
+    }
+
+    #[test]
+    fn find_takes_no_id_in_other_letter_case() {
+        let tree = tempfile::tempdir().unwrap();
+        testing::write(
+            &tree.path().join("a/b/local_1.json"),
+            r#"{"sessionId": "local_1", "cliSessionId": "a1"}"#,
+        );
+        let records = Records::Directory(tree.path().to_path_buf());
+
+        assert!(records.find(&id("local_1")).is_ok());
+
+        // Some systems would open the file by this name too.
+        assert!(matches!(
+            records.find(&id("LOCAL_1")),
+            Err(SessionError::NoRecord { .. })
+        ));
     }
 
     #[test]

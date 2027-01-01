@@ -3,24 +3,25 @@
 use std::process::ExitCode;
 
 use clap::Args;
+use supercompactor::environment::Environment;
 
-use crate::claude_code::SessionArgs;
+use crate::claude_code::session::SessionArguments;
 use crate::output;
 
 #[derive(Args, Debug)]
-pub struct TranscriptArgs {
+pub struct TranscriptArguments {
     #[command(flatten)]
-    session: SessionArgs,
+    session: SessionArguments,
 
     /// Print earlier transcripts too, oldest first.
     #[arg(long)]
     all: bool,
 }
 
-pub fn run(args: &TranscriptArgs) -> anyhow::Result<ExitCode> {
-    let (session, listing) = args.session.find()?;
+pub fn run(arguments: &TranscriptArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
+    let (session, listing) = arguments.session.find(environment)?;
 
-    let transcripts = if args.all {
+    let transcripts = if arguments.all {
         session.transcripts(&listing)?
     } else {
         vec![session.current_transcript(&listing)?]

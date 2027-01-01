@@ -5,18 +5,19 @@ use std::process::ExitCode;
 
 use clap::Args;
 use serde::Serialize;
+use supercompactor::environment::Environment;
 use supercompactor::history::History;
 use supercompactor::history::stops::StopIn;
 use supercompactor::history::stops::StopsByTurn;
 use supercompactor::history::stops::TurnStops;
 
-use crate::claude_code::SessionArgs;
+use crate::claude_code::session::SessionArguments;
 use crate::output;
 
 #[derive(Args, Debug)]
-pub struct StopsArgs {
+pub struct StopsArguments {
     #[command(flatten)]
-    session: SessionArgs,
+    session: SessionArguments,
 
     /// How many of the latest turns to print.
     #[arg(long, value_name = "N", default_value = "100")]
@@ -82,9 +83,9 @@ impl<'a> From<&'a StopsByTurn> for Report<'a> {
     }
 }
 
-pub fn run(args: &StopsArgs) -> anyhow::Result<ExitCode> {
-    let indexes = args.session.indexes()?;
-    let stops = History::of(&indexes).stops_by_turn(args.last);
+pub fn run(arguments: &StopsArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
+    let indexes = arguments.session.read_indexes(environment)?;
+    let stops = History::of(&indexes).stops_by_turn(arguments.last);
 
     let mut json = serde_json::to_vec(&Report::from(&stops))?;
     json.push(b'\n');

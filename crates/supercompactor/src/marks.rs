@@ -434,6 +434,11 @@ impl<'a> Marks<'a> {
             .collect()
     }
 
+    /// Whether `session` has a mark, whatever its state.
+    pub fn is_marked(&self, session: &Text) -> bool {
+        self.of(session).next().is_some()
+    }
+
     /// Since when marked sessions are held, by the setting alone. If nobody can tell, that's
     /// before every stop.
     fn set(&self) -> Option<DateTime<Utc>> {

@@ -8,6 +8,7 @@ use crate::line::Entry;
 use crate::line::ReplyPart;
 use crate::line::prompt::Part;
 use crate::line::prompt::Prompt;
+use crate::line::speaker::Speaker;
 use crate::line::text;
 use crate::secrets;
 
@@ -39,6 +40,9 @@ fn shorten(text: &str, limit: usize) -> String {
     )
 }
 
+/// What's printed in place of a compaction's summary, once a person cleared its session.
+const LEFT_OUT: &str = "[left out, as it can retell what came before the clear]";
+
 /// What's printed of a part of a prompt from this speaker.
 fn describe_prompt_part(part: &Part<'_>, speaker: &str, agent_calls: &BTreeSet<&str>) -> String {
     match part {
@@ -53,14 +57,22 @@ fn describe_prompt_part(part: &Part<'_>, speaker: &str, agent_calls: &BTreeSet<&
 }
 
 /// A prompt's words and the results in it, a text each.
-fn describe_prompt(prompt: &Prompt<'_>, agent_calls: &BTreeSet<&str>) -> Vec<String> {
+fn describe_prompt(
+    prompt: &Prompt<'_>,
+    agent_calls: &BTreeSet<&str>,
+    is_cleared: bool,
+) -> Vec<String> {
     let speaker = secrets::blank(&prompt.speaker.to_string());
 
-    prompt
-        .parts
-        .iter()
-        .map(|part| describe_prompt_part(part, &speaker, agent_calls))
-        .collect()
+    if is_cleared && prompt.speaker == Speaker::Compacted {
+        vec![format!("{speaker}: {LEFT_OUT}")]
+    } else {
+        prompt
+            .parts
+            .iter()
+            .map(|part| describe_prompt_part(part, &speaker, agent_calls))
+            .collect()
+    }
 }
 
 /// What's printed of a part of a reply: its words, or a call that it makes.
@@ -88,15 +100,16 @@ pub struct Printed {
 
 impl Printed {
     /// The message that `entry` is. The calls are those that start a subagent, whose results
-    /// are reports, which are read like replies.
-    pub fn of(entry: &Entry<'_>, agent_calls: &BTreeSet<&str>) -> Self {
+    /// are reports, which are read like replies. If a person cleared the session, a compaction's
+    /// summary is left out.
+    pub fn of(entry: &Entry<'_>, agent_calls: &BTreeSet<&str>, is_cleared: bool) -> Self {
         let time = entry.time().and(entry.timestamp());
 
         let mut texts = match entry.reply() {
             Some(parts) => parts.iter().map(describe_reply_part).collect(),
             None => entry
                 .prompt()
-                .map(|prompt| describe_prompt(&prompt, agent_calls))
+                .map(|prompt| describe_prompt(&prompt, agent_calls, is_cleared))
                 .unwrap_or_default(),
         };
 
@@ -122,7 +135,7 @@ mod tests {
     /// What's printed of the entry that `json` is, if the call `toolu_9` starts a subagent.
     fn printed(json: &str) -> Printed {
         testing::with_entry(json, |entry| {
-            Some(Printed::of(entry, &BTreeSet::from(["toolu_9"])))
+            Some(Printed::of(entry, &BTreeSet::from(["toolu_9"]), false))
         })
         .unwrap()
     }

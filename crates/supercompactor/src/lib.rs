@@ -24,6 +24,7 @@ pub mod index;
 pub mod history;
 pub mod turns;
 pub mod scan;
+pub mod readable;
 
 #[cfg(test)]
 mod testing;
