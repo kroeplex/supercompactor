@@ -69,6 +69,13 @@ def _parse_duration(text: str) -> timedelta:
     return timedelta(seconds=int(number) * _DURATION_UNITS[unit])
 
 
+def _parse_delay(text: str) -> timedelta:
+    delay = _parse_duration(text)
+    if not delay:
+        raise argparse.ArgumentTypeError(f'not longer than zero: {text!r}')
+    return delay
+
+
 def _parse_tokens(text: str) -> int:
     match = _TOKENS_PATTERN.fullmatch(text)
     tokens = int(match[1]) * _TOKEN_UNITS[match[2].lower()] if match else 0
@@ -237,16 +244,16 @@ def _add_drive_arguments(parser: argparse.ArgumentParser) -> None:
         help='how often to rescan the states for subjects, such as 1m (the' ' default)',
     )
     parser.add_argument(
-        '--retry-after',
-        type=_parse_duration,
+        '--retry-delay',
+        type=_parse_delay,
         default=timedelta(seconds=_drive.Options.backoff_seconds),
         metavar='DURATION',
         help='how long to wait after a failure before the first retry, doubling'
         ' with each one after, such as 30s (the default)',
     )
     parser.add_argument(
-        '--retry-at-most',
-        type=_parse_duration,
+        '--max-retry-delay',
+        type=_parse_delay,
         default=timedelta(seconds=_drive.Options.max_backoff_seconds),
         metavar='DURATION',
         help='the longest to wait before a retry, such as 1h (the default)',
