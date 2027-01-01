@@ -76,6 +76,23 @@ pub fn schedule(id: &str, text: &str, result_text: &str) -> [String; 2] {
     ]
 }
 
+/// A prompt or a reply with this ID and message, written at noon on this day of December.
+pub fn message(kind: &str, id: &str, day: u32, message: &str) -> String {
+    format!(
+        r#"{{"type": "{kind}", "uuid": "{id}", "timestamp": "2026-12-{day:02}T12:00:00Z", "message": {{{message}}}}}"#
+    )
+}
+
+/// A prompt from a person.
+pub fn prompt(id: &str, day: u32) -> String {
+    message("user", id, day, r#""content": "Ship it.""#)
+}
+
+/// A reply that the model's safeguards stopped.
+pub fn stopped_reply(id: &str, day: u32) -> String {
+    message("assistant", id, day, r#""stop_reason": "refusal""#)
+}
+
 /// Makes choices, the same ones for the same seed.
 pub struct Random(u64);
 
