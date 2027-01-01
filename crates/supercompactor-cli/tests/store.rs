@@ -31,7 +31,8 @@ touch "${0%/*}/../ended"
 exit $status
 "#;
 
-/// `name`, to work on the store in `directory` with the git there.
+/// `name`, to work on the store in `directory` with the git there. It gets none of this computer's
+/// own settings.
 fn command(directory: &Path, name: &str, arguments: &[&str]) -> Command {
     let mut path = directory.join("bin").into_os_string();
     path.push(":");
@@ -41,6 +42,7 @@ fn command(directory: &Path, name: &str, arguments: &[&str]) -> Command {
     command
         .args(arguments)
         .current_dir(directory)
+        .env_clear()
         .env("SUPERCOMPACTOR_STORE", directory.join("store"))
         .env("PATH", path)
         .env("HOME", directory)
