@@ -15,6 +15,7 @@ import pydantic
 import pydantic.alias_generators
 import re
 import sys
+from . import _turns
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
@@ -98,7 +99,8 @@ def _pick_latest(paths: Sequence[Path]) -> Path:
 def _read_record(path: Path) -> SessionRecord | None:
     """A session record, or None if it can't be read as one."""
     try:
-        record = SessionRecord.model_validate_json(path.read_bytes())
+        text = path.read_text(encoding='utf-8', errors='replace')
+        record = SessionRecord.model_validate(_turns.parse_line(text))
     except OSError, pydantic.ValidationError:
         record = None
     return record
