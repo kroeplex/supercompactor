@@ -5,8 +5,6 @@
 //! commit added is between the ends of two versions. Nothing but the latest has to be read.
 
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
-use std::ops::Range;
 use std::sync::Arc;
 
 use crate::git;
@@ -42,137 +40,38 @@ pub struct Entry {
     pub line: LogLine,
 }
 
-/// A log, and what the commits that are read did to it.
-struct History<'a> {
-    /// What it's called in an error, such as `alpha/log.jsonl on main`.
+/// The size of every version of a log that a commit changed, by ID, for those that git still has.
+type Sizes<'a> = BTreeMap<&'a str, usize>;
+
+/// What one of the commits added to a log.
+struct Addition<'a> {
+    change: &'a Change,
+
+    /// What the log is called in an error, such as `alpha/log.jsonl on main`.
     log: Arc<str>,
 
-    /// What the last of the commits left in it.
-    contents: Vec<u8>,
+    /// The log as the commit left it, if neither it nor a later one did anything but add lines.
+    contents: &'a [u8],
 
-    /// Each of them changed what the one before it left.
-    changes: Vec<&'a Change>,
+    /// How much of that was there before.
+    start: usize,
 }
 
-impl History<'_> {
-    /// The part that a commit added, which ends at byte `end`, if it did nothing else to the log.
-    /// Before the commit, the log had this ID and this size, or there was none.
-    fn added(&self, before: Option<(&str, usize)>, end: usize) -> Option<Range<usize>> {
-        let (id, start) = before.unwrap_or_default();
-        let earlier = self.contents[..end].get(..start)?;
+impl Addition<'_> {
+    /// Whether adding this is all that the commit did to the log.
+    fn is_all(&self) -> bool {
+        self.contents.get(..self.start).is_some_and(|before| {
+            // Adding to half a line changes it.
+            let is_whole = before.is_empty() || before.ends_with(b"\n");
+            let id = self.change.before.as_deref();
 
-        // Adding to half a line changes it.
-        let is_whole = earlier.is_empty() || earlier.ends_with(b"\n");
-
-        (is_whole && (before.is_none() || git::is_file(id, earlier))).then_some(start..end)
-    }
-
-    /// The part that each of the commits added. `sizes` has the size of every version, by ID.
-    fn parts(
-        &self,
-        sizes: &BTreeMap<&str, usize>,
-    ) -> Result<VecDeque<Range<usize>>, UnreadableStream> {
-        let mut parts = VecDeque::new();
-        let mut end = self.contents.len();
-
-        // The last one first. No version from before a log was rewritten is the start of this
-        // one, so that's how to find the commit that did it.
-        for change in self.changes.iter().rev() {
-            let before = match change.before.as_deref() {
-                None => None,
-                Some(id) => {
-                    let size = sizes.get(id);
-
-                    Some((
-                        id,
-                        *size.ok_or_else(|| UnreadableStream::Lost(Arc::clone(&self.log)))?,
-                    ))
-                }
-            };
-
-            let part = self
-                .added(before, end)
-                .ok_or_else(|| UnreadableStream::Rewritten {
-                    commit: Arc::clone(&change.commit),
-                    log: change.path.clone(),
-                })?;
-
-            end = part.start;
-            parts.push_front(part);
-        }
-
-        Ok(parts)
-    }
-
-    /// The lines that each of the commits added. `sizes` has the size of every version, by ID.
-    fn lines(
-        &self,
-        sizes: &BTreeMap<&str, usize>,
-    ) -> Result<VecDeque<Vec<LogLine>>, UnreadableStream> {
-        let count = |part: &[u8]| part.iter().filter(|&&byte| byte == b'\n').count();
-
-        let parts = self.parts(sizes)?;
-        let start = parts.front().map_or(0, |part| part.start);
-        let mut first = 1 + count(&self.contents[..start]);
-
-        parts
-            .into_iter()
-            .map(|part| {
-                let part = &self.contents[part];
-                let lines = log::lines(&self.log, first, part).collect::<Result<_, _>>();
-
-                first += count(part);
-
-                lines.map_err(UnreadableStream::NotAnObject)
-            })
-            .collect()
-    }
-}
-
-/// The history of each log that `changes` are to, by path.
-fn histories<'a>(
-    git: &Git,
-    branch: &str,
-    changes: &'a [Change],
-) -> Result<BTreeMap<&'a str, History<'a>>, UnreadableStream> {
-    let mut by_path: BTreeMap<&str, Vec<&Change>> = BTreeMap::new();
-
-    for change in changes {
-        by_path.entry(&change.path).or_default().push(change);
-    }
-
-    let latest = |changes: &[&Change]| changes.last().and_then(|change| change.after.clone());
-    let ids: Vec<String> = by_path
-        .values()
-        .filter_map(|changes| latest(changes))
-        .collect();
-    let mut files = git.files_at(&ids)?.into_iter();
-
-    by_path
-        .into_iter()
-        .map(|(path, changes)| {
-            let log: Arc<str> = format!("{path} on {branch}").into();
-
-            // A log that was deleted holds nothing.
-            let contents = match latest(&changes) {
-                Some(_) => files.next().flatten(),
-                None => Some(Vec::new()),
-            };
-
-            let history = History {
-                contents: contents.ok_or_else(|| UnreadableStream::Lost(Arc::clone(&log)))?,
-                log,
-                changes,
-            };
-
-            Ok((path, history))
+            is_whole && id.is_none_or(|id| git::is_file(id, before))
         })
-        .collect()
+    }
 }
 
-/// How large each version of a log that `changes` started from is, by ID, for those that git
-/// still has.
-fn sizes<'a>(git: &Git, changes: &'a [Change]) -> Result<BTreeMap<&'a str, usize>, GitError> {
+/// The size of every version that `changes` started from.
+fn sizes<'a>(git: &Git, changes: &'a [Change]) -> Result<Sizes<'a>, GitError> {
     let ids: Vec<&str> = changes
         .iter()
         .filter_map(|change| change.before.as_deref())
@@ -187,27 +86,121 @@ fn sizes<'a>(git: &Git, changes: &'a [Change]) -> Result<BTreeMap<&'a str, usize
         .collect())
 }
 
-/// What `work` gives for each of `items`, in their order, worked out on every core.
-fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let share = items.len().div_ceil(cores).max(1);
-    let work = &work;
+/// What `changes` left in each log, by path, or `None` if git has lost it.
+fn latest<'a>(
+    git: &Git,
+    changes: &'a [Change],
+) -> Result<BTreeMap<&'a str, Option<Vec<u8>>>, GitError> {
+    // A later change to a log takes the place of an earlier one.
+    let ids: BTreeMap<&str, Option<&String>> = changes
+        .iter()
+        .map(|change| (change.path.as_str(), change.after.as_ref()))
+        .collect();
 
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = items
-            .chunks(share)
-            .map(|items| scope.spawn(move || items.iter().map(work).collect::<Vec<R>>()))
+    let names: Vec<String> = ids.values().copied().flatten().cloned().collect();
+    let mut files = git.files_at(&names)?.into_iter();
+
+    Ok(ids
+        .into_iter()
+        .map(|(path, id)| {
+            // A log that was deleted holds nothing.
+            let contents = match id {
+                Some(_) => files.next().flatten(),
+                None => Some(Vec::new()),
+            };
+
+            (path, contents)
+        })
+        .collect())
+}
+
+/// What each of `changes` added, given what they left in each log in the end.
+fn additions<'a>(
+    branch: &str,
+    changes: &'a [Change],
+    sizes: &Sizes<'_>,
+    latest: &'a BTreeMap<&str, Option<Vec<u8>>>,
+) -> Result<Vec<Addition<'a>>, UnreadableStream> {
+    // The part of each log that comes before what has been gone through.
+    let mut rest: BTreeMap<&str, &[u8]> = BTreeMap::new();
+
+    // The last one first, as each ends where the next one starts.
+    let mut additions: Vec<Addition<'_>> = changes
+        .iter()
+        .rev()
+        .map(|change| {
+            let path = change.path.as_str();
+            let log: Arc<str> = format!("{path} on {branch}").into();
+            let lost = || UnreadableStream::Lost(Arc::clone(&log));
+
+            let start = match &change.before {
+                Some(id) => *sizes.get(id.as_str()).ok_or_else(lost)?,
+                None => 0,
+            };
+
+            let contents = match rest.get(path) {
+                Some(contents) => contents,
+                None => latest
+                    .get(path)
+                    .and_then(Option::as_deref)
+                    .ok_or_else(lost)?,
+            };
+
+            rest.insert(path, contents.get(..start).unwrap_or(contents));
+
+            Ok(Addition {
+                change,
+                log,
+                contents,
+                start,
+            })
+        })
+        .collect::<Result<_, UnreadableStream>>()?;
+
+    additions.reverse();
+
+    Ok(additions)
+}
+
+/// Fails if one of `additions` isn't all that its commit did. Every core works on it, as each
+/// version of a log has to be read from its start.
+fn check(additions: &[Addition<'_>]) -> Result<(), UnreadableStream> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+
+    let last = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..cores)
+            .map(|core| {
+                // Later versions are longer, so each core takes some from everywhere.
+                let mut share = additions.iter().enumerate().skip(core).step_by(cores).rev();
+
+                scope.spawn(move || share.find(|(_, addition)| !addition.is_all()))
+            })
             .collect();
 
         threads
             .into_iter()
-            .flat_map(|thread| {
+            .filter_map(|thread| {
                 thread
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             })
-            .collect()
-    })
+            .max_by_key(|&(i, _)| i)
+    });
+
+    match last {
+        // What came after the last one can be read, so that's the one to name.
+        Some((_, Addition { change, .. })) => Err(UnreadableStream::Rewritten {
+            commit: Arc::clone(&change.commit),
+            log: change.path.clone(),
+        }),
+
+        None => Ok(()),
+    }
+}
+
+/// How many lines end in this part of a log.
+fn count_lines(part: &[u8]) -> usize {
+    part.iter().filter(|&&byte| byte == b'\n').count()
 }
 
 /// The lines that `changes` added, in their order. They're what commits did to logs on the branch
@@ -218,30 +211,33 @@ pub(crate) fn read(
     changes: &[Change],
 ) -> Result<Vec<Entry>, UnreadableStream> {
     let sizes = self::sizes(git, changes)?;
-    let histories = self::histories(git, branch, changes)?;
+    let latest = self::latest(git, changes)?;
+    let additions = self::additions(branch, changes, &sizes, &latest)?;
 
-    let logs: Vec<&History<'_>> = histories.values().collect();
-    let lines = side_by_side(&logs, |history| history.lines(&sizes));
+    check(&additions)?;
 
-    let mut lines: BTreeMap<&str, VecDeque<Vec<LogLine>>> = histories
-        .keys()
-        .zip(lines)
-        .map(|(&path, lines)| Ok((path, lines?)))
-        .collect::<Result<_, UnreadableStream>>()?;
+    let mut entries = Vec::new();
 
-    Ok(changes
-        .iter()
-        .flat_map(|change| {
-            let added = lines
-                .get_mut(change.path.as_str())
-                .and_then(VecDeque::pop_front);
+    // The number of the next line of each log.
+    let mut next: BTreeMap<&str, usize> = BTreeMap::new();
 
-            added.unwrap_or_default().into_iter().map(|line| Entry {
-                cursor: Arc::clone(&change.commit),
-                line,
-            })
-        })
-        .collect())
+    for addition in &additions {
+        let (before, added) = addition.contents.split_at(addition.start);
+        let first = next
+            .entry(&addition.change.path)
+            .or_insert_with(|| 1 + count_lines(before));
+
+        for line in log::lines(&addition.log, *first, added) {
+            entries.push(Entry {
+                cursor: Arc::clone(&addition.change.commit),
+                line: line.map_err(UnreadableStream::NotAnObject)?,
+            });
+        }
+
+        *first += count_lines(added);
+    }
+
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -396,13 +392,52 @@ mod tests {
         }
     }
 
+    /// No version goes unchecked, however many there are.
+    #[test]
+    fn read_names_the_last_of_many_rewrites() {
+        let repo = Repo::new();
+        let count = 2 * std::thread::available_parallelism().map_or(1, usize::from) + 1;
+        let versions: Vec<String> = (0..count).map(|i| format!("{{\"a\":{i}}}\n")).collect();
+        let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
+        let commits = commit(&repo, &versions);
+        let (last, before) = commits.split_last().unwrap();
+
+        for since in &before[count / 2 - 1..] {
+            let failed = read(&repo, Some(since)).unwrap_err().to_string();
+
+            assert!(failed.starts_with(&format!("commit {last} ")), "{failed}");
+        }
+
+        assert_eq!(read(&repo, Some(last)).unwrap(), []);
+        assert!(is_rewritten(&repo, None));
+    }
+
+    /// The last one to rewrite any log is named, as all of them can be read after that.
+    #[test]
+    fn read_names_the_last_commit_that_rewrote_any_log() {
+        let repo = Repo::new();
+        let other = "beta/log.jsonl";
+        commit(&repo, &["{\"a\":1}\n", "{\"a\":2}\n"]);
+        repo.commit(other, "{\"b\":1}\n");
+        let last = repo.commit(other, "{\"b\":2}\n");
+        let next = commit(&repo, &["{\"a\":2}\n{\"a\":3}\n"]).remove(0);
+
+        let failed = read(&repo, None).unwrap_err().to_string();
+
+        assert!(failed.starts_with(&format!("commit {last} ")), "{failed}");
+        assert_eq!(
+            read(&repo, Some(&last)).unwrap(),
+            [(next, r#"{"a":3}"#.to_owned())]
+        );
+    }
+
     /// What a merge brought in comes with the merge, even if it's in neither branch.
     #[test]
     fn read_gives_what_a_merge_added() {
         let repo = Repo::new();
         let first = commit(&repo, &["{\"a\":1}\n"]).remove(0);
         repo.git(&["checkout", "-q", "-b", "laptop"]);
-        commit(
+        let merged = commit(
             &repo,
             &[
                 "{\"a\":1}\n{\"a\":3}\n",
@@ -413,16 +448,61 @@ mod tests {
         let second = commit(&repo, &["{\"a\":1}\n{\"a\":2}\n"]).remove(0);
         repo.git(&["merge", "-q", "-s", "ours", "--no-commit", "laptop"]);
 
-        let merged = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n";
-        let merge = commit(&repo, &[merged]).remove(0);
+        let whole = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n";
+        let merge = commit(&repo, &[whole]).remove(0);
 
         let added = [
-            (second, r#"{"a":2}"#.to_owned()),
+            (second.clone(), r#"{"a":2}"#.to_owned()),
             (merge.clone(), r#"{"a":3}"#.to_owned()),
             (merge, r#"{"a":4}"#.to_owned()),
         ];
 
         assert_eq!(read(&repo, Some(&first)).unwrap(), added);
+        assert_eq!(read(&repo, Some(&second)).unwrap(), added[1..]);
+
+        // A reader that's at one of these hasn't had what the branch had before the merge.
+        for since in &merged {
+            let failed = read(&repo, Some(since));
+
+            assert!(
+                matches!(failed, Err(StoreError::NotACursor { .. })),
+                "{failed:?}"
+            );
+        }
+    }
+
+    /// Git still lists a commit that it has lost, if it noted it down in its commit-graph.
+    #[test]
+    fn read_fails_if_git_has_lost_a_commit() {
+        for with_graph in [false, true] {
+            for lost in 0..3 {
+                let repo = Repo::new();
+                let commits = commit(
+                    &repo,
+                    &[
+                        "{\"a\":1}\n",
+                        "{\"a\":1}\n{\"a\":2}\n",
+                        "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n",
+                    ],
+                );
+
+                if with_graph {
+                    repo.git(&["commit-graph", "write", "--reachable"]);
+                }
+
+                repo.lose(&commits[lost]);
+
+                let failed = read(&repo, None);
+
+                assert!(failed.is_err(), "{with_graph} {lost}: {failed:?}");
+
+                if lost == 1 {
+                    let failed = read(&repo, Some(&commits[0]));
+
+                    assert!(failed.is_err(), "{with_graph} {lost}: {failed:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -439,6 +519,21 @@ mod tests {
                 "git can't read alpha/log.jsonl on main",
                 "{lost}"
             );
+        }
+    }
+
+    /// Git has what another log says under this one's ID, and doesn't notice.
+    #[test]
+    fn read_fails_if_a_log_isnt_what_its_id_says() {
+        for swapped in ["HEAD", "HEAD~1"] {
+            let repo = Repo::new();
+            repo.commit("other", "{\"a\":1}\n{\"a\":9}\n");
+            commit(&repo, &["{\"a\":1}\n", "{\"a\":1}\n{\"a\":2}\n"]);
+            repo.swap(&format!("{swapped}:{LOG}"), "HEAD:other");
+
+            let failed = read(&repo, None);
+
+            assert!(failed.is_err(), "{swapped}: {failed:?}");
         }
     }
 

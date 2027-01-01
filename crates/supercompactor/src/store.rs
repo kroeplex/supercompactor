@@ -89,7 +89,7 @@ pub enum StoreError {
     #[error("the store has no branch checked out")]
     NoneCheckedOut,
 
-    #[error("{since:?} is not a commit in the history of {branch}")]
+    #[error("{since:?} is not a commit of {branch}, or came into it with a merge")]
     NotACursor { since: String, branch: String },
 
     #[error(transparent)]
@@ -218,11 +218,20 @@ impl Store {
         }
     }
 
-    /// The commit that `since` names, if it's `tip` or one before it.
-    fn find_cursor(&self, since: &str, tip: Option<&str>) -> Result<Option<String>, GitError> {
-        match (self.git.commit(since)?, tip) {
-            (Some(commit), Some(tip)) if self.git.is_ancestor(&commit, tip)? => Ok(Some(commit)),
-            _ => Ok(None),
+    /// The commits of a branch at `tip`, or else after the one that `since` names. There's
+    /// nothing if that isn't one of them.
+    fn commits(
+        &self,
+        since: Option<&str>,
+        tip: Option<&str>,
+    ) -> Result<Option<Vec<String>>, GitError> {
+        let cursor = since.map(|since| self.git.commit(since)).transpose()?;
+
+        match (cursor, tip) {
+            (None, None) => Ok(Some(Vec::new())),
+            (None, Some(tip)) => self.git.commits(None, tip),
+            (Some(Some(since)), Some(tip)) => self.git.commits(Some(&since), tip),
+            (Some(_), _) => Ok(None),
         }
     }
 
@@ -237,16 +246,12 @@ impl Store {
 
         let (branch, tip) = self.find_branch(branch)?;
 
-        let since = since
-            .map(|since| {
-                let commit = self.find_cursor(since, tip.as_deref())?;
-
-                commit.ok_or_else(|| StoreError::NotACursor {
-                    since: since.to_owned(),
+        let commits =
+            self.commits(since, tip.as_deref())?
+                .ok_or_else(|| StoreError::NotACursor {
+                    since: since.unwrap_or_default().to_owned(),
                     branch: branch.clone(),
-                })
-            })
-            .transpose()?;
+                })?;
 
         let paths = subjects.map_or_else(
             || vec![format!(":(glob)*/{LOG}")],
@@ -258,15 +263,12 @@ impl Store {
             },
         );
 
-        let mut changes = match &tip {
-            Some(tip) if !paths.is_empty() => self.git.changes(since.as_deref(), tip, &paths)?,
-            _ => Vec::new(),
-        };
+        let mut changes = self.git.changes(&commits, &paths)?;
 
-        changes.retain(|change| {
-            let subject = change.path.split('/').next().unwrap_or_default();
-
-            Subject::parse(subject).is_some()
+        // A path also matches what's in a directory of that name.
+        changes.retain(|change| match change.path.split_once('/') {
+            Some((subject, LOG)) => Subject::parse(subject).is_some(),
+            _ => false,
         });
 
         Ok(stream::read(&self.git, &branch, &changes)?)
@@ -509,6 +511,8 @@ mod tests {
         let second = repo.commit("alpha/log.jsonl", "{\"a\":1}\n\n{\"a\":2}\n");
         repo.commit("alpha/notes.txt", "Not a log.\n");
         repo.commit("a b/log.jsonl", "No subject has this name.\n");
+        repo.commit("alpha/deeper/log.jsonl", "{\"a\":\"deeper\"}\n");
+        repo.commit("gamma/log.jsonl/part", "{\"c\":\"part\"}\n");
 
         testing::write(
             &repo.path().join("beta/log.jsonl"),
@@ -640,6 +644,10 @@ mod tests {
 
         let alpha = repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
         let gamma = repo.commit("gamma/log.jsonl", "{\"c\":1}\n");
+
+        // A directory in a log's place isn't one.
+        repo.commit("delta/log.jsonl/part", "{\"d\":1}\n");
+
         let store = open(&repo);
 
         for (names, expected) in [
@@ -740,7 +748,7 @@ mod tests {
 
         assert_eq!(
             read(&open(&repo), &["alpha"]),
-            ["!line 1 of alpha/log.jsonl on main isn't a JSON object"]
+            ["!git can't read alpha/log.jsonl on main"]
         );
     }
 }
