@@ -265,25 +265,27 @@ impl StateDirectory {
         lock.map_or(Ok(false), is_locked)
     }
 
-    /// Takes the lock, or gives `None` if another program has it, or if the file was replaced
-    /// before it was locked.
-    fn try_lock(&self) -> Result<Option<LockedDirectory>, StateError> {
-        let error = |error| StateError::of(&self.path, LOCK, error);
-        let lock = File::options()
+    /// The file that's locked, made if there's none.
+    fn open_lock(&self) -> Result<File, StateError> {
+        File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.path(LOCK))
-            .map_err(error)?;
+            .map_err(|error| StateError::of(&self.path, LOCK, error))
+    }
 
-        let is_locked = match lock.try_lock() {
+    /// Takes the lock on `file`, or gives `None` if another program has it, or if there's another
+    /// file by now.
+    fn try_lock(&self, file: File) -> Result<Option<LockedDirectory>, StateError> {
+        let is_locked = match file.try_lock() {
             Ok(()) => true,
             Err(TryLockError::WouldBlock) => false,
-            Err(TryLockError::Error(io)) => Err(error(io))?,
+            Err(TryLockError::Error(error)) => Err(StateError::of(&self.path, LOCK, error))?,
         };
         let locked = LockedDirectory {
             directory: self.clone(),
-            lock,
+            lock: file,
         };
 
         match locked.check() {
@@ -299,7 +301,7 @@ impl StateDirectory {
         let mut tries = 1;
 
         let locked = loop {
-            match self.try_lock()? {
+            match self.try_lock(self.open_lock()?)? {
                 Some(locked) => break Some(locked),
                 None if tries == TRIES => break None,
                 None => std::thread::sleep(BETWEEN_TRIES),
@@ -548,6 +550,14 @@ mod tests {
         });
 
         assert!(matches!(other.check(), Err(StateError::Gone(_))));
+
+        // It can be replaced between being opened and being locked, too.
+        drop(other);
+        let file = state.open_lock().unwrap();
+        std::fs::rename(state.path(LOCK), tree.path().join("older")).unwrap();
+        drop(lock(&state));
+
+        assert!(state.try_lock(file).unwrap().is_none());
     }
 
     #[cfg(unix)]
