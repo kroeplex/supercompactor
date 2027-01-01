@@ -9,6 +9,7 @@ use chrono::Utc;
 
 use crate::git::GitError;
 use crate::json::Object;
+use crate::record::Kind;
 use crate::record::Record;
 use crate::record::UnreadableRecord;
 use crate::time;
@@ -195,6 +196,22 @@ impl Log {
             lines: merge(branches),
             unreadable: unreadable.into_iter().flatten().next().map(Arc::new),
         }
+    }
+
+    /// Since when marked sessions are held, if the log says so. If a record of that can't be read,
+    /// it's from before every stop.
+    pub fn switched_on(&self) -> Option<DateTime<Utc>> {
+        self.lines
+            .iter()
+            .filter_map(|line| match &line.record {
+                Ok(Record {
+                    kind: Kind::Holding { enforce_from },
+                    ..
+                }) => Some(enforce_from.time()),
+                Err(UnreadableRecord::Holding(_)) => Some(DateTime::<Utc>::MIN_UTC),
+                _ => None,
+            })
+            .min()
     }
 
     /// Every line of the log, or why some can't be read.

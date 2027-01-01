@@ -240,22 +240,26 @@ impl<'a> Marks<'a> {
 mod tests {
     use super::*;
 
+    use std::sync::LazyLock;
+
     use std::slice;
 
     use chrono::DateTime;
 
-    use crate::holding::Setting;
+    use crate::holding::Holding;
     use crate::log::Log;
     use crate::log::OfBranch;
     use crate::marks::Hold;
     use crate::marks::Verdict;
     use crate::record::Kind;
+    use crate::testing;
 
-    /// The setting of a machine on which marked sessions are held from noon on.
-    static NOON: Setting = Ok(DateTime::from_timestamp(1_796_126_400, 0));
+    /// That marked sessions are held from noon on.
+    static NOON: LazyLock<Holding> =
+        LazyLock::new(|| testing::holding(DateTime::from_timestamp(1_796_126_400, 0)));
 
-    /// The setting of a machine on which nothing is set.
-    static UNSET: Setting = Ok(None);
+    /// That they never are, as far as anything but the log says.
+    static NEVER: Holding = Holding::NEVER;
 
     fn text(text: &str) -> Text {
         Text::parse(text).unwrap()
@@ -291,7 +295,7 @@ mod tests {
     type Branches<'a> = Vec<&'a [String]>;
 
     /// The marks in a log that has these lines on each branch.
-    fn marks_on(branches: &[&[String]], setting: &'static Setting) -> Marks<'static> {
+    fn marks_on(branches: &[&[String]], holding: &'static Holding) -> Marks<'static> {
         let of_branches = branches
             .iter()
             .enumerate()
@@ -302,7 +306,7 @@ mod tests {
             .collect();
 
         // The marks borrow the log, and a test can do without getting its memory back.
-        Marks::new(Box::leak(Box::new(Log::new(of_branches))), setting)
+        Marks::new(Box::leak(Box::new(Log::new(of_branches))), holding)
     }
 
     fn target() -> Target {
@@ -335,7 +339,7 @@ mod tests {
 
     /// What's decided at `time` on the mark that's on these branches, as lines of a log.
     fn decide(branches: &[&[String]], decision: Decision, time: &str) -> Vec<String> {
-        decide_on(&marks_on(branches, &UNSET), &target(), decision, time)
+        decide_on(&marks_on(branches, &NEVER), &target(), decision, time)
             .unwrap()
             .iter()
             .map(|record| record.to_json().as_str().to_owned())
@@ -583,7 +587,7 @@ mod tests {
     #[test]
     fn decide_to_hold_is_told_from_one_on_another_machine() {
         let log = [mark(&at("13:30"), &stop("m-1", &at("09:00")), "")];
-        let marks = marks_on(&[&log], &UNSET);
+        let marks = marks_on(&[&log], &NEVER);
 
         let hold = |branch: &str, time: &str| {
             let held = marks.decide(&target(), Decision::Hold, sign(branch, time));
@@ -760,7 +764,7 @@ mod tests {
                 ..target()
             };
 
-            decide_on(&marks_on(&[log], &UNSET), &target, Decision::Clear, "15:00")
+            decide_on(&marks_on(&[log], &NEVER), &target, Decision::Clear, "15:00")
                 .err()
                 .map(|error| error.to_string())
         };

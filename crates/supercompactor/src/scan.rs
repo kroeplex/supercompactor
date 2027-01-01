@@ -105,8 +105,7 @@ pub fn scan(
 mod tests {
     use super::*;
 
-    use crate::environment::NoHome;
-    use crate::holding::Setting;
+    use crate::holding::Holding;
     use crate::log::Log;
     use crate::log::OfBranch;
     use crate::marks::Verdict;
@@ -137,9 +136,9 @@ mod tests {
     /// first. Gives the mark to record, if there's one, as its state and the IDs that it lists,
     /// and the verdict: from when on the session may be read, or `None` if it's held.
     fn scanned(log: &Log, session: &Session) -> (Option<Listed>, Option<Option<u32>>) {
-        let setting: Setting = Ok(time::parse("2026-12-01T00:00:00Z"));
+        let holding = testing::holding(time::parse("2026-12-01T00:00:00Z"));
         let id = Id::parse("local_1").unwrap();
-        let mut marks = Marks::new(log, &setting);
+        let mut marks = Marks::new(log, &holding);
         let change = scan(&mut marks, &id, &session.history(), None, Moment::now());
 
         let mark = change.map(|Change { mark, .. }| {
@@ -178,7 +177,7 @@ mod tests {
     fn scan_at(
         lines: &mut Vec<String>,
         session: &Session,
-        setting: &Setting,
+        holding: &Holding,
         at: u32,
     ) -> (Option<Change>, bool) {
         let log = Log::new(vec![OfBranch {
@@ -186,7 +185,7 @@ mod tests {
             contents: Ok(lines.join("\n").into()),
         }]);
         let id = Id::parse("local_1").unwrap();
-        let mut marks = Marks::new(&log, setting);
+        let mut marks = Marks::new(&log, holding);
         let change = scan(&mut marks, &id, &session.history(), None, hour(at));
         let is_held = matches!(marks.judge(&name(&id)), Verdict::Held { .. });
 
@@ -366,10 +365,10 @@ mod tests {
             ),
         ] {
             let session = Session::new(&[&lines]);
-            let setting: Setting = Ok(time::parse("2026-12-01T12:00:00Z"));
+            let holding = testing::holding(time::parse("2026-12-01T12:00:00Z"));
             let id = Id::parse("local_1").unwrap();
             let log = Log::default();
-            let mut marks = Marks::new(&log, &setting);
+            let mut marks = Marks::new(&log, &holding);
             let change = scan(&mut marks, &id, &session.history(), None, Moment::now()).unwrap();
             let verdict = marks.judge(&name(&id));
 
@@ -389,14 +388,14 @@ mod tests {
         let broken = r#"{"type": "assis"#.to_owned();
         let session = Session::new(&[&[at("m1", 11), broken, at("m3", 13)]]);
 
-        let noon: Setting = Ok(time::parse("2026-12-01T12:00:00Z"));
-        let later: Setting = Ok(time::parse("2026-12-01T13:30:00Z"));
+        let noon = testing::holding(time::parse("2026-12-01T12:00:00Z"));
+        let later = testing::holding(time::parse("2026-12-01T13:30:00Z"));
 
         // The second of the switch-on is soon enough too.
         for (first, hour) in [
-            (&Ok(None), 14),
-            (&Ok(None), 12),
-            (&Err(NoHome.into()), 14),
+            (&Holding::NEVER, 14),
+            (&Holding::NEVER, 12),
+            (&testing::unsure(), 14),
             (&later, 14),
         ] {
             let mut lines = Vec::new();
@@ -418,7 +417,7 @@ mod tests {
 
         // If it can't be read when it was first recorded, that's no reason to let it go.
         let mut lines = Vec::new();
-        let _ = scan_at(&mut lines, &session, &Ok(None), 14);
+        let _ = scan_at(&mut lines, &session, &Holding::NEVER, 14);
         lines[0] = lines[0].replace("2026-12-01T14:00:00Z", "once");
 
         assert!(scan_at(&mut lines, &session, &noon, 20).1);
@@ -431,7 +430,7 @@ mod tests {
         assert_eq!(scan_at(&mut lines, &session, &noon, 20), (None, true));
 
         let mut lines = Vec::new();
-        let (change, _) = scan_at(&mut lines, &session, &Ok(None), 14);
+        let (change, _) = scan_at(&mut lines, &session, &Holding::NEVER, 14);
         let clear = record::Mark {
             state: record::State::Cleared,
             by: record::OneLine::new(Text::parse("Ada").unwrap()),
@@ -452,9 +451,9 @@ mod tests {
         };
 
         // Holding is on from the third, and the first scan is before that.
-        let setting: Setting = Ok(Some(day(3).time()));
+        let holding = testing::holding(Some(day(3).time()));
         let log = Log::default();
-        let mut marks = Marks::new(&log, &setting);
+        let mut marks = Marks::new(&log, &holding);
         let change = scan(&mut marks, &id, &session.history(), None, day(2)).unwrap();
 
         assert_eq!(
@@ -471,10 +470,10 @@ mod tests {
     #[test]
     fn scan_makes_up_no_time_if_nobody_can_tell_since_when_it_holds() {
         let session = Session::new(&[&[r#"{"type": "assis"#.to_owned()]]);
-        let setting: Setting = Err(NoHome.into());
+        let holding = testing::unsure();
         let id = Id::parse("local_1").unwrap();
         let log = Log::default();
-        let mut marks = Marks::new(&log, &setting);
+        let mut marks = Marks::new(&log, &holding);
         let change = scan(&mut marks, &id, &session.history(), None, Moment::now()).unwrap();
 
         assert_eq!(change.mark.evidence[0].time, Text::unknown());
@@ -489,10 +488,10 @@ mod tests {
         let rest = [start, broken, testing::prompt("m3", 3)];
         let session = Session::new(&[&undone, &rest]);
 
-        let setting: Setting = Ok(None);
+        let holding = Holding::NEVER;
         let id = Id::parse("local_1").unwrap();
         let log = Log::default();
-        let mut marks = Marks::new(&log, &setting);
+        let mut marks = Marks::new(&log, &holding);
         let mut scan = || scan(&mut marks, &id, &session.history(), None, Moment::now());
 
         let first = scan().unwrap().mark;
@@ -517,7 +516,7 @@ mod tests {
 
         assert_eq!(
             super::scan(
-                &mut Marks::new(&log, &setting),
+                &mut Marks::new(&log, &holding),
                 &id,
                 &session.history(),
                 None,

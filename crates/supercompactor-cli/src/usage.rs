@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::holding;
+use supercompactor::holding::Holding;
 use supercompactor::holding::Setting;
+use supercompactor::holding::Unsure;
+use supercompactor::log::Log;
 use supercompactor::name::Subject;
 use supercompactor::store::Store;
 
@@ -21,16 +24,35 @@ pub fn parse_subject(text: &str) -> Result<Subject, &'static str> {
     Subject::parse(text).ok_or("not a subject's ID")
 }
 
-/// Reads since when marked sessions are held on this computer. If there's no telling, it says on
-/// stderr what that means.
+/// Says on stderr what it means that there's no telling since when marked sessions are held.
+fn warn(doubt: &Unsure) {
+    eprintln!("supercompactor: every mark holds its session: {doubt}");
+}
+
+/// Reads since when marked sessions are held, as it's set on this machine.
 pub fn read_setting(environment: &Environment) -> Setting {
     let setting = holding::setting(environment);
 
-    if let Err(error) = &setting {
-        eprintln!("supercompactor: every mark holds its session: {error}");
+    if let Err(doubt) = &setting {
+        warn(doubt);
     }
 
     setting
+}
+
+/// Reads since when marked sessions are held in the store that has these logs, which are those of
+/// all its subjects.
+pub fn read_holding<'a>(
+    environment: &Environment,
+    logs: impl IntoIterator<Item = &'a Log>,
+) -> Holding {
+    let holding = Holding::in_store(&holding::setting(environment), logs);
+
+    if let Some(doubt) = holding.doubt() {
+        warn(doubt);
+    }
+
+    holding
 }
 
 /// Which store.

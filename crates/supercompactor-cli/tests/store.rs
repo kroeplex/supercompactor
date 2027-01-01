@@ -93,6 +93,23 @@ fn commit_log(directory: &Path, log: &str) {
     git(directory, &["commit", "--message=Log"]);
 }
 
+/// Commits a log of `beta` that says since when sessions are held.
+fn commit_switch_on(directory: &Path, since: &str) {
+    let switch_on = format!(
+        r#"{{"subject":"beta","type":"holding","topic":"holding","title":"On","text":"On.","time":"2026-12-01T00:00:00Z","audience":"team","enforce_from":"{since}"}}"#
+    );
+
+    std::fs::create_dir_all(directory.join("store/beta")).unwrap();
+    std::fs::write(
+        directory.join("store/beta/log.jsonl"),
+        format!("{switch_on}\n"),
+    )
+    .unwrap();
+
+    git(directory, &["add", "--all"]);
+    git(directory, &["commit", "--message=Log"]);
+}
+
 /// The JSON of a mark on `local_1` for this reason.
 fn mark(reason: &str) -> String {
     format!(
@@ -508,6 +525,63 @@ fn scan_tells_and_marks_even_if_the_other_cant_be_done() {
 }
 
 /// Programs from before marks had reasons take every mark for a stopped reply's.
+/// A machine without the setting has to hold a new subject's stopped session too, before the stop is
+/// recorded and after.
+#[test]
+fn holding_counts_for_every_subject_if_any_log_says_it_is_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let run = |arguments: &[&str]| {
+        let finished = run(program(directory, arguments));
+
+        assert!(finished.status.success(), "{finished:?}");
+
+        String::from_utf8(finished.stdout).unwrap()
+    };
+
+    make_store(directory);
+    write_stops(directory, &["m1"]);
+    commit_switch_on(directory, "2026-12-01T00:00:00Z");
+
+    // This was read from the session after the stop.
+    commit_log(
+        directory,
+        r#"{"subject":"alpha","type":"summary","topic":"notes","title":"Notes","text":"Text","time":"2026-12-01T13:00:00Z","audience":"team","source":{"session":"local_1","transcript":"t1"}}
+"#,
+    );
+
+    let is_held = || {
+        let turns = run(&[
+            "claude-code",
+            "turns",
+            "local_1",
+            "--subject=alpha",
+            "--sessions-dir=records",
+            "--projects-dir=projects",
+        ]);
+
+        turns.starts_with("[flagged")
+    };
+
+    assert!(is_held());
+    assert!(run(&["snapshot", "--subject=alpha"]).contains("Notes"));
+
+    let scan = start_scan(directory, TELL, "").wait().unwrap();
+
+    assert!(scan.success());
+    assert!(is_held());
+    assert!(!run(&["snapshot", "--subject=alpha"]).contains("Notes"));
+    assert!(list(directory, "contamination").contains(r#""held": true"#));
+
+    // The Python goes by this log alone.
+    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+
+    assert!(
+        log.contains(r#""enforce_from":"2026-12-01T00:00:00Z""#),
+        "{log}"
+    );
+}
+
 #[test]
 fn flag_list_has_only_stopped_replies_by_the_early_names() {
     let directory = tempfile::tempdir().unwrap();
@@ -609,6 +683,11 @@ fn hold_says_if_nothing_is_held_yet() {
     assert!(warning("hold", "").contains("nothing is held yet"));
     assert_eq!(warning("clear", ""), "");
     assert_eq!(warning("hold", "2026-12-01T00:00:00Z"), "");
+
+    // Another subject's log says since when.
+    commit_switch_on(directory, "2026-12-01T00:00:00Z");
+
+    assert_eq!(warning("hold", ""), "");
 }
 
 /// A session can have a mark for each of several reasons, and a person decides on one of them.

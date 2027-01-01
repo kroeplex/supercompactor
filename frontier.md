@@ -55,8 +55,8 @@ here to 1.0:
   From a single branch, it reads what was added since a cursor.
 - It makes a store, and adds records to it in one commit, with one more on the branch's
   chain of asks if any is new. What was left by a process that died is cleared first.
-- It judges which sessions a subject's marks hold, and over which times, by the log and by
-  this machine's setting.
+- It judges which sessions a subject's marks hold, and over which times. Since when sessions
+  are held counts for the whole store, by every subject's log and this machine's setting.
 - It shows how a subject stands, as Markdown or JSON, and leaves out what was read from a
   session while it was held.
 - It indexes a transcript, with its subagents', and keeps that in a cache, so that only
