@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from supercompactor import GitStore
 from supercompactor import _flagging
@@ -42,15 +43,16 @@ _STOPPED = '2026-12-01T12:00:00Z'
     ],
 )
 def test_find_differences(old: str, new: str, places: list[str]) -> None:
-    assert sorted(_differences.find_differences(old.encode(), new.encode())) == places
+    found = _differences.find_differences(old.encode(), new.encode())
+    assert sorted(difference.place for difference in found) == places
 
 
 def test_find_differences__quotes_only_when_asked() -> None:
     old, new = (json.dumps({'text': text}).encode() for text in (_SECRET, 'other'))
-    assert _differences.find_differences(old, new) == ['$.text']
-    assert _differences.find_differences(old, new, show=True) == [
-        f'$.text: \'{_SECRET}\' -> \'other\''
-    ]
+    (hidden,) = _differences.find_differences(old, new)
+    assert hidden.place == '$.text'
+    (shown,) = _differences.find_differences(old, new, show=True)
+    assert shown.place == f'$.text: \'{_SECRET}\' -> \'other\''
 
 
 def test_answer() -> None:
@@ -191,6 +193,7 @@ async def test_main__allows_a_new_field_only_if_it_s_named(
     assert 'stdout: $[0].digest is new\n' in capsys.readouterr().out
     allowed = '--new-field=digest'
     assert compare.main([_CURRENT, altered, *arguments, allowed]) == 0
+    assert ' bytes, new fields: digest\n' in capsys.readouterr().out
     assert compare.main([altered, _CURRENT, *arguments, allowed]) == 1
     assert 'stdout: $[0].digest is missing\n' in capsys.readouterr().out
 
@@ -214,7 +217,7 @@ async def test_main__says_where_a_record_differs(
     [
         (
             _alter_records('[*records, records[-1]]'),
-            'mark 1: records of alpha/log.jsonl: 2 lines, not 1',
+            'mark 1: records of alpha/log.jsonl: 3 lines, not 2',
         ),
         (
             _alter_records('[x.model_copy(update={"evidence": ()}) for x in records]'),
@@ -229,6 +232,19 @@ async def test_main__says_where_a_record_differs(
             'the marks as the version that wrote them reads them: $[0].held',
         ),
         (_alter_marks('del mark["since"]'), 'mark 1: exit status: $: 0 -> 2'),
+        (_alter_marks('mark["held"] = False'), 'the marks: $[0].held'),
+        (
+            _alter_marks('mark["holds"] = []'),
+            'the marks: $[0].holds has 0 items, not 1',
+        ),
+        (
+            'from datetime import timedelta\n'
+            + _alter_records(
+                '[x.model_copy(update={"time": x.time + timedelta(hours=9)})'
+                ' for x in records]'
+            ),
+            'mark 1: records of alpha/log.jsonl: line 1: $.time; line 2: $.time',
+        ),
     ],
 )
 @pytest.mark.timeout(60)
@@ -244,6 +260,24 @@ async def test_main__finds_a_wrong_decision(
     only = '--only=^contamination clear$'
     assert compare.main([_CURRENT, altered, *arguments, only]) == 1
     assert f'          {found}\n' in capsys.readouterr().out
+
+
+@pytest.mark.timeout(60)
+async def test_main__says_if_a_decision_lists_more_stops(
+    tmp_path: Path, store_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = await _make_arguments(tmp_path, store_dir)
+    more = '*(y.model_copy(update={"message": "a1"}) for y in x.evidence)'
+    altered = _make_altered(
+        tmp_path,
+        _alter_records(
+            '[x.model_copy(update={"evidence": (*x.evidence, ' + more + ')})'
+            ' for x in records]'
+        ),
+    )
+    only = '--only=^contamination clear$'
+    assert compare.main([_CURRENT, altered, *arguments, only]) == 0
+    assert ', mark 1: stops: 1 more in NEW\n' in capsys.readouterr().out
 
 
 @pytest.mark.timeout(60)
@@ -357,6 +391,18 @@ def test_Bench__normalize__keeps_a_time_s_format(tmp_path: Path) -> None:
         b'2027-01-01T07:30:00Z 2027-01-01T07:31:02.345+00:00 2027-01-01T07:29:59Z'
     ) == (b'0000-00-00T00:00:00Z 0000-00-00T00:00:00.000+00:00 2027-01-01T07:29:59Z')
     assert bench.normalize(b'2027-99-01T07:30:00Z') == b'2027-99-01T07:30:00Z'
+
+
+def test_Bench__normalize__keeps_a_time_from_far_ahead(tmp_path: Path) -> None:
+    inputs = _copies.Inputs(tmp_path, tmp_path, tmp_path, tmp_path, ())
+    now = datetime.now(UTC)
+    bench = compare.Bench(inputs, tmp_path, 1, started=now)
+    soon, late = (
+        (now + timedelta(seconds=seconds)).isoformat(timespec='seconds').encode()
+        for seconds in (2, 60)
+    )
+    assert bench.normalize(soon) == b'0000-00-00T00:00:00+00:00'
+    assert bench.normalize(late) == late
 
 
 def test_Bench__stop__lets_nothing_start_later(tmp_path: Path) -> None:

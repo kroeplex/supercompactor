@@ -22,8 +22,29 @@ async def test_describe_changes(store_dir: Path) -> None:
         'commits': 'alpha: needs_user release_notes\nbeta: summary release_notes',
         'asks on refs/needs/main': 'alpha: needs_user release_notes',
         'refs': ('HEAD moved on\nrefs/heads/main moved on\nrefs/needs/main is new'),
+        'number of commits': '1',
         'files that differ from the last commit': '',
+        'locks left': '',
     }
+
+
+async def test_describe_changes__is_the_same_with_any_git_config(
+    tmp_path: Path, store_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    before = _written.read_refs(store_dir)
+    await store.append([_ASK])
+    changes = _written.describe_changes(store_dir, before)
+    config = tmp_path / 'gitconfig'
+    config.write_text(
+        '[color]\nui = always\n'
+        '[diff]\nexternal = true\nnoprefix = true\n'
+        '[log]\nshowSignature = true\n'
+        '[status]\nshort = true\nbranch = true\n'
+    )
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
+    assert _written.describe_changes(store_dir, before) == changes
 
 
 @pytest.mark.parametrize(
@@ -66,6 +87,12 @@ async def test_describe_changes(store_dir: Path) -> None:
             'refs',
             'refs/heads/main was rewritten',
         ),
+        (
+            'git commit -q --allow-empty --allow-empty-message -m ""',
+            'number of commits',
+            '1',
+        ),
+        ('touch .git/refs/heads/main.lock', 'locks left', 'refs/heads/main.lock'),
     ],
 )
 async def test_describe_changes__shows_damage(

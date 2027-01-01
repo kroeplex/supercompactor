@@ -8,6 +8,15 @@ from tests import _copies
 
 _NEEDS = 'refs/needs/'
 
+_DIFF_OPTIONS = (
+    *('--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--text'),
+    *('--unified=0', '--src-prefix=a/', '--dst-prefix=b/'),
+)
+"""What keeps the user's git config from changing how a diff looks."""
+
+_LOG_OPTIONS = ('--no-color', '--no-show-signature')
+"""The same for a log."""
+
 _NO_NEWLINE = '\\'
 """How git starts the line that says a file doesn't end in a newline."""
 
@@ -26,7 +35,7 @@ def _list_records(store: Path, before: str) -> dict[str, list[str]]:
     records: dict[str, list[str]] = {}
     path = ''
     for line in _copies.run_git(
-        store, 'diff', '--unified=0', '--no-renames', '--text', before, 'HEAD'
+        store, 'diff', *_DIFF_OPTIONS, before, 'HEAD'
     ).splitlines():
         if line.startswith(('--- a/', '+++ b/')):
             path = line[len('+++ b/') :]
@@ -42,14 +51,16 @@ def _list_records(store: Path, before: str) -> dict[str, list[str]]:
 def _list_named(store: Path, *commits: str) -> list[str]:
     """Each record that these commits' titles name. Which commit a record went in is a
     matter of timing, so that isn't told."""
-    titles = _copies.run_git(store, 'log', '--format=%s', *commits).splitlines()
+    titles = _copies.run_git(
+        store, 'log', *_LOG_OPTIONS, '--format=%s', *commits
+    ).splitlines()
     return sorted(name for title in titles for name in title.split('; ') if name)
 
 
 def _list_asks(store: Path, commit: str) -> list[str]:
     """The asks that a commit of a chain names, and whether the commit that it says has
     them does."""
-    body = _copies.run_git(store, 'log', '-1', '--format=%b', commit)
+    body = _copies.run_git(store, 'log', *_LOG_OPTIONS, '-1', '--format=%b', commit)
     holder = body.partition('Commit: ')[2].split()
     held: list[str] = []
     with contextlib.suppress(subprocess.CalledProcessError):
@@ -74,6 +85,17 @@ def _describe_ref(store: Path, before: str | None, after: str | None) -> str:
     return description
 
 
+def _list_locks(store: Path) -> list[str]:
+    """The files that keep git from writing. Its upkeep in the background can have one
+    among the objects, and the store's own lock stays there by design."""
+    directory = store / '.git'
+    return sorted(
+        str(path.relative_to(directory))
+        for path in directory.rglob('*.lock')
+        if path.name != 'supercompactor.lock' and 'objects' not in path.parts
+    )
+
+
 def describe_changes(store: Path, before: Mapping[str, str]) -> dict[str, str]:
     """What a store got since its refs were as ``before``, each part by a name."""
     after = read_refs(store)
@@ -96,6 +118,11 @@ def describe_changes(store: Path, before: Mapping[str, str]) -> dict[str, str]:
             )
             for ref, commits in chains.items()
         },
+        'number of commits': [
+            _copies.run_git(
+                store, 'rev-list', '--count', f'{before['HEAD']}..HEAD'
+            ).strip()
+        ],
         'refs': [
             f'{ref} {_describe_ref(store, before.get(ref), after.get(ref))}'
             for ref in sorted({*before, *after})
@@ -103,5 +130,6 @@ def describe_changes(store: Path, before: Mapping[str, str]) -> dict[str, str]:
         'files that differ from the last commit': _copies.run_git(
             store, 'status', '--porcelain', '--untracked-files=all'
         ).splitlines(),
+        'locks left': _list_locks(store),
     }
     return {name: '\n'.join(lines) for name, lines in parts.items()}

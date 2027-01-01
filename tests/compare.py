@@ -43,25 +43,27 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from tests import _copies
 from tests import _differences
+from tests import _outcomes
 from tests import _written
 from tests._copies import Inputs
 from tests._copies import Subject
 from tests._differences import Json
+from tests._outcomes import Comparison
+from tests._outcomes import Outcome
 from typing import IO
+from typing import Self
 
 _TIME = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)'
 
 _STAND_IN = Path(__file__).with_name('_digesting_model.py')
 """What answers ``drive``'s calls."""
-
-_PUBLIC_OUTPUTS = ('exit status', 'caught up in time')
-"""How the names end of outputs that hold nothing private, so that a report can always
-quote them."""
 
 _APPENDED: tuple[dict[str, Json], ...] = (
     {
@@ -88,11 +90,26 @@ _APPENDED: tuple[dict[str, Json], ...] = (
 _PERSON = 'compare'
 """Who clears and holds marks."""
 
-_JUDGED = ('subject', 'session', 'reason', 'state', 'held')
-"""What both versions have to make of a mark that either of them wrote."""
+_MARK = ('subject', 'session', 'reason')
+"""The fields that name a mark."""
 
-_MAX_PLACES = 5
-"""How many places a report names for each output that differs."""
+_JUDGED = (*_MARK, 'state', 'held', 'since', 'unreadable', 'history', 'holds')
+"""What both versions have to make of a mark that either of them wrote. That leaves out
+its stops, as ``NEW`` can know of more."""
+
+_HELD_SINCE = '2000-01-01T00:00:00Z'
+"""A time from before any stop."""
+
+_MAX_AHEAD = timedelta(seconds=5)
+"""How far past the clock a version can write a time, as after one of the same second."""
+
+_GOING_BY_MARKS = (
+    'status',
+    'snapshot',
+    'contamination list',
+    'claude-code turns --subject',
+)
+"""How the commands start that only read, and show a held session in another way."""
 
 _MAX_CHARS = 100_000
 """The most a window holds, as ``drive`` reads one by default."""
@@ -120,36 +137,11 @@ class Version:
     name: str
     command: tuple[str, ...]
 
-
-@dataclass
-class Outcome:
-    """What one version did with a command."""
-
-    outputs: dict[str, bytes] = field(default_factory=dict)
-    """What it printed, how it exited and what it wrote, each by a name."""
-
-    stops: dict[str, set[str]] = field(default_factory=dict)
-    """The stops that each of its decisions lists. ``NEW`` can know of more than ``OLD``,
-    but a stop that isn't listed isn't decided on."""
-
-    had_nothing_to_do: bool = False
-
-    seconds: float = 0
-    """Processor time."""
-
-    memory: int = 0
-    """The most it held, in bytes."""
-
-    notes: list[str] = field(default_factory=list)
-    """What to say of it even if nothing differs."""
-
-    def list_failures(self) -> list[str]:
-        """Each exit status other than 0, by its name."""
-        return [
-            f'{name}: {status.decode()}'
-            for name, status in self.outputs.items()
-            if name.endswith('exit status') and status != b'0'
-        ]
+    def hold(self) -> Self:
+        """The same version, with marked sessions held, whatever this machine or a store
+        says."""
+        setting = f'SUPERCOMPACTOR_ENFORCE_FLAGS_FROM={_HELD_SINCE}'
+        return replace(self, command=('env', setting, *self.command))
 
 
 @dataclass(frozen=True)
@@ -159,40 +151,6 @@ class Case:
     command: str
     perform: Callable[[Version], Outcome]
     subject: str | None = None
-
-
-# ------------------------------------------------------------------ Differences
-
-
-def _compare(
-    old: Outcome,
-    new: Outcome,
-    show: bool,
-    new_fields: Collection[str],
-) -> list[str]:
-    """Each output that differs, with the places."""
-    lines = []
-    for name in sorted(old.outputs.keys() | new.outputs.keys()):
-        if name not in old.outputs or name not in new.outputs:
-            places = ['only one version has it']
-        else:
-            places = _differences.find_differences(
-                old.outputs[name],
-                new.outputs[name],
-                show or name.endswith(_PUBLIC_OUTPUTS),
-                new_fields,
-            )
-        if places:
-            more = len(places) - _MAX_PLACES
-            lines.append(
-                f'{name}: {'; '.join(places[:_MAX_PLACES])}'
-                + (f'; and {more} more' if more > 0 else '')
-            )
-    for name, stops in old.stops.items():
-        missing = stops - new.stops.get(name, set())
-        if missing:
-            lines.append(f'{name}: {len(missing)} of {len(stops)} are missing')
-    return lines
 
 
 # ---------------------------------------------------------------------- Running
@@ -326,12 +284,13 @@ class Bench:
         except ValueError:
             # It only looks like a time, as in a session about parsing them.
             stamp = datetime.min.replace(tzinfo=UTC)
-        is_new = stamp >= self.started.replace(microsecond=0)
+        latest = datetime.now(UTC) + _MAX_AHEAD
+        is_new = self.started.replace(microsecond=0) <= stamp <= latest
         return re.sub(r'\d', '0', match[0]) if is_new else match[0]
 
     def normalize(self, output: bytes, home: Path | None = None) -> bytes:
         """An output without what has to differ: a version's own directory, and the
-        digits of any time since this began. A time's format stays."""
+        digits of any time between when this began and now. A time's format stays."""
         if home is not None:
             output = output.replace(os.fsencode(home), b'$HOME')
         text = output.decode('utf-8', 'surrogateescape')
@@ -505,17 +464,18 @@ class Bench:
                 for mark in (listed if isinstance(listed, list) else [])
                 if isinstance(mark, dict)
             ),
-            key=lambda mark: [str(mark.get(key)) for key in _JUDGED],
+            key=lambda mark: [str(mark.get(key)) for key in _MARK],
         )
         judged = [{key: mark.get(key) for key in _JUDGED} for mark in marks]
-        outcome.outputs[name] = json.dumps(judged).encode()
+        outcome.outputs[name] = self.normalize(json.dumps(judged).encode())
         outcome.outputs[f'{name}: exit status'] = str(status).encode()
         return marks
 
     def decide(self, name: str, version: Version) -> Outcome:
-        """Clear or hold every mark that stands, as a person. Then both versions read
-        what this one wrote."""
+        """Clear or hold every mark that stands, as a person, where marked sessions are
+        held. Then both versions read what this one wrote."""
         outcome = Outcome()
+        version = version.hold()
         store = self._copy_own_store(version)
         marks = self._add_marks(outcome, version, store, 'the marks')
         standing = [mark for mark in marks if mark.get('state') != 'cleared']
@@ -535,7 +495,7 @@ class Bench:
             )
             self._add_changes(outcome, store, before, prefix)
             _set_stops_apart(outcome, prefix)
-        for reader in self.versions:
+        for reader in (reader.hold() for reader in self.versions):
             who = (
                 'the version that wrote them'
                 if reader == version
@@ -614,6 +574,8 @@ class Bench:
         self._add_answers(outcome, answers, home)
         _add_notes(outcome)
         self._add_changes(outcome, store, before)
+        # Which subjects' records go in together is a matter of timing.
+        del outcome.outputs['number of commits']
         return outcome
 
     def _add_answers(self, outcome: Outcome, answers: Path, home: Path) -> None:
@@ -675,6 +637,26 @@ def _add_notes(outcome: Outcome) -> None:
 # ------------------------------------------------------------------------ Cases
 
 
+def _reading(
+    bench: Bench,
+    args: Sequence[str],
+    stdin: bytes = b'',
+) -> Callable[[Version], Outcome]:
+    return lambda version: bench.read(*args, version=version, stdin=stdin)
+
+
+def _list_settings(case: Case) -> Iterator[Case]:
+    """The case by this machine's setting of since when marked sessions are held, and, if
+    it goes by that, with them held."""
+    yield case
+    if case.command.startswith(_GOING_BY_MARKS):
+        yield replace(
+            case,
+            command=f'{case.command} while holding',
+            perform=lambda version: case.perform(version.hold()),
+        )
+
+
 def _list_store_cases(bench: Bench) -> Iterator[Case]:
     store = f'--store={bench.inputs.store}'
     states = f'--states={bench.inputs.states}'
@@ -694,44 +676,43 @@ def _list_store_cases(bench: Bench) -> Iterator[Case]:
         ('flag', 'list', '--json', store),
     ):
         named = [arg.split('=')[0] for arg in args if arg not in (store, states)]
-        yield Case(' '.join(named), functools.partial(_read, bench, args, b''))
+        yield from _list_settings(Case(' '.join(named), _reading(bench, args)))
 
 
-def _list_subject_cases(bench: Bench, subject: Subject) -> Iterator[Case]:
+def _list_turns_cases(
+    bench: Bench, subject: Subject
+) -> Iterator[tuple[str, tuple[str, ...]]]:
+    """Each way to read turns that's tried: its name, and the options."""
     current = subject.transcripts[-1]
     middle = find_message(current, 0.5)
     late, later = find_message(current, 0.1), find_message(current, 0.05)
     saved = bench.inputs.states / subject.name / 'cursor'
     mark = (f'--store={bench.inputs.store}', f'--subject={subject.name}')
     limit = f'--max-chars={_MAX_CHARS}'
-    turns: list[tuple[str, tuple[str, ...]]] = [('turns', (limit,))]
+    yield 'turns', (limit,)
     if saved.exists():
         cursor = saved.read_text(encoding='utf-8').strip()
-        turns.append(('turns --after the cursor', (f'--after={cursor}', *mark)))
+        yield 'turns --subject --after the cursor', (f'--after={cursor}', *mark)
+    else:
+        yield 'turns --subject', (limit, *mark)
     if middle is not None:
-        turns.append(('turns --after the middle', (f'--after={middle.uuid}', limit)))
+        yield 'turns --after the middle', (f'--after={middle.uuid}', limit)
     if late is not None and later is not None:
-        turns.append(
-            ('turns --from --until', (f'--from={late.time}', f'--until={later.time}'))
-        )
+        yield 'turns --from --until', (f'--from={late.time}', f'--until={later.time}')
+
+
+def _list_subject_cases(bench: Bench, subject: Subject) -> Iterator[Case]:
     for name, args in (
         ('transcript', ()),
         ('transcript --all', ('--all',)),
         ('stops', ()),
-        *turns,
+        *_list_turns_cases(bench, subject),
     ):
         command = ('claude-code', name.split()[0], *args, *bench.inputs.where)
-        yield Case(
-            f'claude-code {name}',
-            functools.partial(_read, bench, (*command, subject.session), b''),
-            subject.name,
-        )
-    end = current.read_bytes()[-_BLANKED_BYTES:]
-    yield Case('blank', functools.partial(_read, bench, ('blank',), end), subject.name)
-
-
-def _read(bench: Bench, args: Sequence[str], stdin: bytes, version: Version) -> Outcome:
-    return bench.read(*args, version=version, stdin=stdin)
+        perform = _reading(bench, (*command, subject.session))
+        yield from _list_settings(Case(f'claude-code {name}', perform, subject.name))
+    end = subject.transcripts[-1].read_bytes()[-_BLANKED_BYTES:]
+    yield Case('blank', _reading(bench, ('blank',), end), subject.name)
 
 
 def list_cases(bench: Bench) -> Iterator[Case]:
@@ -751,6 +732,17 @@ def list_cases(bench: Bench) -> Iterator[Case]:
 # ----------------------------------------------------------------------- Report
 
 
+def _judge(old: Outcome, last: Comparison) -> str:
+    """The word that a case's line starts with."""
+    if last.differences:
+        verdict = 'DIFFERS'
+    elif old.had_nothing_to_do:
+        verdict = 'NOTHING'
+    else:
+        verdict = 'same   '
+    return verdict
+
+
 @dataclass
 class Report:
     """Prints each case as it ends, and the totals."""
@@ -763,30 +755,29 @@ class Report:
         case: Case,
         old: Outcome,
         new: Outcome,
-        tries: Sequence[Sequence[str]],
+        tries: Sequence[Comparison],
     ) -> None:
         """Print what one or two tries of a case found to differ."""
         totals = self.costs.setdefault(case.command, (Outcome(), Outcome()))
         for total, outcome in zip(totals, (old, new)):
             total.seconds += outcome.seconds
             total.memory = max(total.memory, outcome.memory)
-        failures = [] if tries[-1] else old.list_failures()
-        if tries[-1]:
-            verdict = 'DIFFERS'
-        elif old.had_nothing_to_do:
-            verdict = 'NOTHING'
-        else:
-            verdict = 'same   '
+        last = tries[-1]
+        failures = [] if last.differences else old.list_failures()
+        verdict = _judge(old, last)
         self.counts[verdict] += 1
         self.counts['failed'] += bool(failures)
-        self.counts['second'] += len(tries) > 1 and not tries[-1]
+        matched_late = len(tries) > 1 and not last.differences
+        self.counts['second'] += matched_late
         where = f' ({case.subject})' if case.subject else ''
-        size = sum(map(len, old.outputs.values()))
-        notes = [f'{size:,} bytes', *old.notes]
-        if len(tries) > 1 and not tries[-1]:
-            notes.append('same on the second try')
+        notes = [
+            f'{sum(map(len, old.outputs.values())):,} bytes',
+            *old.notes,
+            *last.notes,
+            *(['same on the second try'] if matched_late else []),
+        ]
         print(f'{verdict} {case.command}{where}: {', '.join(notes)}')
-        for line in [*(tries[-1] or tries[0]), *failures]:
+        for line in [*(last.differences or tries[0].differences), *failures]:
             print(f'          {line}')
         sys.stdout.flush()
 
@@ -836,10 +827,10 @@ def compare(
     with ThreadPoolExecutor(len(bench.versions)) as pool, _stopping(bench):
         for case in list_cases(bench):
             if only.search(case.command):
-                tries: list[list[str]] = []
-                while len(tries) < 2 and (not tries or tries[-1]):
+                tries: list[Comparison] = []
+                while len(tries) < 2 and (not tries or tries[-1].differences):
                     old, new = pool.map(case.perform, bench.versions)
-                    tries.append(_compare(old, new, show, new_fields))
+                    tries.append(_outcomes.compare(old, new, show, new_fields))
                 report.add(case, old, new, tries)
     changed = before ^ _copies.list_files(bench.inputs.store, bench.inputs.states)
     if changed:
