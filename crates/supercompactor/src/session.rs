@@ -173,33 +173,38 @@ impl Session {
         self.prior.iter().chain(&self.current).collect()
     }
 
-    /// Its transcripts, oldest first, the one that it's writing last. An earlier one that's gone
-    /// is left out, unless transcripts of its subagents are still there.
-    pub fn transcripts(&self, projects: &Listing) -> Result<Vec<Transcript>, SessionError> {
-        let current = self.current.as_ref().ok_or_else(|| {
+    /// The transcript that it's writing, whatever has become of the earlier ones.
+    pub fn current_transcript(&self, projects: &Listing) -> Result<Transcript, SessionError> {
+        let id = self.current.as_ref().ok_or_else(|| {
             if self.prior.is_empty() {
                 SessionError::NoTranscriptYet(self.id.clone())
             } else {
                 SessionError::NoCurrentTranscript(self.id.clone())
             }
         })?;
+        let current = projects.find(id)?;
 
-        let found: Result<Vec<Transcript>, Unreadable> = self
-            .transcript_ids()
-            .into_iter()
-            .map(|id| projects.find(id))
-            .collect();
-
-        let mut transcripts = found?;
-
-        if transcripts.last().is_none_or(|last| last.path.is_none()) {
-            Err(SessionError::NoTranscript(current.clone()))
+        if current.path.is_some() {
+            Ok(current)
         } else {
-            transcripts
-                .retain(|transcript| transcript.path.is_some() || !transcript.subagents.is_empty());
-
-            Ok(transcripts)
+            Err(SessionError::NoTranscript(id.clone()))
         }
+    }
+
+    /// Its transcripts, oldest first, the one that it's writing last. An earlier one that's gone
+    /// is left out, unless transcripts of its subagents are still there.
+    pub fn transcripts(&self, projects: &Listing) -> Result<Vec<Transcript>, SessionError> {
+        let current = self.current_transcript(projects)?;
+
+        let earlier: Result<Vec<Transcript>, Unreadable> =
+            self.prior.iter().map(|id| projects.find(id)).collect();
+
+        let mut transcripts = earlier?;
+        transcripts
+            .retain(|transcript| transcript.path.is_some() || !transcript.subagents.is_empty());
+        transcripts.push(current);
+
+        Ok(transcripts)
     }
 }
 
@@ -211,9 +216,14 @@ impl Records {
 
         for outer in self.outer()? {
             for directory in outer.inside()? {
-                let place = directory.join(&file);
+                // By the names that the directory has, as some systems open a file by its name in
+                // other letter case, and then the session's marks wouldn't be found.
+                let files = directory.inside()?;
+                let named = files.iter().find(|place| *place.name() == *file);
 
-                if let Some(json) = place.read()? {
+                if let Some(place) = named
+                    && let Some(json) = place.read()?
+                {
                     let record = Session::parse(session, &json).map_err(|fault| {
                         SessionError::BrokenRecord {
                             path: place.path().to_path_buf(),
@@ -435,6 +445,24 @@ mod tests {
     }
 
     #[test]
+    fn find_takes_no_id_in_other_letter_case() {
+        let tree = tempfile::tempdir().unwrap();
+        testing::write(
+            &tree.path().join("a/b/local_1.json"),
+            r#"{"sessionId": "local_1", "cliSessionId": "a1"}"#,
+        );
+        let records = Records::Directory(tree.path().to_path_buf());
+
+        assert!(records.find(&id("local_1")).is_ok());
+
+        // Some systems would open the file by this name too.
+        assert!(matches!(
+            records.find(&id("LOCAL_1")),
+            Err(SessionError::NoRecord { .. })
+        ));
+    }
+
+    #[test]
     fn find_fails_on_a_broken_record_even_beside_another() {
         let tree = tempfile::tempdir().unwrap();
         let broken = record(tree.path(), "a", r#""cliSessionId": "#);
@@ -577,5 +605,28 @@ mod tests {
                 .to_string(),
             "session local_1 has no current transcript, only earlier ones"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_transcript_doesnt_need_the_earlier_ones() {
+        let tree = tempfile::tempdir().unwrap();
+        let current = testing::write(&tree.path().join("a/c3.jsonl"), "");
+
+        // A link to what isn't there may not be a transcript that's gone.
+        std::os::unix::fs::symlink(tree.path().join("nowhere"), tree.path().join("a/a1.jsonl"))
+            .unwrap();
+
+        let listing = Projects(tree.path().to_path_buf()).list().unwrap();
+        let session = session("c3", &["a1"]);
+
+        assert_eq!(
+            session.current_transcript(&listing).unwrap().path,
+            Some(current)
+        );
+        assert!(matches!(
+            session.transcripts(&listing),
+            Err(SessionError::Unreadable(_))
+        ));
     }
 }

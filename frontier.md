@@ -66,7 +66,9 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
   what was added is read.
 - From the indexes of a session's transcripts, it tells when its turns ended, what the
   safeguards stopped, and what its latest turn left open.
-- It blanks keys and tokens, and the `supercompactor-cli` crate has the first command,
-  `blank`, which the suite also runs against.
+- It blanks keys and tokens.
 - It reads a session's turns, after a message, within a time range or up to a size, as
   they're printed for a model.
+- The `supercompactor-cli` crate has the commands `blank`, and `claude-code`'s
+  `transcript`, `stops` and `turns`, which hold back a session that was stopped. The suite
+  also runs against `blank`.

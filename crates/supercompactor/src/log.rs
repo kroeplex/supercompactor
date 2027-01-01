@@ -176,8 +176,8 @@ fn merge(branches: Vec<Vec<LogLine>>) -> Vec<LogLine> {
         .collect()
 }
 
-/// A subject's log: what every branch has of it.
-#[derive(Debug)]
+/// A subject's log: what every branch has of it. By default, that's nothing.
+#[derive(Debug, Default)]
 pub struct Log {
     lines: Vec<LogLine>,
 

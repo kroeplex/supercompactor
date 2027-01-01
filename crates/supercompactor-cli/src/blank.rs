@@ -2,11 +2,12 @@
 
 use std::io;
 use std::io::Read as _;
-use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::Context as _;
 use supercompactor::secrets;
+
+use crate::output;
 
 pub fn description() -> String {
     format!(
@@ -22,11 +23,5 @@ pub fn run() -> anyhow::Result<ExitCode> {
         .read_to_end(&mut text)
         .context("reading stdin")?;
 
-    let mut output = io::stdout().lock();
-    output
-        .write_all(&secrets::blank_bytes(&text))
-        .and_then(|()| output.flush())
-        .context("writing to stdout")?;
-
-    Ok(ExitCode::SUCCESS)
+    output::finish(&secrets::blank_bytes(&text))
 }

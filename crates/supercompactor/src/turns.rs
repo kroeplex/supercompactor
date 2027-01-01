@@ -30,6 +30,10 @@ pub struct Request {
     /// Only messages from before this time, or from an unknown one.
     pub until: Option<DateTime<Utc>>,
 
+    /// When a person last cleared the session, if that was ever held. Nothing from before is
+    /// read, and a compaction's summary is left out, as it can retell that.
+    pub cleared: Option<DateTime<Utc>>,
+
     /// How many characters may be printed, newlines included.
     pub max_chars: Option<usize>,
 }
@@ -39,6 +43,7 @@ impl Request {
     fn takes(&self, time: Option<DateTime<Utc>>) -> bool {
         let is_late_enough = self
             .since
+            .max(self.cleared)
             .is_none_or(|since| time.is_some_and(|time| time >= since));
         let is_early_enough = self
             .until
@@ -170,7 +175,7 @@ pub enum ReadError {
 /// Reads the messages that are asked for. Each is filtered by its own time, since a session's
 /// transcripts aren't always in the order of their times.
 pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError> {
-    let is_bounded = request.after.is_some() || request.since.is_some();
+    let is_bounded = request.after.is_some() || request.since.max(request.cleared).is_some();
     let current = (!is_bounded).then(|| history.current());
     let history = current.as_ref().unwrap_or(history);
 
@@ -191,7 +196,7 @@ pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError
             again::entry(file, unread.message.place, |entry| {
                 let is_same = MessageId::of_entry(entry).as_ref() == Some(unread.id);
 
-                is_same.then(|| Printed::of(entry, &agent_calls))
+                is_same.then(|| Printed::of(entry, &agent_calls, request.cleared.is_some()))
             })
         })?;
 
@@ -330,6 +335,57 @@ mod tests {
         assert_eq!(printed(Some(noon(2)), None), [1, 4, 5, 6]);
         assert_eq!(printed(Some(noon(2)), Some(noon(4))), [1, 4, 5]);
         assert_eq!(printed(None, Some(noon(2))), [2, 3]);
+    }
+
+    #[test]
+    fn read_has_nothing_from_before_a_clear_nor_what_retells_it() {
+        let summary = prompt("m3", 3).replace(r#""uuid""#, r#""isCompactSummary": true, "uuid""#);
+        let session = Session::new(&[
+            &[prompt("m1", 1), prompt("m2", 3)],
+            &[prompt("m4", 1), summary, prompt("m5", 4)],
+        ]);
+
+        let printed = |request: Request| {
+            let turns = turns(&session, &request);
+
+            (stamped(&turns), turns.texts.concat())
+        };
+        let cleared = |day, request| Request {
+            cleared: Some(noon(day)),
+            ..request
+        };
+
+        // The later of the two counts, and earlier transcripts do too.
+        for request in [
+            cleared(2, Request::default()),
+            cleared(2, after("m1")),
+            cleared(
+                2,
+                Request {
+                    since: Some(noon(1)),
+                    ..Request::default()
+                },
+            ),
+            cleared(
+                1,
+                Request {
+                    since: Some(noon(2)),
+                    ..Request::default()
+                },
+            ),
+        ] {
+            let (stamps, texts) = printed(request);
+
+            assert_eq!(stamps, ["t1 m2", "t2 m3", "t2 m5"]);
+            assert!(texts.contains("compacted: [left out,"), "{texts}");
+            assert!(!texts.contains("This is m3"), "{texts}");
+        }
+
+        assert!(
+            printed(Request::default())
+                .1
+                .contains("compacted: This is m3.")
+        );
     }
 
     #[test]
