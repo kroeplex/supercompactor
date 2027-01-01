@@ -61,6 +61,7 @@ to 1.0:
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
 - It reads a subject's log from every branch of a store, and says what of it can't be read.
+  From a single branch, it reads what was added since a cursor.
 - It judges which sessions a subject's marks hold, and over which times, by the log and by
   this machine's setting.
 - It indexes a transcript, with its subagents', and keeps that in a cache, so that only

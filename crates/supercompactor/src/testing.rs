@@ -456,8 +456,13 @@ pub struct Repo(tempfile::TempDir);
 impl Repo {
     /// An empty one, with `main` checked out.
     pub fn new() -> Self {
+        Self::with(&[])
+    }
+
+    /// An empty one that `git init` makes with these options.
+    pub fn with(options: &[&str]) -> Self {
         let repo = Self(tempfile::tempdir().unwrap());
-        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&[&["init", "-q", "-b", "main"], options].concat());
 
         repo
     }

@@ -13,6 +13,7 @@ pub mod name;
 pub mod record;
 pub mod git;
 pub mod log;
+pub mod stream;
 pub mod store;
 pub mod holding;
 pub mod marks;

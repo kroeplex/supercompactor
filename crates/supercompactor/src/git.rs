@@ -9,6 +9,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
+
+use sha1::Digest;
+use sha1::Sha1;
+use sha2::Sha256;
 
 use crate::files::Place;
 use crate::files::Unreadable;
@@ -108,6 +113,69 @@ fn split_file(printed: &[u8]) -> Option<(Option<Vec<u8>>, &[u8])> {
     }
 }
 
+/// What git prints an ID as if there's no file.
+const NO_FILE: char = '0';
+
+/// What a commit did to a file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Change {
+    pub commit: Arc<str>,
+    pub path: String,
+
+    /// The ID of what the file held before, and after, or `None` if it wasn't there.
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// The changes that `printed`, from `git diff-tree --stdin -z`, has.
+fn changes(printed: &str) -> Option<Vec<Change>> {
+    let id = |id: &str| (!id.trim_start_matches(NO_FILE).is_empty()).then(|| id.to_owned());
+    let mut parts = printed.split_terminator('\0');
+    let mut commit: Arc<str> = Arc::default();
+    let mut changes = Vec::new();
+
+    while let Some(part) = parts.next() {
+        match part.strip_prefix(':') {
+            // Such as `100644 100644 BEFORE AFTER M`, and then the path.
+            Some(change) => {
+                let mut ids = change.split(' ').skip(2);
+
+                changes.push(Change {
+                    commit: Arc::clone(&commit),
+                    before: id(ids.next()?),
+                    after: id(ids.next()?),
+                    path: parts.next()?.to_owned(),
+                });
+            }
+
+            None => commit = part.into(),
+        }
+    }
+
+    Some(changes)
+}
+
+/// Whether `contents` is what git has the ID `id` for.
+pub fn is_file(id: &str, contents: &[u8]) -> bool {
+    /// The ID by one kind of hash.
+    fn with<D: Digest>(contents: &[u8]) -> String {
+        D::new()
+            .chain_update(format!("blob {}\0", contents.len()))
+            .chain_update(contents)
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    // A repo has one of these kinds, which the ID's length tells.
+    if id.len() == 64 {
+        with::<Sha256>(contents) == id
+    } else {
+        with::<Sha1>(contents) == id
+    }
+}
+
 /// A repo, as the `git` command works on it.
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -177,6 +245,17 @@ impl Git {
         }
     }
 
+    /// What git prints for these arguments, or `None` if it says no, without a word.
+    fn ask(&self, arguments: &[&str]) -> Result<Option<String>, GitError> {
+        match self.run(arguments, b"") {
+            Ok(printed) => Ok(Some(
+                String::from_utf8_lossy(&printed).trim_end().to_owned(),
+            )),
+            Err(GitError::Failed(why)) if why.is_empty() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The names of the refs in `directory` that git's own files have, and what of those files
     /// can't be read.
     fn named(&self, directory: &str) -> Result<(BTreeSet<String>, Vec<String>), Unreadable> {
@@ -224,6 +303,51 @@ impl Git {
         Ok(Refs { tips, broken })
     }
 
+    /// The whole name of the branch that's checked out, such as `refs/heads/main`, even if it has
+    /// no commit yet.
+    pub fn checked_out(&self) -> Result<Option<String>, GitError> {
+        self.ask(&["symbolic-ref", "-q", "HEAD"])
+    }
+
+    /// The commit that `revision` names.
+    pub fn commit(&self, revision: &str) -> Result<Option<String>, GitError> {
+        let commit = format!("{revision}^{{commit}}");
+
+        self.ask(&["rev-parse", "-q", "--verify", "--end-of-options", &commit])
+    }
+
+    /// Whether the commit `one` is `other` or comes before it.
+    pub fn is_ancestor(&self, one: &str, other: &str) -> Result<bool, GitError> {
+        let answer = self.ask(&["merge-base", "--is-ancestor", one, other])?;
+
+        Ok(answer.is_some())
+    }
+
+    /// What each commit up to `tip` did to the files that `paths` match, the first one first. If
+    /// there's a `since`, it's only those after that.
+    pub fn changes(
+        &self,
+        since: Option<&str>,
+        tip: &str,
+        paths: &[String],
+    ) -> Result<Vec<Change>, GitError> {
+        let range = since.map_or_else(|| tip.to_owned(), |since| format!("{since}..{tip}"));
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        // What a merge brought in counts as its own, so that each commit changes what the one
+        // before it left.
+        let list = ["rev-list", "--first-parent", "--reverse", &range];
+        let commits = self.run(&list, b"")?;
+
+        let compare = ["diff-tree", "--stdin", "--root", "-r", "-z"];
+        let merges = ["--diff-merges=first-parent", "--"];
+        let printed = self.run(&[&compare[..], &merges, &paths].concat(), &commits)?;
+
+        changes(&String::from_utf8_lossy(&printed)).ok_or_else(|| {
+            GitError::Failed("it didn't print what the commits did whole".to_owned())
+        })
+    }
+
     /// The path of each file in `commit`.
     pub fn files(&self, commit: &str) -> Result<Vec<Vec<u8>>, GitError> {
         let printed = self.run(&["ls-tree", "-r", "-z", "--name-only", commit], b"")?;
@@ -232,6 +356,19 @@ impl Git {
             .split(|&byte| byte == 0)
             .filter(|path| !path.is_empty())
             .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    /// How large each of these files is, by ID, or `None` for one that has been lost.
+    pub fn sizes(&self, ids: &[&str]) -> Result<Vec<Option<usize>>, GitError> {
+        let mut stdin = ids.join("\n").into_bytes();
+        stdin.push(b'\n');
+
+        let printed = self.run(&["cat-file", "--batch-check=%(objectsize)"], &stdin)?;
+
+        Ok(String::from_utf8_lossy(&printed)
+            .lines()
+            .map(|size| size.parse().ok())
             .collect())
     }
 
@@ -448,6 +585,25 @@ mod tests {
                 .iter()
                 .all(|file| file.as_deref() == Some(text.as_bytes()))
         );
+    }
+
+    #[test]
+    fn commit_finds_what_a_revision_names() {
+        let (repo, commit) = with_branches();
+        let git = Git::new(repo.path());
+
+        for name in ["main", &commit, &commit[..12]] {
+            assert_eq!(git.commit(name).unwrap(), Some(commit.clone()), "{name}");
+        }
+
+        for name in ["gone", "", "--all", "--abbrev-ref=main", "main..main"] {
+            assert_eq!(git.commit(name).unwrap(), None, "{name}");
+        }
+
+        // That git fails isn't an answer.
+        let elsewhere = tempfile::tempdir().unwrap();
+
+        assert!(Git::new(elsewhere.path()).commit("main").is_err());
     }
 
     #[test]
