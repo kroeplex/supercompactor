@@ -119,8 +119,9 @@ this one. A cursor is opaque to readers.
   copy of another, is kept as many times as one branch has it. One
   `git cat-file --batch` reads a subject's log on every branch. A branch whose
   ref is broken is an error, though git only warns as it leaves it out.
-- **Commits** skip hooks and signing, since nobody is there to answer a prompt,
-  and logs are added even if an excludes pattern matches them.
+- **Commits** skip signing, and every git command skips hooks, since nobody is
+  there to answer a prompt. Logs are added even if an excludes pattern matches
+  them.
 
 ## Snapshots
 
