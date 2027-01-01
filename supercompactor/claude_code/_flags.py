@@ -69,7 +69,9 @@ def list_subagent_transcripts(transcript: Path) -> list[Path]:
     """
     directory = transcript.parent / transcript.stem / 'subagents'
     return sorted(
-        path for path in _sessions.list_directory(directory) if path.suffix == '.jsonl'
+        directory / name
+        for name in _sessions.list_names(directory)
+        if name.endswith('.jsonl')
     )
 
 

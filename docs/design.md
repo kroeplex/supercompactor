@@ -156,7 +156,9 @@ are listed last, apart, with their type, since they may be stale.
   than one. A session's transcripts are its `priorCliSessionIds` that still
   exist, then its `cliSessionId`. One that isn't found, when a directory it could
   be in can't be read, is an error, and so is a `subagents` directory that can't
-  be read: either could hide a stopped reply.
+  be read: either could hide a stopped reply. When one is found, a directory that
+  can't be read is ignored, though it could have a newer copy, so that it doesn't
+  stop every session.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
   one up to the rewind point and lists it among the earlier ones. A message
   after the last one a later transcript copies was undone, and `turns`,
@@ -231,12 +233,13 @@ are listed last, apart, with their type, since they may be stale.
   that, commit the log without the line or the record that the error names:
   `read --since` that commit works, while a read from before it still fails. Two
   records list the same stop when its message is the same or, if a message can't
-  be read, its time and transcript. Each hold runs from an hour before its first stop, or from 1970 if a stop's time can't be
-  read, until the clear that ends it. A record read from one of the session's transcripts and written
-  during a hold stays out of view for good: out of `snapshot` and drive's
-  prompts, even after the clear. The session's transcripts are its files on
-  this machine, its flag's stops' transcripts, and those its records name as
-  read from it. While a flag holds its session, `claude-code turns` prints only
+  be read, its time and transcript. Each hold runs from an hour before its first
+  stop, or from 1970 if a stop's time can't be read, until the clear that ends
+  it. A record read from one of the session's transcripts and written during a
+  hold stays out of view for good: out of `snapshot` and drive's prompts, even
+  after the clear. The session's transcripts are those that its record on this
+  machine names, even ones whose files can't be found, its flag's stops'
+  transcripts, and those its records name as read from it. While a flag holds its session, `claude-code turns` prints only
   when it was first stopped, and once it's cleared, nothing from before the
   clear. It reads the
   flag from the subject's records in the store (`--subject`, and `--store` or

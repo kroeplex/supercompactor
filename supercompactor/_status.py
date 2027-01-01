@@ -199,7 +199,6 @@ def _to_flag(
     record: _record.Record,
     enforce_from: datetime | None,
     sessions_dir: Path | None,
-    projects_dir: Path | None,
 ) -> Flag:
     times = _flagging.sort_stop_times(record.evidence)
     history = _flagging.read_history(raw_records, record.session or '')
@@ -218,7 +217,7 @@ def _to_flag(
         history=tuple(history),
         transcripts=tuple(
             _flagging.list_transcript_ids(
-                record.session or '', raw_records, sessions_dir, projects_dir
+                record.session or '', raw_records, sessions_dir
             )
         ),
     )
@@ -227,13 +226,12 @@ def _to_flag(
 def read_flags(
     raw_records: Sequence[dict[str, object]],
     sessions_dir: Path | None = None,
-    projects_dir: Path | None = None,
 ) -> tuple[Flag, ...]:
     """A subject's flags, latest first, from its records, with the transcripts
     of its sessions on this machine."""
     enforce_from = _flagging.find_enforce_from(raw_records)
     return tuple(
-        _to_flag(raw_records, record, enforce_from, sessions_dir, projects_dir)
+        _to_flag(raw_records, record, enforce_from, sessions_dir)
         for record in _flagging.list_flags(raw_records)
     )
 
@@ -261,9 +259,8 @@ def _hold_all(
     """The flags shown for a subject whose records can't all be read: any of its
     sessions may have one, so ``session``, its current one, and each that its
     ``legible`` records name are held, from before everything they did."""
-    dirs = (options.sessions_dir, options.projects_dir)
     named = _flagging.leave_out_nameless(legible)
-    flags = tuple(map(_hold_legible, read_flags(named, *dirs)))
+    flags = tuple(map(_hold_legible, read_flags(named, options.sessions_dir)))
     sessions = _flagging.list_sessions(named) | ({session} if session else set())
     return (
         *flags,
@@ -279,7 +276,9 @@ def _hold_all(
                 since=_flagging.UNKNOWN_TIME,
                 held=True,
                 unreadable=True,
-                transcripts=tuple(_flagging.list_transcript_ids(other, named, *dirs)),
+                transcripts=tuple(
+                    _flagging.list_transcript_ids(other, named, options.sessions_dir)
+                ),
                 holds=(_HOLD_ALL,),
                 history=(),
             )
@@ -306,7 +305,7 @@ async def _read_records(
     """What the subject's records tell."""
     try:
         raw = await store.records(subject)
-        flags = read_flags(raw, options.sessions_dir, options.projects_dir)
+        flags = read_flags(raw, options.sessions_dir)
         notes = [
             f'a flag on {flag.session} can\'t be read'
             for flag in flags

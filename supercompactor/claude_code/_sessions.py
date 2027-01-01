@@ -128,7 +128,7 @@ def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRe
     return max(records, key=lambda record: record.last_activity_at or 0)
 
 
-def list_directory(path: Path) -> list[Path]:
+def list_names(directory: Path) -> list[str]:
     """What a directory holds, in no order: nothing if there's no such directory.
     Unlike a glob, which takes a directory it can't read for an empty one.
 
@@ -136,20 +136,20 @@ def list_directory(path: Path) -> list[Path]:
         OSError: It can't be read.
     """
     try:
-        paths = list(path.iterdir())
+        names = os.listdir(directory)
     except FileNotFoundError, NotADirectoryError:
-        paths = []
-    return paths
+        names = []
+    return names
 
 
-def _exists(path: Path) -> bool:
-    """Whether there's a file.
+def _exists(path: str) -> bool:
+    """Whether there's a file, or a link, even one to a file that can't be reached.
 
     Raises:
         OSError: That can't be told.
     """
     try:
-        path.stat()
+        os.lstat(path)
         exists = True
     except FileNotFoundError, NotADirectoryError:
         exists = False
@@ -157,23 +157,41 @@ def _exists(path: Path) -> bool:
 
 
 def find_transcript(cli_session_id: str, projects_dir: Path | None = None) -> Path:
-    """A transcript's path, from its ID.
+    """A transcript's path, from its ID. A directory that can't be read is ignored if
+    another has it.
 
     Raises:
         LookupError: No transcript has that ID.
         OSError: None was found, but it could be in a directory that can't be read.
     """
     name = f'{check_id(cli_session_id)}.jsonl'
+    root = projects_dir or find_projects_dir()
     paths: list[Path] = []
     errors: list[OSError] = []
-    for directory in list_directory(projects_dir or find_projects_dir()):
+    for directory in list_names(root):
+        path = f'{root}/{directory}/{name}'
         try:
-            paths += [directory / name] if _exists(directory / name) else []
+            paths += [Path(path)] if _exists(path) else []
         except OSError as error:
             errors.append(error)
     if not paths:
         raise errors[0] if errors else LookupError(f'no transcript {cli_session_id}')
     return _pick_latest(paths)
+
+
+def find_current_transcript(
+    session: SessionRecord,
+    projects_dir: Path | None = None,
+) -> Path:
+    """The transcript that a session is writing.
+
+    Raises:
+        LookupError: It has none.
+        OSError: It could be in a directory that can't be read.
+    """
+    if session.cli_session_id is None:
+        raise LookupError(f'session {session.session_id} has no transcript yet')
+    return find_transcript(session.cli_session_id, projects_dir)
 
 
 def list_transcripts(
@@ -186,10 +204,9 @@ def list_transcripts(
         LookupError: The session has no current transcript.
         OSError: One of them could be in a directory that can't be read.
     """
-    if session.cli_session_id is None:
-        raise LookupError(f'session {session.session_id} has no transcript yet')
+    current = find_current_transcript(session, projects_dir)
     prior = []
     for cli_session_id in session.prior_cli_session_ids or ():
         with contextlib.suppress(LookupError):
             prior.append(find_transcript(cli_session_id, projects_dir))
-    return [*prior, find_transcript(session.cli_session_id, projects_dir)]
+    return [*prior, current]

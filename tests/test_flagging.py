@@ -8,6 +8,7 @@ from supercompactor import StoreError
 from supercompactor import _flagging
 from supercompactor import _record
 from supercompactor import claude_code
+from tests._claude_code import write_session
 
 SWITCH_ON = datetime(2026, 12, 1, 12, 30, tzinfo=UTC)
 
@@ -373,7 +374,7 @@ def test_an_unreadable_flag__its_clear_is_on_its_topic() -> None:
 def test_list_transcript_ids__leaves_out_one_that_cant_be_read(tmp_path: Path) -> None:
     (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
     flag['evidence'] = [{'message': 'r1'}, _nameless_stop(11)]
-    assert _flagging.list_transcript_ids('local_1', [flag], tmp_path, tmp_path) == ['a']
+    assert _flagging.list_transcript_ids('local_1', [flag], tmp_path) == ['a']
 
 
 def test_an_unreadable_flag__in_another_timezone() -> None:
@@ -519,7 +520,7 @@ def test_leave_out_held(tmp_path: Path) -> None:
         json.loads(cleared.to_json()),
         _summary('2026-12-01T12:55:00Z', 'a'),
     ]
-    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path, tmp_path)
+    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path)
     assert [record['text'] for record in shown if record['type'] == 'summary'] == [
         'At 2026-12-01T11:30:00Z.',
         'At 2026-12-01T11:45:00Z.',
@@ -527,7 +528,26 @@ def test_leave_out_held(tmp_path: Path) -> None:
     ]
     assert raw[2] in shown
     assert len(shown) == 5
-    assert _flagging.leave_out_held(raw, None, tmp_path, tmp_path) == raw
+    assert _flagging.leave_out_held(raw, None, tmp_path) == raw
+
+
+def test_leave_out_held__transcripts_that_cant_be_found(tmp_path: Path) -> None:
+    """The session's record names them, whatever became of their files."""
+    write_session(
+        tmp_path,
+        'account',
+        sessionId='local_1',
+        cliSessionId='current',
+        priorCliSessionIds=['earlier'],
+    )
+    raw = [
+        json.loads(_at_time(_flag('contaminated', _refused('r1', 40)), 41).to_json()),
+        _summary('2026-12-01T12:55:00Z', 'earlier'),
+        _summary('2026-12-01T12:55:00Z', 'current'),
+        _summary('2026-12-01T12:55:00Z', 'other'),
+    ]
+    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path)
+    assert shown == [raw[0], raw[3]]
 
 
 def test_leave_out_held__merges_the_holds_of_sessions_sharing_a_transcript(
@@ -553,7 +573,7 @@ def test_leave_out_held__merges_the_holds_of_sessions_sharing_a_transcript(
         flag('local_2', 'contaminated', 50),
         _summary('2026-12-01T12:55:00Z', 'a'),
     ]
-    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path, tmp_path)
+    shown = _flagging.leave_out_held(raw, SWITCH_ON, tmp_path)
     assert raw[3] not in shown
 
 
