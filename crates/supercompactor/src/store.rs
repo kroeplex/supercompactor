@@ -72,7 +72,7 @@ pub enum StoreError {
 
     #[error(
         "{} keeps its branches in tables, and git doesn't tell if those are damaged; \
-         convert it with `git refs migrate --ref-format=files`",
+         with every writer stopped, convert it with `git refs migrate --ref-format=files`",
         .0.display(),
     )]
     Tables(PathBuf),

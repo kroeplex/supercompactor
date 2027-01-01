@@ -1,6 +1,7 @@
 //! Runs the `git` command on one repo, whatever repo the environment points it at.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::io::Write as _;
@@ -35,6 +36,9 @@ pub enum GitError {
     Failed(String),
 }
 
+/// Git's file for the refs that have no file of their own.
+const PACKED: &str = "packed-refs";
+
 /// The names of the refs that have a file of their own in the directory `place`, which is
 /// called `name` in git.
 fn with_file(place: &Place, name: &str) -> Result<Vec<String>, Unreadable> {
@@ -54,6 +58,28 @@ fn with_file(place: &Place, name: &str) -> Result<Vec<String>, Unreadable> {
     }
 
     Ok(names)
+}
+
+/// The names of the refs in a `packed-refs` with these contents, and what of it can't be read.
+fn packed(contents: &str) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut broken = Vec::new();
+
+    if !contents.starts_with('#') {
+        broken.push(format!("{PACKED}: its start is missing"));
+    }
+
+    for (i, line) in contents.lines().enumerate() {
+        // The others are the start, and what a tag leads to.
+        if !line.starts_with(['#', '^']) {
+            match line.split_once(' ') {
+                Some((_, name)) if name.starts_with("refs/") => names.push(name.to_owned()),
+                _ => broken.push(format!("{PACKED}: line {} isn't a ref", i + 1)),
+            }
+        }
+    }
+
+    (names, broken)
 }
 
 /// The refs in one of git's directories.
@@ -107,6 +133,7 @@ impl Git {
 
         let mut command = Command::new("git");
         command
+            .env("LC_ALL", "C")
             .arg("-C")
             .arg(&self.repo)
             .arg(option("--git-dir=", &self.repo.join(".git")))
@@ -150,14 +177,30 @@ impl Git {
         }
     }
 
+    /// The names of the refs in `directory` that git's own files have, and what of those files
+    /// can't be read.
+    fn named(&self, directory: &str) -> Result<(BTreeSet<String>, Vec<String>), Unreadable> {
+        let in_git = Place::new(&self.repo.join(".git"));
+        let with_file = with_file(&in_git.join(directory), directory)?;
+
+        let (packed, broken) = in_git
+            .join(PACKED)
+            .read()?
+            .map_or_else(Default::default, |contents| {
+                packed(&String::from_utf8_lossy(&contents))
+            });
+
+        let prefix = format!("{directory}/");
+        let packed = packed.into_iter().filter(|name| name.starts_with(&prefix));
+
+        Ok((with_file.into_iter().chain(packed).collect(), broken))
+    }
+
     /// The refs in `directory`, such as `refs/heads`.
     pub fn refs(&self, directory: &str) -> Result<Refs, GitError> {
         // Before git is asked, as a ref that's made in between would seem to be one that it
         // can't read.
-        let with_file = with_file(
-            &Place::new(&self.repo.join(".git").join(directory)),
-            directory,
-        );
+        let named = self.named(directory);
 
         let format = "--format=%(objectname) %(refname)";
         let printed = self.run(&["for-each-ref", format, directory], b"")?;
@@ -168,10 +211,11 @@ impl Git {
             .map(|(commit, name)| (name.to_owned(), commit.to_owned()))
             .collect();
 
-        let broken = match with_file {
-            Ok(names) => names
+        let broken = match named {
+            Ok((names, broken)) => names
                 .into_iter()
                 .filter(|name| !tips.contains_key(name))
+                .chain(broken)
                 .collect(),
 
             Err(unreadable) => vec![unreadable.to_string()],
@@ -291,6 +335,49 @@ mod tests {
             assert_eq!(branches, ["refs/heads/main", "refs/heads/team/laptop"]);
             assert_eq!(broken, [format!("refs/heads/{name}")], "{contents:?}");
         }
+    }
+
+    #[test]
+    fn refs_tells_of_what_git_leaves_out_of_its_packed_refs() {
+        let (repo, commit) = with_branches();
+        repo.git(&["tag", "-a", "-m", "A tag", "first"]);
+        repo.git(&["pack-refs", "--all"]);
+
+        let packed = repo.path().join(".git/packed-refs");
+        let whole = std::fs::read_to_string(&packed).unwrap();
+
+        assert_eq!(branches(&repo).1, [] as [&str; 0]);
+
+        let name = "refs/heads/team/laptop";
+        let line = format!("{commit} {name}");
+        let not_a_ref = "packed-refs: line 3 isn't a ref";
+
+        for (damaged, expected) in [
+            (line.split_at(1).1.to_owned(), name),
+            (line.replace(name, &"\0".repeat(name.len())), not_a_ref),
+            (line.replace(' ', ""), not_a_ref),
+            ("\0".repeat(line.len()), not_a_ref),
+            (line.replace("laptop", "lap top"), "refs/heads/team/lap top"),
+        ] {
+            std::fs::write(&packed, whole.replace(&line, &damaged)).unwrap();
+
+            let (_, broken) = branches(&repo);
+
+            assert!(
+                broken.iter().any(|what| what == expected),
+                "{damaged:?}: {broken:?}"
+            );
+        }
+
+        std::fs::write(&packed, "").unwrap();
+
+        assert_eq!(
+            branches(&repo),
+            (
+                Vec::new(),
+                vec!["packed-refs: its start is missing".to_owned()]
+            )
+        );
     }
 
     #[cfg(unix)]

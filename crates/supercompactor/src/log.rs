@@ -15,7 +15,7 @@ use crate::time;
 
 /// The place of a line, such as `line 3 of alpha/log.jsonl on main`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Place {
+pub struct LinePlace {
     /// The log's path and branch.
     pub log: Arc<str>,
 
@@ -23,7 +23,7 @@ pub struct Place {
     pub line: usize,
 }
 
-impl fmt::Display for Place {
+impl fmt::Display for LinePlace {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "line {} of {}", self.line, self.log)
     }
@@ -31,8 +31,8 @@ impl fmt::Display for Place {
 
 /// A line of a log, which is a JSON object.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Line {
-    pub place: Place,
+pub struct LogLine {
+    pub place: LinePlace,
     pub text: Vec<u8>,
 
     /// Its record, or what a reader has to make of it without one.
@@ -43,7 +43,7 @@ pub struct Line {
 #[derive(Debug, thiserror::Error)]
 pub enum UnreadableLog {
     #[error("{0} isn't a JSON object")]
-    NotAnObject(Place),
+    NotAnObject(LinePlace),
 
     #[error("git can't read {0}")]
     Lost(Arc<str>),
@@ -68,7 +68,7 @@ pub(crate) struct OfBranch {
 
 impl OfBranch {
     /// The lines that can be read, and why there may be more, if so.
-    fn read(self) -> (Vec<Line>, Option<UnreadableLog>) {
+    fn read(self) -> (Vec<LogLine>, Option<UnreadableLog>) {
         let Self { name, contents } = self;
 
         let (contents, mut unreadable) = match contents {
@@ -79,7 +79,7 @@ impl OfBranch {
         let mut lines = Vec::new();
 
         for (i, text) in contents.split(|&byte| byte == b'\n').enumerate() {
-            let place = Place {
+            let place = LinePlace {
                 log: Arc::clone(&name),
                 line: i + 1,
             };
@@ -91,7 +91,7 @@ impl OfBranch {
                     unreadable.get_or_insert(UnreadableLog::NotAnObject(place));
                 }
 
-                record => lines.push(Line {
+                record => lines.push(LogLine {
                     place,
                     text: text.to_vec(),
                     record,
@@ -104,7 +104,7 @@ impl OfBranch {
 }
 
 /// When a line says that its record was written, if that can be read.
-fn written(line: &Line) -> Option<DateTime<Utc>> {
+fn written(line: &LogLine) -> Option<DateTime<Utc>> {
     Object::parse(&line.text)
         .and_then(|record| record.get("time")?.text())
         .and_then(|time| time::parse(&time))
@@ -114,7 +114,7 @@ fn written(line: &Line) -> Option<DateTime<Utc>> {
 /// keeps its own order, and of two lines from the same time, the earlier branch's comes first.
 /// A line that's on more than one branch, as when one branch began as a copy of another, is
 /// there as many times as one branch has it.
-fn merge(branches: Vec<Vec<Line>>) -> Vec<Line> {
+fn merge(branches: Vec<Vec<LogLine>>) -> Vec<LogLine> {
     let mut all = Vec::new();
 
     for (branch, lines) in branches.into_iter().enumerate() {
@@ -149,7 +149,7 @@ fn merge(branches: Vec<Vec<Line>>) -> Vec<Line> {
 /// A subject's log: what every branch has of it.
 #[derive(Debug)]
 pub struct Log {
-    lines: Vec<Line>,
+    lines: Vec<LogLine>,
 
     /// Why there may be more lines than these, if so.
     unreadable: Option<UnreadableLog>,
@@ -158,7 +158,7 @@ pub struct Log {
 impl Log {
     /// The log of which each branch has this.
     pub(crate) fn new(of_branches: Vec<OfBranch>) -> Self {
-        let (branches, unreadable): (Vec<Vec<Line>>, Vec<Option<UnreadableLog>>) =
+        let (branches, unreadable): (Vec<Vec<LogLine>>, Vec<Option<UnreadableLog>>) =
             of_branches.into_iter().map(OfBranch::read).unzip();
 
         Self {
@@ -168,13 +168,13 @@ impl Log {
     }
 
     /// Every line of the log, or why some can't be read.
-    pub fn whole(self) -> Result<Vec<Line>, UnreadableLog> {
+    pub fn whole(self) -> Result<Vec<LogLine>, UnreadableLog> {
         self.unreadable.map_or(Ok(self.lines), Err)
     }
 
     /// The lines that can be read, and why there may be more, if so. What's missing could be
     /// what holds a session, so that has to be told.
-    pub fn legible(self) -> (Vec<Line>, Option<UnreadableLog>) {
+    pub fn legible(self) -> (Vec<LogLine>, Option<UnreadableLog>) {
         (self.lines, self.unreadable)
     }
 }

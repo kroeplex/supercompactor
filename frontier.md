@@ -33,7 +33,8 @@ suite, the Rust finds a session and reads its transcripts' lines. From here to 1
 - **What the rest shares:** whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
-- **Writing:** `init`, `append`, and scanning, clearing and holding marks.
+- **Writing:** `init`, `append`, and scanning, clearing and holding marks. `init` has to
+  keep git's refs in files, whatever git's default is.
 - **`drive`** and its model call, then a beta.
 - **A week on a real fleet,** then the switch and 1.0.0.
 
