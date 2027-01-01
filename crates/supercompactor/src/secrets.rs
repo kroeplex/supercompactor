@@ -479,6 +479,14 @@ mod tests {
     }
 
     #[test]
+    fn blank_takes_all_of_a_value_with_another_inside() {
+        assert_eq!(
+            blank(&format!("https://sam:Xy7-{}-Xy7@host", sample("aws_key"))),
+            "https://sam:[redacted url_password]@host"
+        );
+    }
+
+    #[test]
     fn blank_leaves_the_end_of_a_longer_word() {
         for text in ["task-proj-migrate-the-database-schema", "self_abcdefghij"] {
             let text = format!("{text}{text}{text}{text}");
