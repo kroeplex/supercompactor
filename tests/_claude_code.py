@@ -1,6 +1,10 @@
 """Synthetic desktop session records and transcripts."""
 
+import contextlib
 import json
+import os
+import pytest
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -19,6 +23,18 @@ def write_transcript(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(''.join(f'{json.dumps(entry)}\n' for entry in entries))
     return path
+
+
+@contextlib.contextmanager
+def unreadable(directory: Path) -> Iterator[None]:
+    """Keeps a directory from being read meanwhile."""
+    if os.geteuid() == 0:
+        pytest.skip('root can read every directory')
+    directory.chmod(0)
+    try:
+        yield
+    finally:
+        directory.chmod(0o700)
 
 
 def prompt(uuid: str, text: object, **fields: object) -> dict[str, object]:

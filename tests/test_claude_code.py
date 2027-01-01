@@ -14,6 +14,7 @@ from tests._claude_code import queued
 from tests._claude_code import refusal
 from tests._claude_code import reply
 from tests._claude_code import tool_result
+from tests._claude_code import unreadable
 from tests._claude_code import write_history
 from tests._claude_code import write_session
 from tests._claude_code import write_transcript
@@ -94,6 +95,31 @@ def test_list_transcripts__the_latest_copy_of_each(tmp_path: Path) -> None:
     os.utime(old, (0, 0))
     session = claude_code.find_session('local_1', sessions_dir)
     assert claude_code.list_transcripts(session, projects_dir) == [copy, current]
+
+
+@pytest.mark.parametrize('name', ['old', 'current'])
+def test_list_transcripts__a_directory_that_cant_be_read(
+    tmp_path: Path, name: str
+) -> None:
+    sessions_dir, projects_dir, old, current = write_history(tmp_path, [])
+    path = {'old': old, 'current': current}[name]
+    directory = projects_dir / 'elsewhere'
+    directory.mkdir()
+    path.rename(directory / path.name)
+    session = claude_code.find_session('local_1', sessions_dir)
+    with unreadable(directory), pytest.raises(PermissionError):
+        claude_code.list_transcripts(session, projects_dir)
+
+
+def test_list_transcripts__another_directory_cant_be_read(tmp_path: Path) -> None:
+    """It doesn't matter while every transcript is found."""
+    write_session(tmp_path, 'account', sessionId='local_1', cliSessionId='a')
+    path = write_transcript(tmp_path, 'a', [])
+    directory = tmp_path / 'elsewhere'
+    directory.mkdir()
+    session = claude_code.find_session('local_1', tmp_path)
+    with unreadable(directory):
+        assert claude_code.list_transcripts(session, tmp_path) == [path]
 
 
 @pytest.fixture(name='support')
@@ -844,6 +870,13 @@ def test_read_flags__a_subagent_s_refusal(tmp_path: Path) -> None:
         (claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'agent-x'),),
         'contaminated',
     )
+
+
+def test_read_flags__subagents_that_cant_be_listed(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
+    subagent = write_transcript(tmp_path, 'a/subagents/agent-x', [refusal('r1')])
+    with unreadable(subagent.parent), pytest.raises(PermissionError):
+        claude_code.read_flags([path])
 
 
 @pytest.mark.parametrize(

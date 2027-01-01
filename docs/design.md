@@ -153,7 +153,9 @@ are listed last, apart, with their type, since they may be stale.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
-  exist, then its `cliSessionId`.
+  exist, then its `cliSessionId`. One that isn't found, when a directory it could
+  be in can't be read, is an error, and so is a `subagents` directory that can't
+  be read: either could hide a stopped reply.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
   one up to the rewind point and lists it among the earlier ones. A message
   after the last one a later transcript copies was undone, and `turns`,

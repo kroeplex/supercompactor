@@ -10,6 +10,7 @@ undid only looks clean, and a compaction doesn't change it, since its summary
 can carry the same work.
 """
 
+from . import _sessions
 from . import _turns
 from collections.abc import Iterator
 from collections.abc import Sequence
@@ -61,8 +62,15 @@ def _read_candidates(path: Path) -> Iterator[dict[str, object]]:
 
 
 def list_subagent_transcripts(transcript: Path) -> list[Path]:
-    """A transcript's subagents' own transcripts, by name."""
-    return sorted((transcript.parent / transcript.stem / 'subagents').glob('*.jsonl'))
+    """A transcript's subagents' own transcripts, by name.
+
+    Raises:
+        OSError: Their directory can't be read.
+    """
+    directory = transcript.parent / transcript.stem / 'subagents'
+    return sorted(
+        path for path in _sessions.list_directory(directory) if path.suffix == '.jsonl'
+    )
 
 
 def _list_refusals(transcripts: Sequence[Path]) -> list[Refusal]:

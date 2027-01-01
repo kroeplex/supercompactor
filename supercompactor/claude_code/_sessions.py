@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Annotated
 
 _ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]+$')
-"""A session or transcript ID, which is also used in a glob, so no wildcards."""
+"""A session or transcript ID, which is also used in a path and a glob."""
 
 
 def check_id(value: str) -> str:
@@ -128,16 +128,51 @@ def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRe
     return max(records, key=lambda record: record.last_activity_at or 0)
 
 
+def list_directory(path: Path) -> list[Path]:
+    """What a directory holds, in no order: nothing if there's no such directory.
+    Unlike a glob, which takes a directory it can't read for an empty one.
+
+    Raises:
+        OSError: It can't be read.
+    """
+    try:
+        paths = list(path.iterdir())
+    except FileNotFoundError, NotADirectoryError:
+        paths = []
+    return paths
+
+
+def _exists(path: Path) -> bool:
+    """Whether there's a file.
+
+    Raises:
+        OSError: That can't be told.
+    """
+    try:
+        path.stat()
+        exists = True
+    except FileNotFoundError, NotADirectoryError:
+        exists = False
+    return exists
+
+
 def find_transcript(cli_session_id: str, projects_dir: Path | None = None) -> Path:
     """A transcript's path, from its ID.
 
     Raises:
         LookupError: No transcript has that ID.
+        OSError: None was found, but it could be in a directory that can't be read.
     """
-    pattern = f'*/{check_id(cli_session_id)}.jsonl'
-    paths = list((projects_dir or find_projects_dir()).glob(pattern))
+    name = f'{check_id(cli_session_id)}.jsonl'
+    paths: list[Path] = []
+    errors: list[OSError] = []
+    for directory in list_directory(projects_dir or find_projects_dir()):
+        try:
+            paths += [directory / name] if _exists(directory / name) else []
+        except OSError as error:
+            errors.append(error)
     if not paths:
-        raise LookupError(f'no transcript {cli_session_id}')
+        raise errors[0] if errors else LookupError(f'no transcript {cli_session_id}')
     return _pick_latest(paths)
 
 
@@ -149,6 +184,7 @@ def list_transcripts(
 
     Raises:
         LookupError: The session has no current transcript.
+        OSError: One of them could be in a directory that can't be read.
     """
     if session.cli_session_id is None:
         raise LookupError(f'session {session.session_id} has no transcript yet')
