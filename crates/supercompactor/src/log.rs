@@ -39,6 +39,35 @@ pub struct LogLine {
     pub record: Result<Record, UnreadableRecord>,
 }
 
+/// The lines of a log that's called `log`, or of the part of it that starts at the line numbered
+/// `first`, without the empty ones. In place of one that isn't a JSON object is where it is.
+pub(crate) fn lines(
+    log: &Arc<str>,
+    first: usize,
+    contents: &[u8],
+) -> impl Iterator<Item = Result<LogLine, LinePlace>> {
+    contents
+        .split(|&byte| byte == b'\n')
+        .zip(first..)
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, line)| {
+            let place = LinePlace {
+                log: Arc::clone(log),
+                line,
+            };
+
+            match Record::read_stored(text) {
+                Err(UnreadableRecord::Line) => Err(place),
+
+                record => Ok(LogLine {
+                    place,
+                    text: text.to_vec(),
+                    record,
+                }),
+            }
+        })
+}
+
 /// Why a log may have more than what was read of it.
 #[derive(Debug, thiserror::Error)]
 pub enum UnreadableLog {
@@ -82,28 +111,21 @@ impl OfBranch {
 
         let mut lines = Vec::new();
 
-        for (i, text) in contents.split(|&byte| byte == b'\n').enumerate() {
-            let place = LinePlace {
-                log: Arc::clone(&name),
-                line: i + 1,
-            };
-
-            match Record::read_stored(text) {
-                _ if text.is_empty() => {}
-
-                Err(UnreadableRecord::Line) => {
-                    unreadable.get_or_insert(UnreadableLog::NotAnObject(place));
-                }
-
-                Err(UnreadableRecord::Nameless(_)) => {
+        for line in self::lines(&name, 1, &contents) {
+            match line {
+                Ok(LogLine {
+                    place,
+                    record: Err(UnreadableRecord::Nameless(_)),
+                    ..
+                }) => {
                     unreadable.get_or_insert(UnreadableLog::Nameless(place));
                 }
 
-                record => lines.push(LogLine {
-                    place,
-                    text: text.to_vec(),
-                    record,
-                }),
+                Ok(line) => lines.push(line),
+
+                Err(place) => {
+                    unreadable.get_or_insert(UnreadableLog::NotAnObject(place));
+                }
             }
         }
 

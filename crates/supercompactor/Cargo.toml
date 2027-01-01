@@ -18,6 +18,10 @@ chrono = { version = "0.4", default-features = false, features = ["now", "serde"
 postcard = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
+# Git's IDs of files, which tell whether a log was only added to.
+sha1 = "0.11"
+sha2 = "0.11"
+
 # What keys and tokens look like.
 regex = "1"
 

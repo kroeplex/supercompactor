@@ -15,6 +15,9 @@ use crate::log::Log;
 use crate::log::OfBranch;
 use crate::log::UnreadableLog;
 use crate::name::Subject;
+use crate::stream;
+use crate::stream::Entry;
+use crate::stream::UnreadableStream;
 
 /// Where git has the writers' branches: every branch here is one.
 const BRANCHES: &str = "refs/heads";
@@ -80,11 +83,36 @@ pub enum StoreError {
     #[error("git can't read a branch: {0}")]
     BrokenBranch(String),
 
+    #[error("the store has no branch {0}")]
+    NoBranch(String),
+
+    #[error("the store has no branch checked out")]
+    NoneCheckedOut,
+
+    #[error("{since:?} is not a commit of {branch}, or came into it with a merge")]
+    NotACursor { since: String, branch: String },
+
+    #[error(transparent)]
+    Stream(#[from] UnreadableStream),
+
     #[error("finding the store: {0}")]
     Path(#[from] io::Error),
 
     #[error(transparent)]
     Git(#[from] GitError),
+}
+
+/// What to read of a branch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Query<'a> {
+    /// The branch, or else the one that's checked out.
+    pub branch: Option<&'a str>,
+
+    /// A commit on the branch: what it and those before it added is left out.
+    pub since: Option<&'a str>,
+
+    /// The subjects to read the logs of, or else all.
+    pub subjects: Option<&'a BTreeSet<Subject>>,
 }
 
 /// A store on this computer.
@@ -169,8 +197,85 @@ impl Store {
         }
     }
 
+    /// The name of the branch `name`, or else of the one that's checked out, and the commit that
+    /// it's at, if it has one yet.
+    fn find_branch(&self, name: Option<&str>) -> Result<(String, Option<String>), StoreError> {
+        let prefix = format!("{BRANCHES}/");
+        let checked_out = self.git.checked_out()?;
+
+        let branch = name
+            .or_else(|| checked_out.as_deref()?.strip_prefix(&prefix))
+            .ok_or(StoreError::NoneCheckedOut)?
+            .to_owned();
+
+        let Refs { mut tips, broken } = self.git.refs(BRANCHES)?;
+        let tip = tips.remove(&format!("{prefix}{branch}"));
+
+        match tip {
+            None if !broken.is_empty() => Err(StoreError::BrokenBranch(broken.join("; "))),
+            None if name.is_some() => Err(StoreError::NoBranch(branch)),
+            tip => Ok((branch, tip)),
+        }
+    }
+
+    /// The commits of a branch at `tip`, or else after the one that `since` names. There's
+    /// nothing if that isn't one of them.
+    fn commits(
+        &self,
+        since: Option<&str>,
+        tip: Option<&str>,
+    ) -> Result<Option<Vec<String>>, GitError> {
+        let cursor = since.map(|since| self.git.commit(since)).transpose()?;
+
+        match (cursor, tip) {
+            (None, None) => Ok(Some(Vec::new())),
+            (None, Some(tip)) => self.git.commits(None, tip),
+            (Some(Some(since)), Some(tip)) => self.git.commits(Some(&since), tip),
+            (Some(_), _) => Ok(None),
+        }
+    }
+
+    /// Each line that was added to a log on one branch, in the order of the commits. A program
+    /// that keeps the last one's cursor can read on from there.
+    pub fn read(&self, query: Query<'_>) -> Result<Vec<Entry>, StoreError> {
+        let Query {
+            branch,
+            since,
+            subjects,
+        } = query;
+
+        let (branch, tip) = self.find_branch(branch)?;
+
+        let commits =
+            self.commits(since, tip.as_deref())?
+                .ok_or_else(|| StoreError::NotACursor {
+                    since: since.unwrap_or_default().to_owned(),
+                    branch: branch.clone(),
+                })?;
+
+        let paths = subjects.map_or_else(
+            || vec![format!(":(glob)*/{LOG}")],
+            |subjects| {
+                subjects
+                    .iter()
+                    .map(|subject| format!("{subject}/{LOG}"))
+                    .collect()
+            },
+        );
+
+        let mut changes = self.git.changes(&commits, &paths)?;
+
+        // A path also matches what's in a directory of that name.
+        changes.retain(|change| match change.path.split_once('/') {
+            Some((subject, LOG)) => Subject::parse(subject).is_some(),
+            _ => false,
+        });
+
+        Ok(stream::read(&self.git, &branch, &changes)?)
+    }
+
     /// What each of `logs` holds.
-    fn read(&self, logs: &[OnBranch<'_, '_>]) -> Vec<Result<Vec<u8>, UnreadableLog>> {
+    fn contents(&self, logs: &[OnBranch<'_, '_>]) -> Vec<Result<Vec<u8>, UnreadableLog>> {
         let names: Vec<String> = logs
             .iter()
             .map(|log| format!("{}:{}", log.branch.commit, log.path()))
@@ -194,7 +299,7 @@ impl Store {
             (Err(_), _) => {
                 let (one, other) = logs.split_at(logs.len() / 2);
 
-                [self.read(one), self.read(other)]
+                [self.contents(one), self.contents(other)]
                     .into_iter()
                     .flatten()
                     .collect()
@@ -224,7 +329,7 @@ impl Store {
             .map(|subject| (subject, of_broken(&broken)))
             .collect();
 
-        for (log, contents) in on_branches.iter().zip(self.read(&on_branches)) {
+        for (log, contents) in on_branches.iter().zip(self.contents(&on_branches)) {
             of_branches.entry(log.subject).or_default().push(OfBranch {
                 name: log.name(),
                 contents,
@@ -366,6 +471,205 @@ mod tests {
         assert!(fails(), "a ref that isn't a commit");
     }
 
+    /// The cursor and the text of each line that's read.
+    fn stream(store: &Store, query: Query<'_>) -> Vec<(String, String)> {
+        store
+            .read(query)
+            .unwrap()
+            .into_iter()
+            .map(|entry| {
+                let text = String::from_utf8(entry.line.text).unwrap();
+
+                (entry.cursor.to_string(), text)
+            })
+            .collect()
+    }
+
+    /// Those that were added after `since`.
+    fn stream_after(store: &Store, since: &str) -> Vec<(String, String)> {
+        stream(
+            store,
+            Query {
+                since: Some(since),
+                ..Query::default()
+            },
+        )
+    }
+
+    /// An entry of a stream.
+    fn entry(commit: &str, text: &str) -> (String, String) {
+        (commit.to_owned(), text.to_owned())
+    }
+
+    #[test]
+    fn read_gives_each_line_with_its_commit() {
+        let repo = Repo::new();
+
+        assert_eq!(stream(&open(&repo), Query::default()), []);
+
+        let first = repo.commit("beta/log.jsonl", "{\"b\":1}\n");
+        let second = repo.commit("alpha/log.jsonl", "{\"a\":1}\n\n{\"a\":2}\n");
+        repo.commit("alpha/notes.txt", "Not a log.\n");
+        repo.commit("a b/log.jsonl", "No subject has this name.\n");
+        repo.commit("alpha/deeper/log.jsonl", "{\"a\":\"deeper\"}\n");
+        repo.commit("gamma/log.jsonl/part", "{\"c\":\"part\"}\n");
+
+        testing::write(
+            &repo.path().join("beta/log.jsonl"),
+            "{\"b\":1}\n{\"b\":2}\n",
+        );
+        repo.git(&["add", "beta"]);
+
+        let third = repo.commit("alpha/log.jsonl", "{\"a\":1}\n\n{\"a\":2}\n{\"a\":3}\n");
+        let store = open(&repo);
+
+        assert_eq!(
+            stream(&store, Query::default()),
+            [
+                entry(&first, r#"{"b":1}"#),
+                entry(&second, r#"{"a":1}"#),
+                entry(&second, r#"{"a":2}"#),
+                entry(&third, r#"{"a":3}"#),
+                entry(&third, r#"{"b":2}"#),
+            ]
+        );
+
+        let last = store.read(Query::default()).unwrap().remove(3);
+
+        assert_eq!(
+            last.line.place.to_string(),
+            "line 4 of alpha/log.jsonl on main"
+        );
+    }
+
+    #[test]
+    fn read_goes_on_from_a_commit() {
+        let repo = Repo::new();
+        let unborn = open(&repo).read(Query {
+            since: Some("HEAD"),
+            ..Query::default()
+        });
+
+        assert!(matches!(unborn, Err(StoreError::NotACursor { .. })));
+
+        let first = repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
+        let second = repo.commit("alpha/log.jsonl", "{\"a\":1}\n{\"a\":2}\n");
+        let notes = repo.commit("notes.txt", "Not a log.\n");
+        let store = open(&repo);
+        let added = [entry(&second, r#"{"a":2}"#)];
+
+        assert_eq!(stream_after(&store, &first), added);
+        assert_eq!(stream_after(&store, &first[..12]), added);
+        assert_eq!(stream_after(&store, &second), []);
+        assert_eq!(stream_after(&store, &notes), []);
+
+        let places: Vec<String> = store
+            .read(Query {
+                since: Some(&first),
+                ..Query::default()
+            })
+            .unwrap()
+            .iter()
+            .map(|entry| entry.line.place.to_string())
+            .collect();
+
+        assert_eq!(places, ["line 2 of alpha/log.jsonl on main"]);
+
+        repo.git(&["checkout", "-q", "-b", "laptop"]);
+        let other = repo.commit("beta/log.jsonl", "{\"b\":1}\n");
+        repo.git(&["checkout", "-q", "main"]);
+
+        for since in [&other, "gone", "", "-n1", "--all", "HEAD:alpha/log.jsonl"] {
+            let failed = store.read(Query {
+                since: Some(since),
+                ..Query::default()
+            });
+
+            assert!(
+                matches!(failed, Err(StoreError::NotACursor { .. })),
+                "{since:?}: {failed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_reads_one_branch() {
+        let repo = Repo::new();
+        let first = repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
+        repo.git(&["checkout", "-q", "-b", "refs/heads/laptop"]);
+        let second = repo.commit("alpha/log.jsonl", "{\"a\":1}\n{\"a\":2}\n");
+
+        let of_main = [entry(&first, r#"{"a":1}"#)];
+        let of_laptop = [entry(&first, r#"{"a":1}"#), entry(&second, r#"{"a":2}"#)];
+
+        let named = |name| Query {
+            branch: Some(name),
+            ..Query::default()
+        };
+
+        assert_eq!(stream(&open(&repo), Query::default()), of_laptop);
+        assert_eq!(stream(&open(&repo), named("refs/heads/laptop")), of_laptop);
+        assert_eq!(stream(&open(&repo), named("main")), of_main);
+
+        assert!(matches!(
+            open(&repo).read(named("laptop")),
+            Err(StoreError::NoBranch(name)) if name == "laptop"
+        ));
+
+        repo.git(&["checkout", "-q", "--detach"]);
+
+        assert_eq!(stream(&open(&repo), named("main")), of_main);
+        assert!(matches!(
+            open(&repo).read(Query::default()),
+            Err(StoreError::NoneCheckedOut)
+        ));
+
+        testing::write(&repo.path().join(".git/refs/heads/studio"), "?");
+
+        assert_eq!(stream(&open(&repo), named("main")), of_main);
+        assert!(matches!(
+            open(&repo).read(named("studio")),
+            Err(StoreError::BrokenBranch(_))
+        ));
+    }
+
+    #[test]
+    fn read_reads_only_the_subjects_asked_for() {
+        let repo = Repo::new();
+
+        // That another log is damaged doesn't matter then.
+        for text in ["{\"b\":1}\n", "Rewritten.\n"] {
+            repo.commit("beta/log.jsonl", text);
+        }
+
+        let alpha = repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
+        let gamma = repo.commit("gamma/log.jsonl", "{\"c\":1}\n");
+
+        // A directory in a log's place isn't one.
+        repo.commit("delta/log.jsonl/part", "{\"d\":1}\n");
+
+        let store = open(&repo);
+
+        for (names, expected) in [
+            (
+                &["alpha", "gamma", "delta"][..],
+                &[entry(&alpha, r#"{"a":1}"#), entry(&gamma, r#"{"c":1}"#)][..],
+            ),
+            (&["gamma"], &[entry(&gamma, r#"{"c":1}"#)]),
+            (&[], &[]),
+        ] {
+            let subjects = subjects(names);
+            let query = Query {
+                subjects: Some(&subjects),
+                ..Query::default()
+            };
+
+            assert_eq!(stream(&store, query), expected, "{names:?}");
+        }
+
+        assert!(store.read(Query::default()).is_err());
+    }
+
     #[test]
     fn logs_reads_what_every_branch_has() {
         let repo = Repo::new();
@@ -444,7 +748,7 @@ mod tests {
 
         assert_eq!(
             read(&open(&repo), &["alpha"]),
-            ["!line 1 of alpha/log.jsonl on main isn't a JSON object"]
+            ["!git can't read alpha/log.jsonl on main"]
         );
     }
 }

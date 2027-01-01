@@ -456,8 +456,13 @@ pub struct Repo(tempfile::TempDir);
 impl Repo {
     /// An empty one, with `main` checked out.
     pub fn new() -> Self {
+        Self::with(&[])
+    }
+
+    /// An empty one that `git init` makes with these options.
+    pub fn with(options: &[&str]) -> Self {
         let repo = Self(tempfile::tempdir().unwrap());
-        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&[&["init", "-q", "-b", "main"], options].concat());
 
         repo
     }
@@ -478,7 +483,7 @@ impl Repo {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
 
-        for variable in git::REPO_VARIABLES {
+        for variable in git::IGNORED_VARIABLES {
             command.env_remove(variable);
         }
 
@@ -514,6 +519,12 @@ impl Repo {
     /// Loses what git has for `name`.
     pub fn lose(&self, name: &str) {
         std::fs::remove_file(self.object(name)).unwrap();
+    }
+
+    /// Puts what git has for `other` in the place of what it has for `name`.
+    pub fn swap(&self, name: &str, other: &str) {
+        self.lose(name);
+        std::fs::copy(self.object(other), self.object(name)).unwrap();
     }
 
     /// Commits a log to this path of which git can only read the start.

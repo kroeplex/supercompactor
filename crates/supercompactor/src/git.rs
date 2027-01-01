@@ -8,18 +8,29 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Output;
 use std::process::Stdio;
+use std::sync::Arc;
+
+use sha1::Digest;
+use sha1::Sha1;
+use sha2::Sha256;
 
 use crate::files::Place;
 use crate::files::Unreadable;
 
-/// The variables that would point git at another repo or index.
-pub(crate) const REPO_VARIABLES: [&str; 8] = [
+/// The variables that would point git at another repo or index, or change which files a path
+/// stands for.
+pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_DIR",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
     "GIT_INDEX_FILE",
+    "GIT_LITERAL_PATHSPECS",
     "GIT_NAMESPACE",
+    "GIT_NOGLOB_PATHSPECS",
     "GIT_OBJECT_DIRECTORY",
     "GIT_REFERENCE_BACKEND",
     "GIT_WORK_TREE",
@@ -28,15 +39,21 @@ pub(crate) const REPO_VARIABLES: [&str; 8] = [
 /// Git's file for the refs that have no file of their own.
 const PACKED: &str = "packed-refs";
 
+/// What git prints an ID as if there's no file.
+const NO_FILE: char = '0';
+
 /// A git command that didn't work.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("running git: {0}")]
     Unstarted(#[from] io::Error),
 
-    /// It failed, with this on its stderr.
+    /// It failed, for this reason.
     #[error("git failed: {0}")]
     Failed(String),
+
+    #[error("git can't read the commit {0}")]
+    LostCommit(String),
 }
 
 /// The names of the refs that have a file of their own in the directory `place`, which is
@@ -92,8 +109,93 @@ pub struct Refs {
     pub broken: Vec<String>,
 }
 
-/// The file that `printed`, from `git cat-file --batch`, starts with, or `None` in place of one
-/// that isn't there, and what comes after it. There's nothing if it was cut short.
+/// What a commit did to a file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Change {
+    pub commit: Arc<str>,
+    pub path: String,
+
+    /// The ID of what the file held before, and after, or `None` if it wasn't there.
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// The commits that `printed`, from `git diff-tree --stdin --always -z`, tells of, and what they
+/// changed. There's nothing if it was cut short.
+fn split_changes(printed: &str) -> Option<(Vec<Arc<str>>, Vec<Change>)> {
+    let id = |id: &str| (!id.trim_start_matches(NO_FILE).is_empty()).then(|| id.to_owned());
+    let mut parts = printed.split_terminator('\0');
+    let mut commits: Vec<Arc<str>> = Vec::new();
+    let mut changes = Vec::new();
+
+    while let Some(part) = parts.next() {
+        match part.strip_prefix(':') {
+            // Such as `100644 100644 BEFORE AFTER M`, and then the path.
+            Some(change) => {
+                let mut ids = change.split(' ').skip(2);
+
+                changes.push(Change {
+                    commit: Arc::clone(commits.last()?),
+                    before: id(ids.next()?),
+                    after: id(ids.next()?),
+                    path: parts.next()?.to_owned(),
+                });
+            }
+
+            None => commits.push(part.into()),
+        }
+    }
+
+    Some((commits, changes))
+}
+
+/// Why a git command failed.
+fn why(output: &Output) -> GitError {
+    let error = String::from_utf8_lossy(&output.stderr);
+
+    GitError::Failed(match error.trim() {
+        "" => output.status.to_string(),
+        error => error.to_owned(),
+    })
+}
+
+/// What a git command that was asked something printed, or `None` if it said no.
+fn answer(output: &Output) -> Result<Option<String>, GitError> {
+    match output.status.code() {
+        Some(0) => {
+            let printed = String::from_utf8_lossy(&output.stdout);
+
+            Ok(Some(printed.trim_end().to_owned()))
+        }
+        Some(1) => Ok(None),
+        _ => Err(why(output)),
+    }
+}
+
+/// Whether `contents` is what git has the ID `id` for.
+pub fn is_file(id: &str, contents: &[u8]) -> bool {
+    /// The ID by one kind of hash.
+    fn with<D: Digest>(contents: &[u8]) -> String {
+        D::new()
+            .chain_update(format!("blob {}\0", contents.len()))
+            .chain_update(contents)
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    // A repo has one of these kinds, which the ID's length tells.
+    if id.len() == 64 {
+        with::<Sha256>(contents) == id
+    } else {
+        with::<Sha1>(contents) == id
+    }
+}
+
+/// The file that `printed`, from `git cat-file --batch`, starts with, and what comes after it. In
+/// place of a file that isn't there, or that isn't what its ID says, there's `None`. There's
+/// nothing at all if it was cut short.
 fn split_file(printed: &[u8]) -> Option<(Option<Vec<u8>>, &[u8])> {
     let end = printed.iter().position(|&byte| byte == b'\n')?;
     let (header, rest) = (&printed[..end], &printed[end + 1..]);
@@ -101,10 +203,15 @@ fn split_file(printed: &[u8]) -> Option<(Option<Vec<u8>>, &[u8])> {
     if header.ends_with(b" missing") {
         Some((None, rest))
     } else {
-        let size = str::from_utf8(header).ok()?.rsplit(' ').next()?;
-        let size: usize = size.parse().ok()?;
+        // Such as `ID blob 12`.
+        let header = str::from_utf8(header).ok()?;
+        let size: usize = header.rsplit(' ').next()?.parse().ok()?;
+        let contents = rest.get(..size)?;
 
-        Some((Some(rest.get(..size)?.to_vec()), rest.get(size + 1..)?))
+        // Git doesn't check this.
+        let is_whole = is_file(header.split(' ').next()?, contents);
+
+        Some((is_whole.then(|| contents.to_vec()), rest.get(size + 1..)?))
     }
 }
 
@@ -139,15 +246,18 @@ impl Git {
             .arg(option("--git-dir=", &self.repo.join(".git")))
             .arg(option("--work-tree=", &self.repo));
 
-        for variable in REPO_VARIABLES {
+        // That's only a cache of the commits, and git doesn't notice if it's damaged.
+        command.args(["-c", "core.commitGraph=false"]);
+
+        for variable in IGNORED_VARIABLES {
             command.env_remove(variable);
         }
 
         command
     }
 
-    /// What git prints for these arguments and `stdin`.
-    fn run(&self, arguments: &[&str], stdin: &[u8]) -> Result<Vec<u8>, GitError> {
+    /// What becomes of git with these arguments and `stdin`.
+    fn output(&self, arguments: &[&str], stdin: &[u8]) -> Result<Output, GitError> {
         let mut child = self
             .command()
             .args(arguments)
@@ -159,22 +269,42 @@ impl Git {
         let pipe = child.stdin.take();
 
         // Written beside the read, as git prints before it has read everything.
-        let output = std::thread::scope(|scope| {
+        Ok(std::thread::scope(|scope| {
             scope.spawn(move || {
                 // It fails if git stops reading, and then git says why.
                 pipe.map(|mut pipe| pipe.write_all(stdin))
             });
 
             child.wait_with_output()
-        })?;
+        })?)
+    }
+
+    /// What git prints for these arguments and `stdin`.
+    fn run(&self, arguments: &[&str], stdin: &[u8]) -> Result<Vec<u8>, GitError> {
+        let output = self.output(arguments, stdin)?;
 
         if output.status.success() {
             Ok(output.stdout)
         } else {
-            let why = String::from_utf8_lossy(&output.stderr);
-
-            Err(GitError::Failed(why.trim().to_owned()))
+            Err(why(&output))
         }
+    }
+
+    /// What git prints for these arguments when it's told each of `names`, on a line of its own.
+    /// Without any, it isn't run.
+    fn run_on(&self, arguments: &[&str], names: &[impl AsRef<str>]) -> Result<Vec<u8>, GitError> {
+        if names.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let lines = names.iter().flat_map(|name| [name.as_ref(), "\n"]);
+
+            self.run(arguments, lines.collect::<String>().as_bytes())
+        }
+    }
+
+    /// What git prints for these arguments, or `None` if it says no.
+    fn ask(&self, arguments: &[&str]) -> Result<Option<String>, GitError> {
+        answer(&self.output(arguments, b"")?)
     }
 
     /// The names of the refs in `directory` that git's own files have, and what of those files
@@ -224,6 +354,76 @@ impl Git {
         Ok(Refs { tips, broken })
     }
 
+    /// The whole name of the branch that's checked out, such as `refs/heads/main`, even if it has
+    /// no commit yet.
+    pub fn checked_out(&self) -> Result<Option<String>, GitError> {
+        self.ask(&["symbolic-ref", "-q", "HEAD"])
+    }
+
+    /// The commit that `revision` names.
+    pub fn commit(&self, revision: &str) -> Result<Option<String>, GitError> {
+        let commit = format!("{revision}^{{commit}}");
+
+        self.ask(&["rev-parse", "-q", "--verify", "--end-of-options", &commit])
+    }
+
+    /// The commits of a branch after `since`, or else all, with `tip` last. Each is the first
+    /// parent of the next one, as what a merge brought in counts as its own. There's nothing if
+    /// `since` isn't one of them.
+    pub fn commits(&self, since: Option<&str>, tip: &str) -> Result<Option<Vec<String>>, GitError> {
+        let range = since.map_or_else(|| tip.to_owned(), |since| format!("{since}..{tip}"));
+        let list = ["rev-list", "--first-parent", "--reverse", "--parents"];
+        let printed = self.run(&[&list[..], &[&range]].concat(), b"")?;
+        let printed = String::from_utf8_lossy(&printed);
+
+        // The range leaves out all that `since` has in its history. So if it's on another side of
+        // a merge, the first commit has another parent.
+        let before = match printed.lines().next() {
+            Some(first) => first.split(' ').nth(1),
+            None => Some(tip),
+        };
+
+        let commits: Vec<String> = printed
+            .lines()
+            .filter_map(|line| line.split(' ').next())
+            .map(ToOwned::to_owned)
+            .collect();
+
+        // Git lists nothing for a tip that isn't a commit, and doesn't fail.
+        if since.is_none() && commits.is_empty() {
+            Err(GitError::LostCommit(tip.to_owned()))?;
+        }
+
+        Ok((since.is_none() || since == before).then_some(commits))
+    }
+
+    /// What each of `commits` did to the files that `paths` match, compared with its first
+    /// parent.
+    pub fn changes(&self, commits: &[String], paths: &[String]) -> Result<Vec<Change>, GitError> {
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let options = ["--root", "-r", "-z", "--diff-merges=first-parent", "--"];
+        let compare = ["diff-tree", "--stdin", "--always"];
+        let arguments = [&compare[..], &options, &paths].concat();
+
+        // Without a path, git would take all of them.
+        let commits = if paths.is_empty() { &[] } else { commits };
+        let printed = self.run_on(&arguments, commits)?;
+
+        let (read, changes) = split_changes(&String::from_utf8_lossy(&printed))
+            .ok_or_else(|| GitError::Failed("it didn't print every change whole".to_owned()))?;
+
+        // Git passes over a commit that it can't read, and doesn't fail.
+        let mut read = read.iter().map(|commit| &**commit);
+        let lost = commits
+            .iter()
+            .find(|commit| read.next() != Some(commit.as_str()));
+
+        match lost {
+            Some(lost) => Err(GitError::LostCommit(lost.clone())),
+            None => Ok(changes),
+        }
+    }
+
     /// The path of each file in `commit`.
     pub fn files(&self, commit: &str) -> Result<Vec<Vec<u8>>, GitError> {
         let printed = self.run(&["ls-tree", "-r", "-z", "--name-only", commit], b"")?;
@@ -235,13 +435,20 @@ impl Git {
             .collect())
     }
 
+    /// How large each of these files is, by ID, or `None` for one that has been lost.
+    pub fn sizes(&self, ids: &[&str]) -> Result<Vec<Option<usize>>, GitError> {
+        let printed = self.run_on(&["cat-file", "--batch-check=%(objectsize)"], ids)?;
+
+        Ok(String::from_utf8_lossy(&printed)
+            .lines()
+            .map(|size| size.parse().ok())
+            .collect())
+    }
+
     /// What the file at each of `names` holds, such as `COMMIT:PATH`, or `None` for one that
     /// isn't there or has been lost. No name has a newline.
     pub fn files_at(&self, names: &[String]) -> Result<Vec<Option<Vec<u8>>>, GitError> {
-        let mut stdin = names.join("\n").into_bytes();
-        stdin.push(b'\n');
-
-        let printed = self.run(&["cat-file", "--batch"], &stdin)?;
+        let printed = self.run_on(&["cat-file", "--batch"], names)?;
         let mut rest = &printed[..];
 
         names
@@ -448,6 +655,89 @@ mod tests {
                 .iter()
                 .all(|file| file.as_deref() == Some(text.as_bytes()))
         );
+    }
+
+    #[test]
+    fn commit_finds_what_a_revision_names() {
+        let (repo, commit) = with_branches();
+        repo.git(&["tag", "-a", "-m", "A tag", "first"]);
+
+        let git = Git::new(repo.path());
+
+        for name in ["main", &commit, &commit[..12], "first"] {
+            assert_eq!(git.commit(name).unwrap(), Some(commit.clone()), "{name}");
+        }
+
+        for name in ["gone", "", "--all", "--abbrev-ref=main", "main..main"] {
+            assert_eq!(git.commit(name).unwrap(), None, "{name}");
+        }
+
+        // That git fails isn't an answer.
+        let elsewhere = tempfile::tempdir().unwrap();
+
+        assert!(Git::new(elsewhere.path()).commit("main").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commits_goes_by_the_commits_themselves() {
+        let repo = Repo::new();
+
+        let all: Vec<String> = (0..20)
+            .map(|number| repo.commit("notes.txt", &number.to_string()))
+            .collect();
+
+        // Git also notes their parents down here, and doesn't notice if that's damaged.
+        repo.git(&["commit-graph", "write", "--reachable"]);
+        let path = repo.path().join(".git/objects/info/commit-graph");
+        let graph = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        for start in (0..graph.len()).step_by(64) {
+            let mut damaged = graph.clone();
+            damaged[start..]
+                .iter_mut()
+                .take(64)
+                .for_each(|byte| *byte = 0);
+            std::fs::write(&path, damaged).unwrap();
+
+            let commits = Git::new(repo.path()).commits(None, &all[19]).unwrap();
+
+            assert_eq!(commits.as_ref(), Some(&all), "{start}");
+        }
+    }
+
+    #[test]
+    fn commits_fails_if_the_tip_isnt_a_commit() {
+        let (repo, _) = with_branches();
+        let tree = repo.git(&["rev-parse", "main^{tree}"]);
+
+        assert!(matches!(
+            Git::new(repo.path()).commits(None, &tree),
+            Err(GitError::LostCommit(lost)) if lost == tree
+        ));
+    }
+
+    #[test]
+    fn answer_takes_only_a_no_for_a_no() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        let with = |status: i32| {
+            answer(&Output {
+                status: ExitStatus::from_raw(status),
+                stdout: b"Yes\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+
+        assert_eq!(with(0).unwrap().as_deref(), Some("Yes"));
+        assert_eq!(with(1 << 8).unwrap(), None);
+
+        // It failed, or it was killed.
+        for status in [2 << 8, 128 << 8, 9] {
+            assert!(with(status).is_err(), "{status}");
+        }
     }
 
     #[test]
