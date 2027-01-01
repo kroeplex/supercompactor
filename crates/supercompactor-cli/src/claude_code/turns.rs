@@ -124,11 +124,10 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
                 after: arguments.after.as_deref().map(MessageId::of),
                 since: arguments.from,
                 until: arguments.until,
-                cleared: permit.cleared(),
                 max_chars: arguments.max_chars.map(NonZeroUsize::get),
             };
 
-            render(&turns::read(permit.history(), &request)?)
+            render(&turns::read(permit, &request)?)
         }
         Readable::Nothing(stopped) => {
             let stopped = stopped.map_or("an unknown time".to_owned(), |time| time.to_rfc3339());

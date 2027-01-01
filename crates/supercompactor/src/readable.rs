@@ -178,7 +178,7 @@ mod tests {
     type Store = BTreeMap<&'static Subject, Log>;
 
     /// From when on a session may be read, or if it's held, when it was first stopped.
-    type Verdict = Result<Option<DateTime<Utc>>, Option<DateTime<Utc>>>;
+    type Read = Result<Option<DateTime<Utc>>, Option<DateTime<Utc>>>;
 
     /// A store with these logs, of `alpha`, `beta` and `gamma`. Each is its lines, or `None` if it
     /// can't be read.
@@ -249,7 +249,7 @@ mod tests {
         store: Option<&Store>,
         setting: &Setting,
         session: &Session,
-    ) -> Result<Verdict, Untold> {
+    ) -> Result<Read, Untold> {
         let id = Id::parse("local_1").unwrap();
         let subject = subject.map(|name| Subject::parse(name).unwrap());
         let logs = store.map(|store| Logs::of(&id, store, subject.as_ref()));
@@ -261,7 +261,7 @@ mod tests {
     }
 
     /// The same for the subject `alpha`.
-    fn read(store: Option<&Store>, setting: &Setting, session: &Session) -> Verdict {
+    fn read(store: Option<&Store>, setting: &Setting, session: &Session) -> Read {
         read_as(Some("alpha"), store, setting, session).unwrap()
     }
 

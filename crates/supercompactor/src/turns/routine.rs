@@ -11,8 +11,10 @@ use crate::turns::ReadError;
 
 /// A subject's `skip` can't be used.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
-#[error("skip isn't a regular expression: {0}")]
-pub struct InvalidRoutine(#[from] regex::Error);
+#[error("skip isn't a regular expression: {error}")]
+pub struct InvalidRoutine {
+    error: regex::Error,
+}
 
 /// What a session's routine replies look like: a pattern that matches the whole of each text.
 #[derive(Clone, Debug)]
@@ -21,9 +23,10 @@ pub struct Routine(Regex);
 impl Routine {
     pub fn parse(pattern: &str) -> Result<Self, InvalidRoutine> {
         // By itself first, since a group around it could mend one that isn't whole.
-        Regex::new(pattern)?;
-
-        Ok(Self(Regex::new(&format!(r"\A(?:{pattern})\z"))?))
+        Regex::new(pattern)
+            .and_then(|_| Regex::new(&format!(r"\A(?:{pattern})\z")))
+            .map(Self)
+            .map_err(|error| InvalidRoutine { error })
     }
 
     /// Whether a message is routine: in the main thread, no prompt from a person or another

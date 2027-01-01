@@ -1,10 +1,6 @@
 //! What a subject's next model call is about.
 
-use chrono::DateTime;
-use chrono::Utc;
-
 use crate::files::Unreadable;
-use crate::history::History;
 use crate::index::message::MessageId;
 use crate::readable::Permit;
 use crate::turns;
@@ -35,20 +31,18 @@ impl Window {
 /// The turns after this message, or `None` if it isn't in the session any more. Without one,
 /// it's all of them since the clear.
 fn after(
-    history: &History<'_>,
+    permit: Permit<'_>,
     after: Option<&MessageId>,
-    cleared: Option<DateTime<Utc>>,
     max_chars: usize,
 ) -> Result<Option<Turns>, Unreadable> {
     let request = Request {
         after: after.cloned(),
         since: None,
         until: None,
-        cleared,
         max_chars: Some(max_chars),
     };
 
-    match turns::read(history, &request) {
+    match turns::read(permit, &request) {
         Ok(turns) => Ok(Some(turns)),
         Err(ReadError::UnknownMessage(_)) => Ok(None),
         Err(ReadError::Unreadable(error)) => Err(error),
@@ -62,15 +56,13 @@ pub fn next(
     cursor: Option<&MessageId>,
     max_chars: usize,
 ) -> Result<Window, Unreadable> {
-    let (history, cleared) = (permit.history(), permit.cleared());
-
     let mut turns = match cursor {
-        Some(cursor) => after(history, Some(cursor), cleared, max_chars)?,
+        Some(cursor) => after(permit, Some(cursor), max_chars)?,
         None => None,
     };
 
-    if turns.is_none() && cleared.is_some() {
-        turns = after(history, None, cleared, max_chars)?;
+    if turns.is_none() && permit.cleared().is_some() {
+        turns = after(permit, None, max_chars)?;
     }
 
     let is_recent = turns.is_none();
@@ -78,7 +70,7 @@ pub fn next(
     Ok(Window {
         turns: match turns {
             Some(turns) => turns,
-            None => recent::recent(history, max_chars)?,
+            None => recent::recent(permit.history(), max_chars)?,
         },
         after: cursor.cloned(),
         is_recent,
@@ -174,7 +166,7 @@ mod tests {
         let window = next(permit, Some(&MessageId::of("m1")), 1000).unwrap();
 
         assert_eq!(window.turns.cursor, Some(MessageId::of("m2")));
-        assert!(!window.turns.texts.concat().contains("This is m2"));
+        assert!(!window.turns.texts.concat().contains("Ship it."));
     }
 
     #[test]
