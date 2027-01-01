@@ -3,6 +3,10 @@
 use yaml_rust2::ScanError;
 use yaml_rust2::Yaml;
 use yaml_rust2::YamlLoader;
+use yaml_rust2::parser::Event;
+use yaml_rust2::parser::MarkedEventReceiver;
+use yaml_rust2::parser::Parser;
+use yaml_rust2::scanner::Marker;
 
 use crate::drive::prompt::Audience;
 use crate::record::Text;
@@ -27,8 +31,8 @@ pub enum InvalidConfig {
     #[error("audience isn't a map from at least one label to a hint on when it applies")]
     Audience,
 
-    /// With what's left of the hint.
-    #[error("YAML takes the rest of a hint for a comment, so it needs quotes: {0} #…")]
+    /// With what's left of the text.
+    #[error("YAML takes the end of a text for a comment, so it needs quotes: {0} #…")]
     CutOff(String),
 
     #[error("skip isn't a text")]
@@ -79,18 +83,54 @@ fn routine(value: &Yaml) -> Result<Option<Routine>, InvalidConfig> {
     })
 }
 
-/// Whether what follows `hint` in `text` is a comment for YAML that surely wasn't meant as one, as in
-/// `such as #general`. One that was has a space after its `#`.
-fn is_cut_off(text: &str, hint: &str) -> bool {
-    text.split(hint).skip(1).any(|rest| {
-        let comment = rest.trim_start_matches([' ', '\t']);
-        let has_space = comment.len() < rest.len();
+/// Each text in a file, and where it starts.
+#[derive(Default)]
+struct Texts(Vec<(Marker, String)>);
 
-        has_space
-            && comment
-                .strip_prefix('#')
-                .is_some_and(|comment| comment.starts_with(char::is_alphanumeric))
+impl MarkedEventReceiver for Texts {
+    fn on_event(&mut self, event: Event, mark: Marker) {
+        if let Event::Scalar(text, ..) = event {
+            self.0.push((mark, text));
+        }
+    }
+}
+
+/// Whether YAML takes what follows `text` for a comment that surely wasn't meant as one, as in
+/// `such as #general`. One that was has a space after its `#`. The file goes on with `rest` from
+/// where the text starts. One in quotes isn't cut off, and isn't the same as what's in the file.
+fn is_cut_off(rest: &str, text: &str) -> bool {
+    let is_blank = |char| matches!(char, ' ' | '\t');
+    let is_word = |char: char| !char.is_whitespace() && char != '#';
+
+    let comment = rest
+        .match_indices('#')
+        .map(|(index, _)| (&rest[..index], &rest[index + 1..]))
+        .find(|(before, _)| before.ends_with(is_blank));
+
+    comment.is_some_and(|(before, comment)| {
+        let is_on_its_line = !before.trim_end_matches(is_blank).ends_with('\n');
+        let is_all = before.split_whitespace().eq(text.split_whitespace());
+
+        is_on_its_line && is_all && comment.starts_with(is_word)
     })
+}
+
+/// What's left of the first text in `file` that YAML cuts off.
+fn find_cut_off(file: &str) -> Result<Option<String>, ScanError> {
+    let mut texts = Texts::default();
+    Parser::new_from_str(file).load(&mut texts, true)?;
+
+    let cut_off = texts.0.into_iter().find(|(mark, text)| {
+        // Not by the mark's index, which is too high after a block with more than ASCII in it.
+        let lines = file
+            .split_inclusive('\n')
+            .skip(mark.line().saturating_sub(1));
+        let rest: String = lines.flat_map(str::chars).skip(mark.col()).collect();
+
+        is_cut_off(&rest, text)
+    });
+
+    Ok(cut_off.map(|(_, text)| text))
 }
 
 impl Config {
@@ -125,16 +165,14 @@ impl Config {
             }
         }
 
-        let audiences = found.ok_or(InvalidConfig::Audience)?;
-        let cut_off = audiences
-            .iter()
-            .find(|audience| !audience.hint.is_empty() && is_cut_off(text, &audience.hint));
-
-        if let Some(audience) = cut_off {
-            Err(InvalidConfig::CutOff(audience.hint.clone()))?;
+        if let Some(rest) = find_cut_off(text)? {
+            Err(InvalidConfig::CutOff(rest))?;
         }
 
-        Ok(Self { audiences, routine })
+        Ok(Self {
+            audiences: found.ok_or(InvalidConfig::Audience)?,
+            routine,
+        })
     }
 }
 
@@ -222,29 +260,41 @@ mod tests {
     }
 
     #[test]
-    fn parse_refuses_a_hint_that_yaml_cuts_off() {
-        let parse =
-            |hint: &str| Config::parse(&format!("audience:\n  team: {hint}\n  dm: Chats\n"));
-
-        for hint in [
-            "Work in #general and #random",
-            "Work #general",
-            "Work in  \t#1",
+    fn parse_refuses_a_text_that_yaml_cuts_off() {
+        for (text, rest) in [
+            ("audience:\n  team: Work in #general", "Work in"),
+            ("audience:\n  team: Work in #_all\n  dm: Chats", "Work in"),
+            (
+                "audience:\n  team: Work\n    such as  \t#general",
+                "Work such as",
+            ),
+            ("# Café\naudience:\n  é: Café #1", "Café"),
+            ("audience: {a: b}\nskip: Ran job #\\d+", "Ran job"),
         ] {
-            let error = parse(hint).unwrap_err().to_string();
+            let error = Config::parse(text).unwrap_err().to_string();
 
-            assert!(error.contains("needs quotes: Work"), "{hint}: {error}");
+            assert!(
+                error.ends_with(&format!("quotes: {rest} #…")),
+                "{text}: {error}"
+            );
         }
 
         for (hint, read) in [
             ("'Work in #general'", "Work in #general"),
             ("\"Work in #general\"", "Work in #general"),
+            ("|-\n    Work in #general", "Work in #general"),
             ("Work in C#", "Work in C#"),
             ("Work # What all see", "Work"),
             ("Work ## What all see", "Work"),
+            ("Work\n  #general", "Work"),
             ("'' #general", ""),
+            ("'Work' #general", "Work"),
+            // Another text starts the same.
+            ("Work in\n  ops: 'Work in #ops'", "Work in"),
         ] {
-            assert_eq!(parse(hint).unwrap().audiences[0].hint, read, "{hint}");
+            let config = Config::parse(&format!("audience:\n  team: {hint}\n  dm: Chats\n"));
+
+            assert_eq!(config.unwrap().audiences[0].hint, read, "{hint}");
         }
     }
 }
