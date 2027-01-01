@@ -325,7 +325,10 @@ impl<'a> Entry<'a> {
 pub enum Line<'a> {
     Entry(Entry<'a>),
 
-    /// A complete line that can't be parsed, or isn't an object. A blank one counts.
+    /// A complete line with nothing on it, so there's nothing to miss.
+    Blank,
+
+    /// A complete line that can't be parsed, or isn't an object. It could be hiding anything.
     Broken,
 
     /// The file's last line, without its newline, which may still be being written. It holds
@@ -338,10 +341,11 @@ impl<'a> Line<'a> {
     pub fn read(line: &'a [u8]) -> Self {
         let entry = Entry::parse(line);
 
-        if line.ends_with(b"\n") {
-            entry.map_or(Self::Broken, Self::Entry)
-        } else {
-            Self::Unfinished(entry)
+        match entry {
+            _ if !line.ends_with(b"\n") => Self::Unfinished(entry),
+            Some(entry) => Self::Entry(entry),
+            None if line.trim_ascii().is_empty() => Self::Blank,
+            None => Self::Broken,
         }
     }
 }
@@ -375,19 +379,19 @@ mod tests {
             Line::Entry(_)
         ));
 
-        for line in [
-            "[1]\n",
-            "null\n",
-            "{\"type\": \"us\n",
-            "{}{}\n",
-            "\n",
-            " \r\n",
-        ] {
+        for line in ["[1]\n", "null\n", "{\"type\": \"us\n", "{}{}\n", "\0\n"] {
             assert!(
                 matches!(Line::read(line.as_bytes()), Line::Broken),
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn read_takes_a_blank_line_as_neither() {
+        assert!(matches!(Line::read(b"\n"), Line::Blank));
+        assert!(matches!(Line::read(b" \t\r\n"), Line::Blank));
+        assert!(matches!(Line::read(b"  "), Line::Unfinished(None)));
     }
 
     #[test]
