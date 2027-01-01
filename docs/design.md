@@ -224,9 +224,11 @@ are listed last, apart, with their type, since they may be stale.
   before the switch-on holds nothing until a person decides. A `contaminated`
   record that can't be read, such as one from a newer version, stands, and holds
   its session until a person clears it. One that doesn't name its session makes
-  the subject's records unreadable, as a line that isn't JSON does. Each hold runs
-  from an hour before the first stop that started it until the clear that
-  ends it. A record read from one of the session's transcripts and written
+  the subject's records unreadable, as a line that isn't JSON does. To repair
+  that, commit the log without the line the error names: `read --since` that
+  commit works, while a read from before it still fails. Each hold runs
+  from an hour before its first stop, or from 1970 if a stop's time can't be
+  read, until the clear that ends it. A record read from one of the session's transcripts and written
   during a hold stays out of view for good: out of `snapshot` and drive's
   prompts, even after the clear. The session's transcripts are its files on
   this machine, its flag's stops' transcripts, and those its records name as
@@ -274,9 +276,11 @@ without waiting and releasing it. For each:
   latest first, with its state, its session, the times of its first and last
   stop, how many there are, when it was written, whether it holds the session,
   its holds, its history of decisions, and the session's transcripts: a reader
-  leaves out a record read from one and written during a hold. When the subject's
-  records can't be read, the session in `session` is shown as held since 1970,
-  whether holding is on or not, and a note says why. The text output notes each that stands. Neither changes the state.
+  leaves out a record read from one and written during a hold. `unreadable` says
+  that a record of the flag can't be read, so it may say more than is shown. When
+  the subject's records can't all be read, the session in `session`, and each that
+  the readable ones name, is shown as held since 1970, whether holding is on or
+  not, and a note says why. The text output notes each that stands. Neither changes the state.
 - **error:** for a driven subject, `STATE/driver-error`, shown as a note.
 - **context:** the context of the summarizer's own session, the one in
   `summarizer`, as the adapter reads it, unless the subject is driven; none,

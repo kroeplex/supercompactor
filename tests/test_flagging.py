@@ -2,6 +2,7 @@ import json
 import pytest
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from supercompactor import StoreError
 from supercompactor import _flagging
@@ -268,6 +269,67 @@ def test_an_unreadable_flag_holds_its_session_until_cleared(
     assert summary not in _flagging.leave_out_held(raw, SWITCH_ON)
     raw += _store(_flag('cleared', by='karl'))
     assert not _flagging.is_held(_flagging.read_history(raw, 'local_1'), SWITCH_ON)
+
+
+@pytest.mark.parametrize(
+    ('evidence', 'start'),
+    [
+        pytest.param([{'kind': 'tool-result'}], '2026-12-01T11:10:00Z', id='kind'),
+        pytest.param([{'transcript': None}], '2026-12-01T11:10:00Z', id='transcript'),
+        pytest.param([{'time': None}], '1970-01-01T00:00:00Z', id='no-time'),
+        pytest.param([{'time': 'soon'}], '1970-01-01T00:00:00Z', id='not-a-time'),
+        pytest.param([{}, 'r2'], '1970-01-01T00:00:00Z', id='one-of-two'),
+        pytest.param([], '1970-01-01T00:00:00Z', id='none'),
+        pytest.param('r1', '1970-01-01T00:00:00Z', id='not-a-list'),
+    ],
+)
+def test_an_unreadable_flag__holds_from_its_first_stop(
+    evidence: object, start: str
+) -> None:
+    stop = _refused('r1', 10).model_dump()
+    changed = (
+        [{**stop, **entry} if isinstance(entry, dict) else entry for entry in evidence]
+        if isinstance(evidence, list)
+        else evidence
+    )
+    readable = _at_time(_flag('contaminated', _refused('r0', 30)), 31)
+    (later,) = _store(_at_time(_flag('contaminated', _refused('r1', 10)), 40))
+    unreadable = {**later, 'state': 'quarantined', 'evidence': changed}
+    for raw in ([unreadable], [*_store(readable), unreadable]):
+        history = _flagging.read_history(raw, 'local_1')
+        assert _flagging.find_holds(history, SWITCH_ON) == [_hold(start)]
+
+
+def test_an_unreadable_flag__its_clear_covers_its_stops() -> None:
+    (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
+    flag['evidence'] = [{'message': 'r1', 'kind': 'tool-result'}]
+    (read,) = _flagging.read_history([flag], 'local_1')
+    clear = _flag('cleared', *read.evidence, by='karl')
+    history = _flagging.read_history([flag, *_store(clear)], 'local_1')
+    assert history[-1].state == 'cleared'
+    found = claude_code.Flags(
+        (claude_code.Refusal('r1', '2026-12-01T12:10:00.000Z', 'a'),), 'contaminated'
+    )
+    assert _flagging.update('alpha', 'local_1', found, history, 'team') is None
+
+
+def test_an_unreadable_flag__in_another_timezone() -> None:
+    (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
+    flag.update(state='quarantined', time='2026-12-01T16:00:00+02:00')
+    flag['session'] = ' local_1 '
+    (read,) = _flagging.list_flags([flag])
+    assert read.time == datetime(2026, 12, 1, 14, tzinfo=UTC)
+    assert read.time.utcoffset() == timedelta(0)
+    assert read.session == 'local_1'
+
+
+def test_sort_stop_times__leaves_out_what_isnt_a_time() -> None:
+    stops = [_refused('r2', 20), _refused('r1', 10)]
+    unknown = stops[0].model_copy(update={'time': 'unknown'})
+    assert _flagging.sort_stop_times([*stops, unknown]) == [
+        stops[1].time,
+        stops[0].time,
+    ]
 
 
 def test_an_unreadable_flag__without_a_session() -> None:

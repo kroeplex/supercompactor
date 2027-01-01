@@ -112,14 +112,31 @@ def _describe(
     )
 
 
-def _parse_record(line: str, where: str) -> dict[str, object]:
+def _parse_record(line: str | bytes, where: str) -> dict[str, object]:
     try:
-        record = json.loads(line)
-    except json.JSONDecodeError as error:
-        raise _store.StoreError(f'{where} holds a line that isn\'t JSON') from error
+        record = json.loads(line if isinstance(line, str) else line.decode())
+    except ValueError as error:
+        raise _store.StoreError(f'{where} isn\'t JSON') from error
     if not isinstance(record, dict):
-        raise _store.StoreError(f'{where} holds a line that isn\'t a JSON object')
+        raise _store.StoreError(f'{where} isn\'t a JSON object')
     return record
+
+
+def _parse_lines(log: bytes, where: str) -> list[dict[str, object]]:
+    return [
+        _parse_record(line, f'line {number} of {where}')
+        for number, line in enumerate(log.split(b'\n'), start=1)
+        if line
+    ]
+
+
+def _parse_legible(log: bytes) -> list[dict[str, object]]:
+    """The records on the lines that hold one."""
+    records = []
+    for line in log.split(b'\n'):
+        with contextlib.suppress(_store.StoreError):
+            records.append(_parse_record(line, 'the log'))
+    return records
 
 
 def _read_time(record: dict[str, object]) -> datetime | None:
@@ -176,7 +193,7 @@ def _parse_log(log: str) -> list[_store.Entry]:
         if line.startswith('commit '):
             commit = line.removeprefix('commit ')
         elif line.startswith('+') and not line.startswith('+++ '):
-            record = _parse_record(line[1:], f'commit {commit}')
+            record = _parse_record(line[1:], f'a line added in commit {commit}')
             entries.append(_store.Entry(cursor=commit, record=record))
         elif line.startswith('-') and not line.startswith('--- '):
             raise _store.StoreError(
@@ -708,13 +725,17 @@ class GitStore:
             subjects |= await self._list_subjects(commit)
         return sorted(subjects)
 
+    async def _is_listed(self, commit: str, path: str) -> bool:
+        """Whether ``commit`` has a file at ``path``, even one whose object is
+        lost."""
+        return bool(await self._git('ls-tree', commit, '--', path))
+
     async def _read_logs(
-        self,
-        subject: str,
-        tips: dict[str, str],
-    ) -> list[list[dict[str, object]]]:
-        """``subject``'s records on each branch in ``tips``, by name, at its commit,
-        for those with a log, read with one ``git cat-file --batch``."""
+        self, subject: str, tips: dict[str, str]
+    ) -> dict[str, bytes | None]:
+        """``subject``'s log on each branch in ``tips``, by name, at its commit,
+        for those with one, read with one ``git cat-file --batch``; None for one
+        that git can't read."""
         path = f'{subject}/{LOG_NAME}'
         if '\n' in subject:
             raise _store.StoreError(f'{subject!r} is not a subject')
@@ -723,9 +744,9 @@ class GitStore:
             '--batch',
             stdin=''.join(f'{commit}:{path}\n' for commit in tips.values()).encode(),
         )
-        logs = []
+        logs: dict[str, bytes | None] = {}
         start = 0
-        for branch in tips:
+        for branch, commit in tips.items():
             header_end = output.index(b'\n', start)
             header = output[start:header_end].decode().split(' ')
             start = header_end + 1
@@ -733,20 +754,40 @@ class GitStore:
                 if header[1] != 'blob':
                     raise _store.StoreError(f'{path} on {branch} is not a file')
                 end = start + int(header[2])
-                log = output[start:end].decode()
+                logs[branch] = output[start:end]
                 start = end + 1
-                where = f'{path} on {branch}'
-                logs.append(
-                    [_parse_record(line, where) for line in log.split('\n') if line]
-                )
+            elif await self._is_listed(commit, path):
+                logs[branch] = None
         return logs
+
+    async def _read_records(
+        self, subject: str, tips: dict[str, str]
+    ) -> list[list[dict[str, object]]]:
+        """``subject``'s records on each branch in ``tips`` that has a log."""
+        records = []
+        for branch, log in (await self._read_logs(subject, tips)).items():
+            where = f'{subject}/{LOG_NAME} on {branch}'
+            if log is None:
+                raise _store.StoreError(f'git can\'t read {where}')
+            records.append(_parse_lines(log, where))
+        return records
 
     async def records(self, subject: str) -> list[dict[str, object]]:
         """One subject's records from every branch, merged as ``_merge_logs`` says."""
-        logs = await self._read_logs(subject, await self.list_branches())
+        logs = await self._read_records(subject, await self.list_branches())
         return logs[0] if len(logs) == 1 else _merge_logs(logs)
+
+    async def read_legible(self, subject: str) -> list[dict[str, object]]:
+        """What can be read of a subject's records when :meth:`records` can't
+        read them all, merged as it merges them."""
+        try:
+            logs = await self._read_logs(subject, await self.list_branches())
+        except _store.StoreError:
+            logs = {}
+        return _merge_logs([_parse_legible(log) for log in logs.values() if log])
 
     async def read_own_records(self, subject: str) -> list[dict[str, object]]:
         """One subject's records on the branch checked out, in append order."""
-        logs = await self._read_logs(subject, {'HEAD': 'HEAD'})
+        tips = {'HEAD': 'HEAD'} if await self._has_commit('HEAD') else {}
+        logs = await self._read_records(subject, tips)
         return logs[0] if logs else []

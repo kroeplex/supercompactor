@@ -602,11 +602,20 @@ def test_main__contamination_list__shows_an_unreadable_mark_as_held(
     _commit_log(store_dir, {**_LEGACY_FLAG, 'state': 'quarantined'})
     listing = ('contamination', 'list', '--store', str(store_dir), '--json')
     (mark,) = json.loads(run(*listing))
-    assert (mark['session'], mark['held']) == ('local_1', True)
+    assert (mark['session'], mark['held'], mark['unreadable']) == (
+        'local_1',
+        True,
+        True,
+    )
+    assert ': contaminated, held, can\'t be read, 1 stopped' in run(*listing[:-1])
     command = ('contamination', 'clear', '--store', str(store_dir))
     run(*command, '--subject', 'alpha', '--session', 'local_1', '--by', 'portal')
     (mark,) = json.loads(run(*listing))
-    assert (mark['state'], mark['held']) == ('cleared', False)
+    assert (mark['state'], mark['held'], mark['unreadable']) == (
+        'cleared',
+        False,
+        False,
+    )
 
 
 def test_main__contamination_list__fails_on_a_mark_without_a_session(
