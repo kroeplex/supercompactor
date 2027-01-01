@@ -330,6 +330,25 @@ class Bench:
         outcome.memory = max(outcome.memory, _to_bytes(usage.ru_maxrss))
         return process.returncode
 
+    def _capture(
+        self, outcome: Outcome, command: Sequence[str], stdin: bytes = b''
+    ) -> tuple[int, bytes, bytes]:
+        """Run a command to its end, counting what it used. Returns its exit status, and
+        what it printed to stdout and stderr."""
+        with (
+            tempfile.TemporaryFile() as source,
+            tempfile.TemporaryFile() as stdout,
+            tempfile.TemporaryFile() as stderr,
+        ):
+            source.write(stdin)
+            source.seek(0)
+            process = self.start(command, source, stdout, stderr)
+            status = self.finish(outcome, process, self.timeout)
+            stdout.seek(0)
+            stderr.seek(0)
+            captured = status, stdout.read(), stderr.read()
+        return captured
+
     def run(
         self,
         outcome: Outcome,
@@ -340,19 +359,14 @@ class Bench:
         stdin: bytes = b'',
     ) -> None:
         """Run a command to its end, and add what it printed and how it exited."""
-        with (
-            tempfile.TemporaryFile() as source,
-            tempfile.TemporaryFile() as stdout,
-            tempfile.TemporaryFile() as stderr,
-        ):
-            source.write(stdin)
-            source.seek(0)
-            process = self.start([*version.command, *args], source, stdout, stderr)
-            status = self.finish(outcome, process, self.timeout)
-            outcome.outputs[f'{prefix}exit status'] = str(status).encode()
-            for name, file in (('stdout', stdout), ('stderr', stderr)):
-                file.seek(0)
-                outcome.outputs[f'{prefix}{name}'] = self.normalize(file.read(), home)
+        status, stdout, stderr = self._capture(
+            outcome, [*version.command, *args], stdin
+        )
+        outcome.outputs |= {
+            f'{prefix}exit status': str(status).encode(),
+            f'{prefix}stdout': self.normalize(stdout, home),
+            f'{prefix}stderr': self.normalize(stderr, home),
+        }
 
     def read(self, *args: str, version: Version, stdin: bytes = b'') -> Outcome:
         outcome = Outcome()
@@ -457,11 +471,10 @@ class Bench:
         return outcome
 
     def _list_marks(self, version: Version, store: Path) -> list[dict[str, Json]]:
-        outcome = Outcome()
-        self.run(
-            outcome, version, 'contamination', 'list', '--json', f'--store={store}'
-        )
-        marks = parse(outcome.outputs['stdout'].decode('utf-8', 'replace'))
+        """The marks in a store, as a version reads them. What that takes isn't counted."""
+        command = [*version.command, 'contamination', 'list', '--json']
+        _, stdout, _ = self._capture(Outcome(), [*command, f'--store={store}'])
+        marks = parse(stdout.decode('utf-8', 'replace'))
         return [
             mark
             for mark in (marks if isinstance(marks, list) else [])
