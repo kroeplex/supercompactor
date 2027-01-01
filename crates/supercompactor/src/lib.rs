@@ -7,6 +7,8 @@ pub mod secrets;
 pub mod line;
 pub mod files;
 pub mod environment;
+pub mod process;
+pub mod claude;
 pub mod id;
 pub mod projects;
 pub mod session;

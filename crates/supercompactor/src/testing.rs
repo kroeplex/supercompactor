@@ -3,7 +3,11 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
+use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use crate::git;
@@ -16,6 +20,7 @@ use crate::index::follow::Followed;
 use crate::line::Entry;
 use crate::line::Line;
 use crate::line::Lines;
+use crate::process;
 use crate::projects::Transcript;
 
 /// Ends a transcript in the middle of a line.
@@ -417,6 +422,22 @@ pub fn write(path: &Path, text: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Writes a shell script that can be run. None starts meanwhile, since Linux runs no file that
+/// another program has open for writing, and one that starts has all that this process has open.
+#[cfg(unix)]
+pub fn write_program(path: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _starting = process::STARTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let path = write(path, &format!("#!/bin/sh\n{script}"));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    path
+}
+
 /// A file or a directory that can't be read until this is dropped.
 #[cfg(unix)]
 pub struct Locked(PathBuf);
@@ -487,8 +508,11 @@ impl Repo {
             command.env_remove(variable);
         }
 
-        let output = command.output().unwrap();
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+        let output = process::start(&mut command)
+            .and_then(Child::wait_with_output)
+            .unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
 
         assert!(output.status.success(), "git {arguments:?}: {error}");

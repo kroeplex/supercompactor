@@ -4,6 +4,7 @@ pub mod session;
 pub mod transcript;
 pub mod stops;
 pub mod turns;
+pub mod call;
 
 use std::process::ExitCode;
 
@@ -34,6 +35,14 @@ pub enum Command {
     /// summary is left out, as it can retell that. Without a store, there's no telling what
     /// a person decided, so any stop holds the session, if holding is switched on here.
     Turns(turns::TurnsArguments),
+
+    /// Make drive's model call with Claude Code in print mode.
+    ///
+    /// It runs claude -p with no tools, the instructions as the system prompt and the schema for
+    /// the output, under a config directory of its own. The prompt comes from stdin. It prints
+    /// {"records": [...], "usage": {...}}. It exits with 75 if the account or the service failed,
+    /// such as for a rate limit, and with 77 if the model's safeguards stopped the call.
+    Call(call::CallArguments),
 }
 
 pub fn run(command: &Command, environment: &Environment) -> anyhow::Result<ExitCode> {
@@ -41,5 +50,6 @@ pub fn run(command: &Command, environment: &Environment) -> anyhow::Result<ExitC
         Command::Transcript(arguments) => transcript::run(arguments, environment),
         Command::Stops(arguments) => stops::run(arguments, environment),
         Command::Turns(arguments) => turns::run(arguments, environment),
+        Command::Call(arguments) => call::run(arguments, environment),
     }
 }

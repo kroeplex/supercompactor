@@ -17,6 +17,15 @@ impl Json {
         Self(json)
     }
 
+    pub fn null() -> Self {
+        Self("null".to_owned())
+    }
+
+    /// A number's JSON.
+    pub fn integer(value: i64) -> Self {
+        Self(value.to_string())
+    }
+
     /// A boolean's JSON.
     pub fn boolean(value: bool) -> Self {
         Self(value.to_string())
