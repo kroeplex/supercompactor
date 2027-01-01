@@ -6,6 +6,7 @@
 mod text;
 mod read;
 mod write;
+mod mark;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -293,6 +294,28 @@ pub struct Record {
 }
 
 impl Record {
+    /// A record from `now` that has nothing but what it can't be without. Its topic, title and
+    /// text are still unknown.
+    pub fn new(subject: &Subject, kind: Kind, audience: &Text, now: Moment) -> Self {
+        Self {
+            time: now,
+            subject: subject.clone(),
+            kind,
+            topic: Slug::UNKNOWN,
+            title: Text::unknown(),
+            text: Text::unknown(),
+            audience: audience.clone(),
+            status: None,
+            links: Vec::new(),
+            continues: None,
+            related: Vec::new(),
+            source: None,
+            as_of: None,
+            backfill: false,
+            extra: Extra::default(),
+        }
+    }
+
     /// The record that the JSON of a new one is. It has to be of `subject`, if there is one,
     /// and it's from `now` unless it says otherwise.
     pub fn read_new(json: &str, subject: Option<&Subject>, now: Moment) -> Result<Self, Invalid> {

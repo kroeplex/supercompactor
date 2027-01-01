@@ -5,11 +5,11 @@ use crate::history::History;
 use crate::history::stops::State;
 use crate::history::stops::StopIn;
 use crate::id::Id;
+use crate::marks::Change;
 use crate::marks::Marks;
 use crate::name::Slug;
 use crate::record::Evidence;
 use crate::record::Extra;
-use crate::record::Mark;
 use crate::record::Text;
 use crate::time::Moment;
 
@@ -18,18 +18,18 @@ fn known(text: &str) -> Text {
     Text::parse(text).unwrap_or_else(Text::unknown)
 }
 
-/// What a mark lists of a stop. It's nothing for one without an ID, since a mark can't list
-/// those yet, and nobody could clear it.
-fn evidence(stop: &StopIn) -> Option<Evidence> {
-    let id = stop.stop.id.as_ref()?;
-
-    Some(Evidence {
-        message: known(&id.to_string()),
+/// What a mark lists of a stop.
+fn evidence(stop: &StopIn) -> Evidence {
+    Evidence {
+        message: known(&stop.name().to_string()),
         time: known(stop.stop.time.as_deref().unwrap_or_default()),
         transcript: known(&stop.transcript),
-        kind: Slug::REPLY,
+        kind: match stop.stop.id {
+            Some(_) => Slug::REPLY,
+            None => Slug::LINE,
+        },
         extra: Extra::default(),
-    })
+    }
 }
 
 /// A session's ID, as its marks have it.
@@ -37,16 +37,16 @@ pub fn name(session: &Id) -> Text {
     known(session.as_str())
 }
 
-/// Takes in the stops in a session's transcripts. Gives the mark to record at `now`, or `None`
-/// if there's no news.
+/// Takes in the stops in a session's transcripts. Gives what changed, to record at `now`, or
+/// `None` if nothing did.
 pub fn scan(
     marks: &mut Marks<'_>,
     session: &Id,
     history: &History<'_>,
     now: Moment,
-) -> Option<Mark> {
+) -> Option<Change> {
     let stops = history.stops();
-    let found: Vec<Evidence> = stops.stops.iter().filter_map(evidence).collect();
+    let found: Vec<Evidence> = stops.stops.iter().map(evidence).collect();
     let is_live = stops.state == Some(State::Contaminated);
 
     marks.update(&name(session), &found, is_live, now)
@@ -90,9 +90,9 @@ mod tests {
         let setting: Setting = Ok(time::parse("2026-12-01T00:00:00Z"));
         let id = Id::parse("local_1").unwrap();
         let mut marks = Marks::new(log, &setting);
-        let mark = scan(&mut marks, &id, &session.history(), Moment::now());
+        let change = scan(&mut marks, &id, &session.history(), Moment::now());
 
-        let mark = mark.map(|mark| {
+        let mark = change.map(|Change { mark, .. }| {
             let listed = mark.evidence.iter();
 
             (
@@ -153,14 +153,51 @@ mod tests {
     }
 
     #[test]
-    fn scan_finds_no_news_without_a_stop_that_a_mark_can_list() {
-        let broken = r#"{"type": "assis"#.to_owned();
+    fn scan_finds_no_news_without_a_stop() {
+        assert_eq!(
+            scanned(
+                &Log::default(),
+                &Session::new(&[&[testing::prompt("m1", 2)]])
+            ),
+            (None, Some(None))
+        );
+    }
 
-        for lines in [vec![testing::prompt("m1", 2)], vec![broken]] {
+    #[test]
+    fn scan_holds_a_session_over_what_cant_be_read_until_its_cleared() {
+        let prompt = testing::prompt("m1", 2);
+        let place = prompt.len() + 1;
+        let broken = r#"{"type": "assis"#.to_owned();
+        let nameless = testing::stopped_reply("m2", 2).replace("uuid", "name");
+
+        for line in [broken, nameless] {
+            let session = Session::new(&[&[prompt.clone(), line, testing::prompt("m3", 4)]]);
+            let name = format!("t1:{place}");
+
             assert_eq!(
-                scanned(&Log::default(), &Session::new(&[&lines])),
-                (None, Some(None))
+                scanned(&Log::default(), &session),
+                (
+                    Some((record::State::Contaminated, vec![name.clone()])),
+                    None
+                )
             );
+
+            let clear = format!(
+                concat!(
+                    r#"{{"time":"2026-12-03T00:00:00Z","subject":"alpha","type":"contaminated""#,
+                    r#","topic":"stopped","title":"Cleared","text":"A line.","audience":"team""#,
+                    r#","session":"local_1","reason":"refusal","state":"cleared","by":"Ada""#,
+                    r#","evidence":[{{"message":"{}","time":"2026-12-02T12:00:00Z""#,
+                    r#","transcript":"t1","kind":"line"}}]}}"#
+                ),
+                name
+            );
+            let cleared = Log::new(vec![OfBranch {
+                name: "main".into(),
+                contents: Ok(clear.into()),
+            }]);
+
+            assert_eq!(scanned(&cleared, &session), (None, Some(Some(3))));
         }
     }
 
@@ -169,10 +206,25 @@ mod tests {
         let timeless = testing::stopped_reply("m1", 2).replace("timestamp", "written");
         let session = Session::new(&[&[timeless]]);
         let stops = session.history().stops().stops;
-        let evidence = evidence(&stops[0]).unwrap();
+        let evidence = evidence(&stops[0]);
 
         assert_eq!(evidence.time, Text::unknown());
         assert_eq!(evidence.transcript.as_str(), "t1");
         assert_eq!(evidence.kind, Slug::REPLY);
+    }
+
+    #[test]
+    fn evidence_names_a_line_by_its_place() {
+        let broken = r#"{"type": "assis"#.to_owned();
+        let session = Session::new(&[&[testing::prompt("m1", 2), broken]]);
+        let stops = session.history().stops().stops;
+        let evidence = evidence(&stops[0]);
+
+        assert_eq!(evidence.kind, Slug::LINE);
+        assert_eq!(
+            evidence.message.as_str(),
+            format!("t1:{}", stops[0].stop.place)
+        );
+        assert_eq!(evidence.time.as_str(), "2026-12-02T12:00:00Z");
     }
 }
