@@ -6,6 +6,7 @@
 
 pub mod times;
 pub mod stops;
+pub mod work;
 
 use std::collections::BTreeSet;
 

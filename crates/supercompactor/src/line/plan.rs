@@ -63,6 +63,34 @@ fn step_number(value: Value<'_>) -> Option<usize> {
         .filter(|number| *number > 0)
 }
 
+/// Sets how far a step has got, if the list has it.
+fn set_status(steps: &mut [Step], index: usize, status: Status) {
+    if let Some(step) = steps.get_mut(index) {
+        step.status = status;
+    }
+}
+
+/// Completes the step in progress, if there's one, and starts the next pending one.
+fn advance(steps: &mut [Step]) {
+    let current = steps
+        .iter()
+        .position(|step| step.status == Status::InProgress);
+    let after = current.map_or(0, |index| index + 1);
+
+    let next = steps
+        .iter()
+        .skip(after)
+        .position(|step| step.status == Status::Pending);
+
+    if let Some(index) = current {
+        set_status(steps, index, Status::Completed);
+    }
+
+    if let Some(index) = next {
+        set_status(steps, after + index, Status::InProgress);
+    }
+}
+
 impl PlanUpdate {
     /// The change that an `update_plan` call's input asks for.
     pub fn of(input: &Object<'_>) -> Self {
@@ -89,6 +117,25 @@ impl PlanUpdate {
             advance: input.get("advance").is_some_and(Value::is_true),
             done,
             start: input.get("start").and_then(step_number),
+        }
+    }
+
+    /// Makes this change to the task list.
+    pub fn apply(&self, steps: &mut Vec<Step>) {
+        if let Some(whole) = &self.steps {
+            steps.clone_from(whole);
+        }
+
+        if self.advance {
+            advance(steps);
+        }
+
+        for number in &self.done {
+            set_status(steps, number - 1, Status::Completed);
+        }
+
+        if let Some(number) = self.start {
+            set_status(steps, number - 1, Status::InProgress);
         }
     }
 }
@@ -148,5 +195,72 @@ mod tests {
     fn of_advances_only_on_true() {
         assert!(!update(r#"{"advance": 1, "start": 0}"#).advance);
         assert_eq!(update(r#"{"advance": 1, "start": 0}"#).start, None);
+    }
+    /// The statuses of a list of steps with these, once each change is made to it.
+    fn statuses(before: &[Status], changes: &[&str]) -> Vec<Status> {
+        let mut steps = before
+            .iter()
+            .map(|status| Step {
+                text: String::new(),
+                status: *status,
+            })
+            .collect();
+
+        for change in changes {
+            update(change).apply(&mut steps);
+        }
+
+        steps.iter().map(|step| step.status).collect()
+    }
+
+    #[test]
+    fn apply_advances_from_the_step_in_progress() {
+        use Status::Completed;
+        use Status::InProgress;
+        use Status::Other;
+        use Status::Pending;
+
+        let advance = r#"{"advance": true}"#;
+
+        assert_eq!(
+            statuses(&[Pending, InProgress, Other, Pending], &[advance]),
+            [Pending, Completed, Other, InProgress]
+        );
+        assert_eq!(statuses(&[InProgress], &[advance]), [Completed]);
+        assert_eq!(
+            statuses(&[Completed, Pending, Pending], &[advance]),
+            [Completed, InProgress, Pending]
+        );
+        assert!(statuses(&[], &[advance]).is_empty());
+    }
+
+    #[test]
+    fn apply_sets_steps_by_number_after_advancing() {
+        use Status::Completed;
+        use Status::InProgress;
+        use Status::Pending;
+
+        assert_eq!(
+            statuses(
+                &[InProgress, Pending, Pending],
+                &[r#"{"advance": true, "done": [2, 9], "start": 3}"#]
+            ),
+            [Completed, Completed, InProgress]
+        );
+        assert_eq!(
+            statuses(&[InProgress], &[r#"{"start": 2}"#, r#"{"done": [0]}"#]),
+            [InProgress]
+        );
+    }
+
+    #[test]
+    fn apply_takes_a_whole_list_in_place_of_the_last() {
+        let whole = r#"{"items": [{"content": "Ship", "status": "pending"}], "advance": true}"#;
+
+        assert_eq!(
+            statuses(&[Status::Completed, Status::InProgress], &[whole]),
+            [Status::InProgress]
+        );
+        assert!(statuses(&[Status::InProgress], &[r#"{"items": []}"#]).is_empty());
     }
 }
