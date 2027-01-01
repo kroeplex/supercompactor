@@ -68,6 +68,23 @@ def find_enforce_file() -> Path:
     return base / 'supercompactor' / 'enforce-flags-from'
 
 
+def _read_enforce_file(path: Path) -> str:
+    """What the setting's file holds: nothing if there's no such file.
+
+    Raises:
+        OSError: It can't be read, or it or a directory above it is a link to what
+            isn't there, such as a disk that's gone.
+    """
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except FileNotFoundError, NotADirectoryError:
+        for place in (path, *path.parents):
+            if place.is_symlink():
+                place.stat()
+        text = ''
+    return text
+
+
 def _parse_time(text: str) -> datetime | None:
     """The time ``text`` names, in UTC, which it's in if it names no timezone;
     None if it isn't a time."""
@@ -85,11 +102,10 @@ def find_local_enforce_from() -> datetime | None:
 
     Raises:
         ValueError: The time set isn't one.
+        OSError: There could be a setting, in a file that can't be read.
     """
     path = find_enforce_file()
-    text = os.environ.get(ENFORCE_VARIABLE) or (
-        path.read_text(encoding='utf-8') if path.is_file() else ''
-    )
+    text = os.environ.get(ENFORCE_VARIABLE) or _read_enforce_file(path)
     time = _parse_time(text) if text.strip() else None
     if text.strip() and time is None:
         raise ValueError(f'not a time: {text.strip()!r} ({ENFORCE_VARIABLE} or {path})')
@@ -116,15 +132,29 @@ def _read_switch_ons(raw_records: Iterable[dict[str, object]]) -> list[datetime]
     ]
 
 
-def _read_local_switch_on() -> datetime | None:
+def _read_local_switch_on() -> tuple[datetime | None, Exception | None]:
     """This machine's switch-on, or :data:`UNREADABLE_SWITCH_ON` for a
-    setting that isn't a time."""
+    setting that isn't a time or can't be read; and what's wrong with it, if
+    anything is."""
+    wrong: Exception | None = None
     try:
         local = find_local_enforce_from()
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         _LOGGER.warning('holding every flag: %s', error)
         local = UNREADABLE_SWITCH_ON
-    return local
+        wrong = error
+    return local, wrong
+
+
+def _find_earliest(
+    raw_records: Iterable[dict[str, object]], local: datetime | None
+) -> datetime | None:
+    """The earliest switch-on that a subject's ``holding`` records or this
+    machine's setting names."""
+    return min(
+        [*_read_switch_ons(raw_records), *([local] if local is not None else [])],
+        default=None,
+    )
 
 
 def find_enforce_from(
@@ -133,12 +163,9 @@ def find_enforce_from(
     """When holding flagged sessions was switched on for a subject: the
     earliest its ``holding`` records or this machine's setting name, so a
     machine with the records has the switch-on; None while neither names one.
-    A setting that isn't a time holds every flag."""
-    local = _read_local_switch_on()
-    return min(
-        [*_read_switch_ons(raw_records), *([local] if local is not None else [])],
-        default=None,
-    )
+    A setting that isn't a time, or can't be read, holds every flag."""
+    local, _ = _read_local_switch_on()
+    return _find_earliest(raw_records, local)
 
 
 HOLDING_TOPIC = 'holding'
@@ -150,7 +177,7 @@ def record_switch_on(
 ) -> _record.Record | None:
     """The ``holding`` record to append for this machine's switch-on, if it's
     set to a time and earlier than every one the subject's records name."""
-    local = _read_local_switch_on()
+    local, _ = _read_local_switch_on()
     recorded = _read_switch_ons(raw_records)
     return (
         _record.Record(
@@ -399,7 +426,9 @@ def make_record(
 
 def _to_refused(refusal: claude_code.Refusal) -> _record.Evidence:
     return _record.Evidence(
-        message=refusal.message, time=refusal.time, transcript=refusal.transcript
+        message=refusal.message,
+        time=refusal.time.strip() or _UNKNOWN,
+        transcript=refusal.transcript,
     )
 
 
@@ -494,6 +523,13 @@ class Judgement:
     enforce_from: datetime | None
     """When holding was switched on, if it is."""
 
+    recorded_from: datetime | None
+    """When holding was switched on as the subject's records have it, whatever
+    this machine's setting says."""
+
+    setting_error: Exception | None
+    """What's wrong with this machine's setting, if anything is."""
+
     @property
     def history(self) -> list[_record.Record]:
         """Its ``contaminated`` records, the new one included."""
@@ -513,6 +549,16 @@ class Judgement:
     def held(self) -> bool:
         """Whether the flag holds the session."""
         return is_held(self.history, self.enforce_from)
+
+    @property
+    def doubt(self) -> Exception | None:
+        """Why the session may turn out not to be held after all, if it may:
+        what's wrong with this machine's setting, if nothing else holds it."""
+        return (
+            self.setting_error
+            if self.held and not is_held(self.history, self.recorded_from)
+            else None
+        )
 
     @property
     def since(self) -> datetime | None:
@@ -559,6 +605,7 @@ def judge(
     records."""
     flags = claude_code.read_flags(transcripts)
     earlier = read_history(raw_records, session)
+    local, setting_error = _read_local_switch_on()
     return Judgement(
         subject=subject,
         session=session,
@@ -567,7 +614,9 @@ def judge(
         earlier=earlier,
         new_flag=update(subject, session, flags, earlier, audience),
         new_switch_on=record_switch_on(subject, raw_records, audience),
-        enforce_from=find_enforce_from(raw_records),
+        enforce_from=_find_earliest(raw_records, local),
+        recorded_from=_find_earliest(raw_records, None),
+        setting_error=setting_error,
     )
 
 

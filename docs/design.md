@@ -26,7 +26,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | `blocking` | Optional, on a `needs_*` record only: `false` when the ask blocks nothing; absent when unknown. |
 | `refused` | Optional, on a `needs_*` record only: one non-empty line, the tool call a permission check refused, which waits on the user's approval. |
 | `session`, `reason`, `state` | On a `contaminated` record, and only there: the session it's about, the reason it's for, such as `refusal`, and `contaminated`, `looks_clean` or `cleared`. |
-| `evidence` | Optional, on a `contaminated` record only: where its reason noticed what contaminates the session, never what, each a `message` ID, its `time` as the transcript holds it, its `transcript`, and its `kind`, the reason's word: for `refusal`, `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
+| `evidence` | Optional, on a `contaminated` record only: where its reason noticed what contaminates the session, never what, each a `message` ID, its `time` as the transcript holds it or `unknown` if it has none, its `transcript`, and its `kind`, the reason's word: for `refusal`, `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
 | `by` | Optional, on a `contaminated` record only: the person whose decision it records, a clear or a hold. |
 | `enforce_from` | On a `holding` record, and only there: when holding flagged sessions was switched on. |
 
@@ -176,8 +176,10 @@ are listed last, apart, with their type, since they may be stale.
   line starts each transcript's part.
   - **A time range** keeps the messages within it, judged one by one, since a
     session's transcripts aren't always in time order: one moved into a
-    session can hold older messages than the one it replaced. A start time
-    without a message ID reads every transcript.
+    session can hold older messages than the one it replaced. A message without a
+    time counts as from when the one before it in its transcript is. Without one
+    before it either, no range with a start has it. A start time without a message
+    ID reads every transcript.
   - **A repeated message ID** is read once: a transcript can replay a span
     with the same IDs, so a read skips any ID it has already seen, and a
     cursor is always a message's first copy. A message with no offset on its
@@ -226,9 +228,10 @@ are listed last, apart, with their type, since they may be stale.
   topic `holding`, so a machine with the records has it. A subject's switch-on
   is the earliest its `holding` records and this machine's setting name, and a
   setting earlier than every recorded one is recorded too. A record or a
-  setting that can't be read holds every flag; a setting that can't be read is
-  never recorded. `snapshot` and prompts leave `holding`
-  records out. A flag holds its session
+  setting that can't be read holds every flag, as does a setting whose file could
+  be in a directory that can't be read. Such a setting is never recorded, and
+  `drive` retries until it can be read, without moving past what only it holds.
+  `snapshot` and prompts leave `holding` records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
   before the switch-on holds nothing until a person decides. A `contaminated`
@@ -239,8 +242,8 @@ are listed last, apart, with their type, since they may be stale.
   `read --since` that commit works, while a read from before it still fails. Two
   records list the same stop when its message is the same or, if a message can't
   be read, its time and transcript. Each hold runs from an hour before its first
-  stop, or from 1970 if a stop's time can't be read, until the clear that ends
-  it. A record read from one of the session's transcripts and written during a
+  stop, or from 1970 if a stop has no time that can be read, until the clear that
+  ends it. A record read from one of the session's transcripts and written during a
   hold stays out of view for good: out of `snapshot` and drive's prompts, even
   after the clear. The session's transcripts are those that its records on this
   machine name, as far as they can be read, even ones whose files can't be found,
