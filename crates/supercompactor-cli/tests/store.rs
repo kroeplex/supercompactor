@@ -105,11 +105,19 @@ fn start_append(directory: &Path, text: &str, slow: &str) -> Child {
     process::start(&mut append).unwrap()
 }
 
-/// Kills an append while git does `slow` for it, and makes another one.
-fn kill_append(slow: &str) {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = directory.path();
+/// Waits until something in `directory` has made the file `name`.
+fn wait_for(directory: &Path, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
 
+    while !directory.join(name).exists() {
+        assert!(Instant::now() < deadline, "nothing ever made {name}");
+
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Puts a git in `directory` that can be slow.
+fn install_slow_git(directory: &Path) {
     std::fs::create_dir(directory.join("bin")).unwrap();
     std::fs::write(directory.join("git"), SLOW_GIT).unwrap();
 
@@ -121,18 +129,19 @@ fn kill_append(slow: &str) {
         .current_dir(directory);
 
     assert!(run(install).status.success());
+}
 
+/// Kills an append while git does `slow` for it, and makes another one.
+fn kill_append(slow: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    install_slow_git(directory);
     make_store(directory);
 
     let mut killed = start_append(directory, "first", slow);
-    let deadline = Instant::now() + Duration::from_secs(60);
 
-    while !directory.join("started").exists() {
-        assert!(Instant::now() < deadline, "git never did {slow}");
-
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
+    wait_for(directory, "started");
     killed.kill().unwrap();
     killed.wait().unwrap();
 
@@ -269,4 +278,155 @@ fn snapshot_says_what_it_leaves_out() {
     assert!(snapshot(&others).0.contains("local_1"));
     assert_eq!(snapshot(&others).1, "");
     assert_eq!(snapshot(&nobody), (String::new(), String::new()));
+}
+
+/// Writes a session with these stopped replies.
+fn write_stops(directory: &Path, stops: &[&str]) {
+    let stop = |id: &&str| {
+        format!(
+            r#"{{"type":"assistant","uuid":"{id}","timestamp":"2026-12-01T12:00:00Z","message":{{"role":"assistant","content":[],"stop_reason":"refusal"}}}}"#
+        ) + "\n"
+    };
+    let (records, projects) = (directory.join("records/a/b"), directory.join("projects/p"));
+
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        records.join("local_1.json"),
+        r#"{"sessionId":"local_1","cliSessionId":"t1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        projects.join("t1.jsonl"),
+        stops.iter().map(stop).collect::<String>(),
+    )
+    .unwrap();
+}
+
+/// Starts to scan that session, and has this script told of new stops. `slow` is the command of
+/// git that's slow.
+fn start_scan(directory: &Path, script: &str, slow: &str) -> Child {
+    let listener = format!("sh -c '{script}'");
+    let mut scan = program(
+        directory,
+        &[
+            "contamination",
+            "scan",
+            "--subject=alpha",
+            "--session=local_1",
+            "--sessions-dir=records",
+            "--projects-dir=projects",
+            "--on-contamination",
+            &listener,
+        ],
+    );
+    scan.env(SLOW, slow).stdout(Stdio::null());
+
+    process::start(&mut scan).unwrap()
+}
+
+/// Adds what a command is told to a file, on a line.
+const TELL: &str = "cat >> told; echo >> told";
+
+/// How many stops each told mark had.
+fn told(directory: &Path) -> Vec<usize> {
+    let told = std::fs::read_to_string(directory.join("told")).unwrap_or_default();
+
+    told.lines()
+        .map(|line| {
+            let (_, count) = line.split_once(r#""count":"#).unwrap();
+
+            count.split(',').next().unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+/// Before the mark is in the store, nothing but the notice says that there's something to tell, and
+/// from then on, nothing but the notice says that nobody was told.
+#[test]
+fn scan_tells_of_a_stop_that_a_killed_one_recorded_or_was_about_to() {
+    // Git updates the branch, and then the files. The last is killed while it tells of the stop.
+    for (slow, script) in [
+        ("update-ref", TELL),
+        ("checkout", TELL),
+        ("", "touch started; sleep 2"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+
+        install_slow_git(directory);
+        make_store(directory);
+        write_stops(directory, &["m1"]);
+
+        let mut killed = start_scan(directory, script, slow);
+
+        wait_for(directory, "started");
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+
+        assert_eq!(told(directory), [0; 0], "{slow}");
+
+        for _ in 0..2 {
+            assert!(
+                start_scan(directory, TELL, "").wait().unwrap().success(),
+                "{slow}"
+            );
+            assert_eq!(told(directory), [1], "{slow}");
+        }
+    }
+}
+
+/// The first one has to leave the notice of the second, which it knows nothing of.
+#[test]
+fn scan_tells_of_a_stop_that_comes_while_another_one_tells() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    make_store(directory);
+    write_stops(directory, &["m1"]);
+
+    let slow = format!("touch started; sleep 1; {TELL}");
+    let mut first = start_scan(directory, &slow, "");
+
+    wait_for(directory, "started");
+    write_stops(directory, &["m1", "m2"]);
+
+    assert!(start_scan(directory, TELL, "").wait().unwrap().success());
+    assert!(first.wait().unwrap().success());
+    assert!(told(directory).contains(&2), "{:?}", told(directory));
+}
+
+/// What's due needs only the store, and the mark doesn't depend on the notice.
+#[test]
+fn scan_tells_and_marks_even_if_the_other_cant_be_done() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    make_store(directory);
+    write_stops(directory, &["m1"]);
+
+    let failed = start_scan(directory, "exit 1", "").wait().unwrap();
+
+    assert!(failed.success());
+
+    let transcript = directory.join("projects/p/t1.jsonl");
+    std::fs::rename(&transcript, directory.join("moved")).unwrap();
+
+    assert!(!start_scan(directory, TELL, "").wait().unwrap().success());
+    assert_eq!(told(directory), [1]);
+
+    // Now no notice can be kept.
+    std::fs::rename(directory.join("moved"), &transcript).unwrap();
+    write_stops(directory, &["m1", "m2"]);
+
+    let notices = directory.join("store/.git/supercompactor-notices");
+    std::fs::rename(&notices, directory.join("notices")).unwrap();
+    std::fs::write(&notices, "").unwrap();
+
+    assert!(start_scan(directory, TELL, "").wait().unwrap().success());
+    assert_eq!(told(directory), [1, 2]);
+
+    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+
+    assert_eq!(log.lines().count(), 2);
 }

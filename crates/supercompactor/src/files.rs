@@ -5,9 +5,11 @@
 //! It also tells a file from another one at the same path, and puts one in another's place.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::fs::Metadata;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -81,6 +83,31 @@ pub fn replace(path: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io:
     }
 
     replaced
+}
+
+/// Writes a file, and waits for the disk to have it. What a crash left at `path` is written over.
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// Waits for the disk to have what was done to the names in a directory.
+#[cfg(unix)]
+pub fn sync(directory: &Path) -> io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub fn sync(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Puts a file with `text` at `path` in one step, and waits for the disk to have it, so that it's
+/// still there if the power fails.
+pub fn save(path: &Path, text: &str) -> io::Result<()> {
+    replace(path, |path| write(path, text))?;
+    sync(path.parent().unwrap_or(path))
 }
 
 /// Somewhere to look for a file or a directory.
@@ -211,6 +238,17 @@ mod tests {
             path: path.to_path_buf(),
             known: path.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn write_writes_over_what_a_crash_left() {
+        let tree = tempfile::tempdir().unwrap();
+        let left = tree.path().join("cursor.7-0.tmp");
+        std::fs::write(&left, "message-1").unwrap();
+
+        write(&left, "m2").unwrap();
+
+        assert_eq!(std::fs::read(&left).unwrap(), b"m2");
     }
 
     #[test]

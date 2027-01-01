@@ -82,24 +82,6 @@ impl StateError {
     }
 }
 
-/// Writes a file, and waits for the disk to have it. What a crash left at `path` is written over.
-fn create(path: &Path, text: &str) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
-}
-
-/// Waits for the disk to have what was done to the names in a directory.
-#[cfg(unix)]
-fn sync(directory: &Path) -> io::Result<()> {
-    File::open(directory)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 /// A subject's state directory, which this program drives for as long as it has this. Nothing
 /// else can write to it.
 #[derive(Debug)]
@@ -138,11 +120,7 @@ impl LockedDirectory {
     pub fn write(&self, name: &str, value: &str) -> Result<(), StateError> {
         self.check()?;
 
-        files::replace(&self.directory.path(name), |path| {
-            create(path, &format!("{value}\n"))
-        })
-        .and_then(|()| sync(&self.directory.path))
-        .map_err(self.error(name))
+        files::save(&self.directory.path(name), &format!("{value}\n")).map_err(self.error(name))
     }
 
     /// Adds a line to the file `name`.
@@ -382,17 +360,6 @@ mod tests {
         locked.write(CURSOR, "m2").unwrap();
 
         assert_eq!(io::read_to_string(before).unwrap(), "m1\n");
-    }
-
-    #[test]
-    fn create_writes_over_what_a_crash_left() {
-        let (_tree, state) = state();
-        let left = state.path("cursor.7-0.tmp");
-        std::fs::write(&left, "message-1").unwrap();
-
-        create(&left, "m2\n").unwrap();
-
-        assert_eq!(std::fs::read(&left).unwrap(), b"m2\n");
     }
 
     #[test]

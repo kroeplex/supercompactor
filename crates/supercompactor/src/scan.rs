@@ -1,6 +1,8 @@
 //! Brings the marks on a session up to date with what its transcripts say, so that a stopped
 //! reply holds the session before anything has recorded it.
 
+pub mod recorder;
+
 use chrono::DateTime;
 use chrono::SecondsFormat;
 use chrono::Utc;
@@ -84,15 +86,17 @@ pub fn find(
         .collect()
 }
 
-/// Takes in the stops in a session's transcripts. Gives what changed, to record at `now`, or
-/// `None` if nothing did.
+/// Takes in the stops in a session's transcripts, and a call on it that was stopped, if one was.
+/// Gives what changed, to record at `now`, or `None` if nothing did.
 pub fn scan(
     marks: &mut Marks<'_>,
     session: &Id,
     history: &History<'_>,
+    call: Option<&Evidence>,
     now: Moment,
 ) -> Option<Change> {
-    let found = find(history, marks.switched_on(), now.time());
+    let mut found = find(history, marks.switched_on(), now.time());
+    found.extend(call.cloned());
 
     marks.update(&name(session), &found, history.stops().is_reply_live, now)
 }
@@ -136,7 +140,7 @@ mod tests {
         let setting: Setting = Ok(time::parse("2026-12-01T00:00:00Z"));
         let id = Id::parse("local_1").unwrap();
         let mut marks = Marks::new(log, &setting);
-        let change = scan(&mut marks, &id, &session.history(), Moment::now());
+        let change = scan(&mut marks, &id, &session.history(), None, Moment::now());
 
         let mark = change.map(|Change { mark, .. }| {
             let listed = mark.evidence.iter();
@@ -183,7 +187,7 @@ mod tests {
         }]);
         let id = Id::parse("local_1").unwrap();
         let mut marks = Marks::new(&log, setting);
-        let change = scan(&mut marks, &id, &session.history(), hour(at));
+        let change = scan(&mut marks, &id, &session.history(), None, hour(at));
         let is_held = matches!(marks.judge(&name(&id)), Verdict::Held { .. });
 
         lines.extend(change.iter().map(|change| line(&change.mark, at)));
@@ -366,7 +370,7 @@ mod tests {
             let id = Id::parse("local_1").unwrap();
             let log = Log::default();
             let mut marks = Marks::new(&log, &setting);
-            let change = scan(&mut marks, &id, &session.history(), Moment::now()).unwrap();
+            let change = scan(&mut marks, &id, &session.history(), None, Moment::now()).unwrap();
             let verdict = marks.judge(&name(&id));
 
             assert_eq!(change.mark.evidence[0].time.as_str(), time, "{lines:?}");
@@ -407,7 +411,7 @@ mod tests {
                 "2026-12-01T12:00:00Z"
             );
             assert_eq!(change.mark.evidence.len(), 1);
-            assert!(!change.has_new_stop);
+            assert_eq!(change.new_stops, []);
             assert!(is_held, "{first:?}");
             assert_eq!(scan_at(&mut lines, &session, &noon, 21), (None, true));
         }
@@ -451,13 +455,16 @@ mod tests {
         let setting: Setting = Ok(Some(day(3).time()));
         let log = Log::default();
         let mut marks = Marks::new(&log, &setting);
-        let change = scan(&mut marks, &id, &session.history(), day(2)).unwrap();
+        let change = scan(&mut marks, &id, &session.history(), None, day(2)).unwrap();
 
         assert_eq!(
             change.mark.evidence[0].time.as_str(),
             "2026-12-01T12:00:00Z"
         );
-        assert_eq!(scan(&mut marks, &id, &session.history(), day(4)), None);
+        assert_eq!(
+            scan(&mut marks, &id, &session.history(), None, day(4)),
+            None
+        );
         assert!(matches!(marks.judge(&name(&id)), Verdict::Free { .. }));
     }
 
@@ -468,7 +475,7 @@ mod tests {
         let id = Id::parse("local_1").unwrap();
         let log = Log::default();
         let mut marks = Marks::new(&log, &setting);
-        let change = scan(&mut marks, &id, &session.history(), Moment::now()).unwrap();
+        let change = scan(&mut marks, &id, &session.history(), None, Moment::now()).unwrap();
 
         assert_eq!(change.mark.evidence[0].time, Text::unknown());
         assert!(matches!(marks.judge(&name(&id)), Verdict::Held { .. }));
@@ -486,7 +493,7 @@ mod tests {
         let id = Id::parse("local_1").unwrap();
         let log = Log::default();
         let mut marks = Marks::new(&log, &setting);
-        let mut scan = || scan(&mut marks, &id, &session.history(), Moment::now());
+        let mut scan = || scan(&mut marks, &id, &session.history(), None, Moment::now());
 
         let first = scan().unwrap().mark;
 
@@ -513,6 +520,7 @@ mod tests {
                 &mut Marks::new(&log, &setting),
                 &id,
                 &session.history(),
+                None,
                 Moment::now()
             ),
             None

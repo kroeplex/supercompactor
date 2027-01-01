@@ -205,7 +205,7 @@ fn check_place(path: &Path, is_right: impl Fn(&Metadata) -> bool) -> Result<(), 
 impl Store {
     /// Takes the lock that keeps every other program from adding to the store, once it's free, for
     /// as long as the file is open.
-    fn lock(&self) -> Result<File, StoreError> {
+    fn take_lock(&self) -> Result<File, StoreError> {
         let path = self.git.directory().join(LOCK);
 
         let lock = || {
@@ -445,26 +445,48 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps every other program from adding to the store until this is dropped or has added
+    /// something itself. So what it has by then is what there's to go by.
+    pub fn lock(&self) -> Result<LockedStore<'_>, StoreError> {
+        Ok(LockedStore {
+            store: self,
+            lock: self.take_lock()?,
+        })
+    }
+
+    /// Adds `records` to their subjects' logs, in their order and in one commit.
+    pub fn append(&self, records: &[Record]) -> Result<Appended, StoreError> {
+        self.lock()?.append(records)
+    }
+}
+
+/// A store that no other program adds to meanwhile.
+pub struct LockedStore<'a> {
+    store: &'a Store,
+    lock: File,
+}
+
+impl LockedStore<'_> {
     /// Adds `records` to their subjects' logs, in their order and in one commit. It's made from what
     /// the branch has, and not from the files in the store's directory, which a program that died
     /// may have left half written.
-    pub fn append(&self, records: &[Record]) -> Result<Appended, StoreError> {
+    pub fn append(self, records: &[Record]) -> Result<Appended, StoreError> {
         if records.is_empty() {
             Err(StoreError::NoRecords)?;
         }
 
-        let lock = self.lock()?;
-        let (branch, tip) = self.find_branch(None)?;
+        let Self { store, lock } = self;
+        let (branch, tip) = store.find_branch(None)?;
 
-        self.clear_locks(&branch)?;
+        store.clear_locks(&branch)?;
 
         let subjects = records.iter().map(|record| &record.subject).collect();
-        let own = self.own_branch(&branch, tip.as_deref(), &subjects)?;
+        let own = store.own_branch(&branch, tip.as_deref(), &subjects)?;
 
-        self.check_places(&subjects, &own.subjects)?;
+        store.check_places(&subjects, &own.subjects)?;
 
-        let mut logs = self.own_logs(&own, subjects)?;
-        let (are_repeated, mut problems) = self.find_repeated(records, &logs)?;
+        let mut logs = store.own_logs(&own, subjects)?;
+        let (are_repeated, mut problems) = store.find_repeated(records, &logs)?;
 
         let names: Vec<String> = records
             .iter()
@@ -489,19 +511,19 @@ impl Store {
         };
 
         let name = format!("{BRANCHES}/{branch}");
-        let cursor = self.git.add(&name, tip.as_deref(), &[commit], &lock)?;
+        let cursor = store.git.add(&name, tip.as_deref(), &[commit], &lock)?;
 
         // From here on, the records are in the store, and the rest can wait for the next time.
-        let checked_out = self.git.check_out(&cursor, &paths, &lock);
+        let checked_out = store.git.check_out(&cursor, &paths, &lock);
         problems.extend(checked_out.err().map(Problem::Files));
 
         let name = format!("{ASKS}/{branch}");
-        let added = self.add_asks(&name, &cursor, &lock);
+        let added = store.add_asks(&name, &cursor, &lock);
         problems.extend(added.err().map(|error| Problem::Asks { name, error }));
 
         drop(lock);
 
-        problems.extend(self.git.tidy().err().map(Problem::Tidying));
+        problems.extend(store.git.tidy().err().map(Problem::Tidying));
 
         Ok(Appended { cursor, problems })
     }

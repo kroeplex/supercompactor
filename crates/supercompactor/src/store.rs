@@ -22,6 +22,7 @@ use crate::stream::Entry;
 use crate::stream::UnreadableStream;
 
 pub use append::Appended;
+pub use append::LockedStore;
 pub use append::Problem;
 
 /// Where git has the writers' branches: every branch here is one.

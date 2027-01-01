@@ -1,26 +1,19 @@
 //! `contamination scan`: records what changed of a session's mark.
 
-use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use anyhow::bail;
 use clap::Args;
 use supercompactor::command_line::CommandLine;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
-use supercompactor::holding;
 use supercompactor::id::Id;
 use supercompactor::index::Index;
-use supercompactor::marks::Marks;
 use supercompactor::name::Subject;
 use supercompactor::notice::Listeners;
-use supercompactor::notice::Notice;
-use supercompactor::record::Record;
 use supercompactor::record::Text;
-use supercompactor::scan;
+use supercompactor::scan::recorder::Recorded;
+use supercompactor::scan::recorder::Recorder;
 use supercompactor::session::SessionError;
-use supercompactor::store::Appended;
-use supercompactor::time::Moment;
 
 use crate::claude_code::session::DirectoryArguments;
 use crate::output;
@@ -49,10 +42,7 @@ pub struct ListenerArguments {
 
 impl ListenerArguments {
     pub fn listeners(&self) -> Listeners {
-        Listeners {
-            on_contamination: self.on_contamination.clone(),
-            on_flag: self.on_flag.clone(),
-        }
+        Listeners::new(self.on_contamination.clone(), self.on_flag.clone())
     }
 }
 
@@ -92,60 +82,43 @@ impl ScanArguments {
     }
 }
 
+/// Says on stderr what went wrong beside what was asked for.
+fn report(subject: &Subject, problem: impl Into<anyhow::Error>) {
+    eprintln!("supercompactor: {subject}: {:#}", problem.into());
+}
+
 pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    let indexes = arguments.read_indexes(environment)?;
-    let history = History::of(&indexes);
-
-    let store = arguments.store.open(environment)?;
-    let subjects = BTreeSet::from([arguments.subject.clone()]);
-    let log = store
-        .logs(&subjects)?
-        .remove(&arguments.subject)
-        .unwrap_or_default();
-
-    // What can't be read of it could have the stops, or a clear.
-    if let (_, Some(error)) = log.legible() {
-        bail!("{error}");
-    }
-
-    let setting = usage::read_setting(environment);
-    let (subject, audience, now) = (&arguments.subject, &arguments.audience, Moment::now());
-    let mut marks = Marks::new(&log, &setting);
-
-    let switch_on = marks
-        .unrecorded_switch_on()
-        .map(|since| holding::to_record(subject, since, audience, now));
-
-    let change = scan::scan(&mut marks, &arguments.session, &history, now);
-    let mark = change
-        .as_ref()
-        .map(|change| change.mark.to_record(subject, audience, now));
-
-    let records: Vec<Record> = switch_on.into_iter().chain(mark).collect();
-    let session = scan::name(&arguments.session);
+    let subject = &arguments.subject;
     let listeners = arguments.listeners.listeners();
-    let notice = Notice::new(&store, &listeners, subject, &session);
-    let mut printed = String::new();
+    let setting = usage::read_setting(environment);
+    let store = arguments.store.open(environment)?;
+    let mut recorder = Recorder::new(
+        &store,
+        &listeners,
+        subject,
+        &arguments.session,
+        &arguments.audience,
+        &setting,
+    );
 
-    if change.is_some_and(|change| change.has_new_stop) {
-        notice.prepare()?;
+    let indexes = arguments.read_indexes(environment);
+    let recorded = match &indexes {
+        Ok(indexes) => recorder.record(&History::of(indexes), None)?,
+        Err(_) => Recorded::default(),
+    };
+
+    for problem in recorded.problems {
+        report(subject, problem);
     }
 
-    if !records.is_empty() {
-        let Appended { cursor, problems } = store.append(&records)?;
-        printed = format!("{cursor}\n");
+    let cursor = recorded.cursor.map(|cursor| cursor + "\n");
+    let printed = output::finish(cursor.unwrap_or_default().as_bytes());
 
-        for problem in problems {
-            eprintln!("supercompactor: {problem:#}");
-        }
+    // What was due before needs no transcript.
+    for problem in recorder.deliver()? {
+        report(subject, problem);
     }
 
-    let printed = output::finish(printed.as_bytes());
-
-    // One can be due from before, if what was to deliver it died.
-    for problem in notice.deliver(&marks)? {
-        eprintln!("supercompactor: {subject}: {problem}");
-    }
-
+    indexes?;
     printed
 }

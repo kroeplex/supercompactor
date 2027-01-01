@@ -1,22 +1,33 @@
-//! Tells whoever asked for it of each new stop. A notice is due from before the stop's mark is
-//! in the store until then, whatever becomes of the process in between. None says anything of
-//! what was said in the session.
+//! Tells whoever asked for it of each new stop. A notice is kept in the store from before the
+//! stop's mark is, until a command was told and took it well, whatever becomes of the process in
+//! between. None says anything of what was said in the session.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use chrono::Utc;
+
 use crate::command_line::CommandLine;
+use crate::files;
+use crate::files::Place;
+use crate::files::Unreadable;
 use crate::json::Builder;
 use crate::json::Json;
+use crate::json::Object;
 use crate::marks::Marks;
 use crate::marks::Verdict;
 use crate::name::Slug;
 use crate::name::Subject;
 use crate::process;
 use crate::process::Ends;
+use crate::process::RunError;
 use crate::record::Evidence;
 use crate::record::Mark;
 use crate::record::State;
@@ -24,8 +35,14 @@ use crate::record::Text;
 use crate::store::Store;
 use crate::time;
 
-/// The directory in git's own that has an empty file for each notice that's due.
+/// The directory in git's own that has the notices that are due, in one for each subject.
 const DUE: &str = "supercompactor-notices";
+
+/// The extension of a notice's file. Any other file there is one that's still being written.
+const EXTENSION: &str = "json";
+
+/// How many notices this process has kept, which tells their files apart.
+static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// How long a command that's told of a new stop may take.
 const LONGEST: Duration = if cfg!(test) {
@@ -34,7 +51,16 @@ const LONGEST: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
-/// The state of a mark that stands, from before marks had reasons.
+/// By which names a command is told of a mark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Names {
+    Current,
+
+    /// Those from before marks had reasons.
+    Earlier,
+}
+
+/// The earlier name of the state of a mark that stands.
 const FLAGGED: &str = "flagged";
 
 /// The times of some stops, the earliest first, without those that aren't known.
@@ -49,9 +75,8 @@ fn times<'a>(stops: &[&'a Evidence]) -> Vec<&'a str> {
     times.into_iter().map(|(_, text)| text).collect()
 }
 
-/// What a command is told of a mark. With `is_old`, it's by the names from before marks had
-/// reasons.
-fn describe(subject: &Subject, mark: &Mark, is_held: bool, is_old: bool) -> Json {
+/// What a command is told of a mark.
+fn describe(subject: &Subject, mark: &Mark, is_held: bool, names: Names) -> Json {
     let stops: Vec<&Evidence> = mark
         .evidence
         .iter()
@@ -61,7 +86,7 @@ fn describe(subject: &Subject, mark: &Mark, is_held: bool, is_old: bool) -> Json
     let time = |time: Option<&&str>| time.map_or_else(Json::null, |time| Json::text(time));
 
     let state = match mark.state {
-        State::Contaminated if is_old => FLAGGED,
+        State::Contaminated if names == Names::Earlier => FLAGGED,
         state => state.name(),
     };
 
@@ -69,7 +94,7 @@ fn describe(subject: &Subject, mark: &Mark, is_held: bool, is_old: bool) -> Json
     json.text("subject", subject.as_str());
     json.text("session", mark.session.as_str());
 
-    if !is_old {
+    if names == Names::Current {
         json.text("reason", mark.reason.as_str());
     }
 
@@ -82,155 +107,344 @@ fn describe(subject: &Subject, mark: &Mark, is_held: bool, is_old: bool) -> Json
     json.finish()
 }
 
-/// Why a command wasn't told of a new stop, or didn't take it well.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("the {option} command {problem}")]
-pub struct Unreported {
-    pub option: &'static str,
-    pub problem: String,
+/// What went wrong with a notice. If it's kept, it's still due.
+#[derive(Debug, thiserror::Error)]
+pub enum NoticeError {
+    /// It's delivered all the same, if this process isn't killed before.
+    #[error("the notice of a new stop can't be kept in {}", .path.display())]
+    Unkept {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
+
+    #[error("there's no telling which notices are due")]
+    Unreadable(#[from] Unreadable),
+
+    #[error("{} isn't a notice", .0.display())]
+    Invalid(PathBuf),
+
+    /// It was delivered, and will be again.
+    #[error("{} can't be removed", .path.display())]
+    Unremoved {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
+
+    #[error("the {option} command {program} can't be run")]
+    Unrun {
+        option: &'static str,
+        program: String,
+        #[source]
+        error: RunError,
+    },
+
+    /// The outcome ends with the end of what it wrote to stderr.
+    #[error("the {option} command failed: {outcome}")]
+    Failed {
+        option: &'static str,
+        outcome: String,
+    },
+
+    #[error("the {option} command took longer than {} s", LONGEST.as_secs())]
+    TookTooLong { option: &'static str },
 }
 
-/// Runs `command` with `told` on its stdin.
-fn tell(command: &CommandLine, told: &Json) -> Result<(), String> {
-    let deadline = Instant::now() + LONGEST;
+/// A command that's told of each new stop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Listener {
+    /// The option that it was given by.
+    option: &'static str,
+    command: CommandLine,
+    names: Names,
+}
 
-    let finished = process::run(command.command(), told.as_str().into(), Ends::Group, || {
-        Instant::now() >= deadline
-    });
+impl Listener {
+    /// Runs the command with `told` on its stdin.
+    fn tell(&self, told: &Json) -> Result<(), NoticeError> {
+        let option = self.option;
+        let deadline = Instant::now() + LONGEST;
 
-    match finished {
-        Ok(Some(finished)) if finished.status.success() => Ok(()),
-        Ok(Some(finished)) => {
-            let outcome = finished.outcome("it");
+        let finished = process::run(
+            self.command.command(),
+            told.as_str().into(),
+            Ends::Group,
+            || Instant::now() >= deadline,
+        );
 
-            Err(format!(
-                "failed: {outcome}: {}",
-                process::tail(&finished.error())
-            ))
+        match finished {
+            Ok(Some(finished)) if finished.status.success() => Ok(()),
+            Ok(Some(finished)) => {
+                let outcome = [finished.outcome("it"), process::tail(&finished.error())];
+
+                Err(NoticeError::Failed {
+                    option,
+                    outcome: outcome.join(": ").trim_end_matches(": ").to_owned(),
+                })
+            }
+            Ok(None) => Err(NoticeError::TookTooLong { option }),
+            Err(error) => Err(NoticeError::Unrun {
+                option,
+                program: self.command.program.clone(),
+                error,
+            }),
         }
-        Ok(None) => Err(format!("took longer than {} s", LONGEST.as_secs())),
-        Err(error) => Err(format!("can't be run: {error}")),
     }
 }
 
 /// The commands that are told of each new stop.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Listeners {
-    pub on_contamination: Option<CommandLine>,
-
-    /// Told by the names from before marks had reasons.
-    pub on_flag: Option<CommandLine>,
-}
+pub struct Listeners(Vec<Listener>);
 
 impl Listeners {
-    fn is_empty(&self) -> bool {
-        self.on_contamination.is_none() && self.on_flag.is_none()
+    /// Those of `--on-contamination` and of `--on-flag`, which goes by the names from before marks
+    /// had reasons.
+    pub fn new(on_contamination: Option<CommandLine>, on_flag: Option<CommandLine>) -> Self {
+        let listeners = [
+            ("--on-contamination", on_contamination, Names::Current),
+            ("--on-flag", on_flag, Names::Earlier),
+        ];
+
+        Self(
+            listeners
+                .into_iter()
+                .filter_map(|(option, command, names)| {
+                    Some(Listener {
+                        option,
+                        command: command?,
+                        names,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+/// A notice that's due.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Due {
+    /// The option whose command is to be told.
+    option: String,
+    session: String,
+
+    /// The messages of the stops that it's of.
+    stops: BTreeSet<String>,
+
+    /// Its file, or `None` if it couldn't be kept.
+    path: Option<PathBuf>,
+}
+
+impl Due {
+    fn to_json(&self) -> Json {
+        let mut json = Builder::default();
+        json.text("option", &self.option);
+        json.text("session", &self.session);
+        json.add(
+            "stops",
+            &Json::array(self.stops.iter().map(|stop| Json::text(stop))),
+        );
+
+        json.finish()
     }
 
-    /// Tells them of a mark that lists a new stop, and whether it holds its session.
-    fn tell(&self, subject: &Subject, mark: &Mark, is_held: bool) -> Vec<Unreported> {
-        [
-            ("--on-contamination", &self.on_contamination, false),
-            ("--on-flag", &self.on_flag, true),
-        ]
-        .into_iter()
-        .filter_map(|(option, command, is_old)| {
-            let told = describe(subject, mark, is_held, is_old);
-            let problem = tell(command.as_ref()?, &told).err()?;
+    /// The one that the file at `path` has, by its `contents`.
+    fn parse(path: &Path, contents: &[u8]) -> Option<Self> {
+        let object = Object::parse(contents)?;
+        let text = |key| Some(object.get(key)?.text()?.into_owned());
+        let stops = object.get("stops")?.items()?;
 
-            Some(Unreported { option, problem })
+        Some(Self {
+            option: text("option")?,
+            session: text("session")?,
+            stops: stops
+                .into_iter()
+                .map(|stop| stop.text().map(Into::into))
+                .collect::<Option<_>>()?,
+            path: Some(path.to_path_buf()),
         })
-        .collect()
+    }
+
+    /// Whether `mark` lists each of its stops. Until the mark of a new stop is in the store, it
+    /// may not.
+    fn is_of(&self, mark: &Mark) -> bool {
+        let listed: BTreeSet<&str> = mark
+            .evidence
+            .iter()
+            .map(|stop| stop.message.as_str())
+            .collect();
+
+        self.stops.iter().all(|stop| listed.contains(stop.as_str()))
+    }
+
+    /// Removes its file, once it was delivered. Another program may have done so.
+    fn remove(&self) -> Result<(), NoticeError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(NoticeError::Unremoved {
+                path: path.clone(),
+                error,
+            }),
+            _ => Ok(()),
+        }
     }
 }
 
-/// There's no telling whether a notice is due, or no keeping that it is.
-#[derive(Debug, thiserror::Error)]
-#[error("{}: {error}", .path.display())]
-pub struct Unkept {
-    path: PathBuf,
-    error: io::Error,
+/// The notice at `place`, or `None` if another program has delivered it meanwhile.
+fn read(place: &Place) -> Result<Option<Due>, NoticeError> {
+    let path = place.path();
+    let invalid = || NoticeError::Invalid(path.to_path_buf());
+
+    place
+        .read()?
+        .map(|contents| Due::parse(path, &contents).ok_or_else(invalid))
+        .transpose()
 }
 
-/// The notice of new stops in a session. Two programs that deliver it at once both do, so one
-/// can come twice.
+/// The notices of new stops in a session. One can come twice, such as if two programs deliver it
+/// at once.
 #[derive(Debug)]
-pub struct Notice<'a> {
+pub struct Notices<'a> {
     listeners: &'a Listeners,
     subject: &'a Subject,
-    session: &'a Text,
+    session: Text,
 
-    /// The file that's there while it's due.
-    due: PathBuf,
+    /// The directory with those of the subject.
+    directory: PathBuf,
+
+    /// Those that couldn't be kept.
+    unkept: Vec<Due>,
 }
 
-impl<'a> Notice<'a> {
+impl<'a> Notices<'a> {
     pub fn new(
         store: &Store,
         listeners: &'a Listeners,
         subject: &'a Subject,
-        session: &'a Text,
+        session: &Text,
     ) -> Self {
-        let topic = Slug::of_marks(session.as_str(), &Slug::REFUSAL);
-
         Self {
             listeners,
             subject,
-            session,
-            due: store
-                .directory()
-                .join(DUE)
-                .join(subject.as_str())
-                .join(topic.as_str()),
+            session: session.clone(),
+            directory: store.directory().join(DUE).join(subject.as_str()),
+            unkept: Vec::new(),
         }
     }
 
-    fn unkept(&self, error: io::Error) -> Unkept {
-        Unkept {
-            path: self.due.clone(),
-            error,
-        }
+    /// Writes a notice to a file of its own.
+    fn keep(&self, due: &Due) -> Result<(), NoticeError> {
+        let number = KEPT.fetch_add(1, Ordering::Relaxed);
+        let now = Utc::now().timestamp_micros();
+        let name = format!("{now}-{}-{number}.{EXTENSION}", std::process::id());
+        let path = self.directory.join(name);
+
+        std::fs::create_dir_all(&self.directory)
+            .and_then(|()| files::save(&path, due.to_json().as_str()))
+            .map_err(|error| NoticeError::Unkept { path, error })
     }
 
-    /// Makes the notice due, if anyone is to be told. That's for before the mark with the stop
-    /// is added to the store.
-    pub fn prepare(&self) -> Result<(), Unkept> {
-        let keep = || {
-            std::fs::create_dir_all(self.due.parent().unwrap_or(&self.due))?;
-            std::fs::write(&self.due, b"")
+    /// Makes a notice of `stops` due for each command, if there are any. That's for before the mark
+    /// that lists them is in the store.
+    pub fn prepare(&mut self, stops: &[Text]) -> Vec<NoticeError> {
+        let mut problems = Vec::new();
+
+        for listener in self.listeners.0.iter().filter(|_| !stops.is_empty()) {
+            let due = Due {
+                option: listener.option.to_owned(),
+                session: self.session.as_str().to_owned(),
+                stops: stops.iter().map(|stop| stop.as_str().to_owned()).collect(),
+                path: None,
+            };
+
+            if let Err(problem) = self.keep(&due) {
+                problems.push(problem);
+                self.unkept.push(due);
+            }
+        }
+
+        problems
+    }
+
+    /// The session's notices that are due, and what went wrong with reading the subject's.
+    fn read_due(&self) -> (Vec<Due>, Vec<NoticeError>) {
+        let mut due = self.unkept.clone();
+        let mut problems = Vec::new();
+
+        let places = match Place::new(&self.directory).inside() {
+            Ok(places) => places,
+            Err(error) => {
+                problems.push(error.into());
+
+                Vec::new()
+            }
+        };
+        let is_notice = |place: &&Place| {
+            place
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == EXTENSION)
         };
 
-        if self.listeners.is_empty() {
-            Ok(())
-        } else {
-            keep().map_err(|error| self.unkept(error))
+        for place in places.iter().filter(is_notice) {
+            match read(place) {
+                Ok(read) => due.extend(read),
+                Err(problem) => problems.push(problem),
+            }
         }
+
+        due.retain(|due| due.session == self.session.as_str());
+
+        (due, problems)
     }
 
-    /// Tells of the session's mark, which is the latest in `marks`, if that's due. It's done
-    /// then, whatever a command makes of it.
-    pub fn deliver(&self, marks: &Marks<'_>) -> Result<Vec<Unreported>, Unkept> {
-        let is_due = !self.listeners.is_empty()
-            && self.due.try_exists().map_err(|error| self.unkept(error))?;
+    /// Whether there may be anything to deliver, also if that can't be told.
+    pub fn are_due(&self) -> bool {
+        let kept = Place::new(&self.directory).inside();
+        let is_any_kept = kept.map_or(true, |places| !places.is_empty());
 
-        let mark = marks.latest(self.session).filter(|_| is_due);
-        let is_held = matches!(marks.judge(self.session), Verdict::Held { .. });
+        !self.listeners.0.is_empty() && (is_any_kept || !self.unkept.is_empty())
+    }
 
-        let problems = mark.map_or_else(Vec::new, |mark| {
-            self.listeners.tell(self.subject, mark, is_held)
-        });
+    /// Tells each command of `mark`, if a notice for it is due of stops that this lists.
+    fn tell(&self, mark: &Mark, is_held: bool) -> Vec<NoticeError> {
+        let (due, mut problems) = self.read_due();
 
-        if is_due {
-            std::fs::remove_file(&self.due)
-                .or_else(|error| match error.kind() {
-                    // Another program delivered it too.
-                    ErrorKind::NotFound => Ok(()),
-                    _ => Err(error),
-                })
-                .map_err(|error| self.unkept(error))?;
+        for listener in &self.listeners.0 {
+            let due: Vec<&Due> = due
+                .iter()
+                .filter(|due| due.option == listener.option && due.is_of(mark))
+                .collect();
+
+            let told = (!due.is_empty())
+                .then(|| listener.tell(&describe(self.subject, mark, is_held, listener.names)));
+
+            match told {
+                Some(Ok(())) => problems.extend(due.iter().filter_map(|due| due.remove().err())),
+                Some(Err(problem)) => problems.push(problem),
+                None => {}
+            }
         }
 
-        Ok(problems)
+        problems
+    }
+
+    /// Tells the commands of the session's mark, which is the latest in `marks`, if that's due. A
+    /// notice that a command didn't take well stays due for the next time.
+    pub fn deliver(&mut self, marks: &Marks<'_>) -> Vec<NoticeError> {
+        let is_held = matches!(marks.judge(&self.session), Verdict::Held { .. });
+
+        let problems = marks
+            .latest(&self.session)
+            .filter(|_| !self.listeners.0.is_empty())
+            .map_or_else(Vec::new, |mark| self.tell(mark, is_held));
+
+        self.unkept.clear();
+
+        problems
     }
 }
 
@@ -280,10 +494,10 @@ mod tests {
             "2026-12-02T12:30:00+01:00",
             "2026-12-02T13:00:00Z",
         ];
-        let told = |mark: &Mark, is_old| describe(&alpha(), mark, true, is_old).to_string();
+        let told = |mark: &Mark, names| describe(&alpha(), mark, true, names).to_string();
 
         assert_eq!(
-            told(&mark(State::Contaminated, &times), false),
+            told(&mark(State::Contaminated, &times), Names::Current),
             concat!(
                 r#"{"subject":"alpha","session":"local_1","reason":"refusal""#,
                 r#","state":"contaminated","count":4,"first":"2026-12-02T12:30:00+01:00""#,
@@ -291,15 +505,23 @@ mod tests {
             )
         );
         assert_eq!(
-            told(&mark(State::Contaminated, &["unknown"]), true),
+            told(&mark(State::Contaminated, &["unknown"]), Names::Earlier),
             concat!(
                 r#"{"subject":"alpha","session":"local_1","state":"flagged","count":1"#,
                 r#","first":null,"last":null,"held":true}"#
             )
         );
-        assert!(told(&mark(State::LooksClean, &[]), true).contains(r#""state":"looks_clean""#));
+        assert!(
+            told(&mark(State::LooksClean, &[]), Names::Earlier)
+                .contains(r#""state":"looks_clean""#)
+        );
 
-        let free = describe(&alpha(), &mark(State::Contaminated, &[]), false, false);
+        let free = describe(
+            &alpha(),
+            &mark(State::Contaminated, &[]),
+            false,
+            Names::Current,
+        );
 
         assert!(free.to_string().ends_with(r#""held":false}"#));
     }
@@ -317,7 +539,7 @@ mod tests {
         mark.evidence[0].kind = Slug::MARK;
         mark.evidence[2].kind = Slug::HOLD;
 
-        let told = describe(&alpha(), &mark, true, false).to_string();
+        let told = describe(&alpha(), &mark, true, Names::Current).to_string();
 
         assert!(
             told.contains(concat!(
@@ -328,124 +550,264 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tell_runs_each_command_and_says_what_went_wrong() {
-        let tree = tempfile::tempdir().unwrap();
-        let file = |name: &str| tree.path().join(name);
-        let keep = |name: &str| {
-            let script = format!("cat > {}", file(name).display());
-
-            Some(CommandLine {
-                program: "sh".to_owned(),
-                arguments: vec!["-c".to_owned(), script],
-            })
-        };
-        let tell = |listeners: &Listeners| {
-            listeners.tell(&alpha(), &mark(State::Contaminated, &[]), false)
-        };
-
-        let both = Listeners {
-            on_contamination: keep("marks"),
-            on_flag: keep("flags"),
-        };
-        assert_eq!(tell(&both), []);
-
-        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
-        assert!(read("marks").contains(r#""reason":"refusal","state":"contaminated""#));
-        assert!(read("flags").contains(r#""state":"flagged""#));
-
-        assert_eq!(tell(&Listeners::default()), []);
-
-        // One that fails doesn't keep the other from being told.
-        let problem = |command: &str| {
-            std::fs::remove_file(file("flags")).unwrap();
-
-            let listeners = Listeners {
-                on_contamination: Some(CommandLine::parse(command).unwrap()),
-                on_flag: keep("flags"),
-            };
-            let problems = tell(&listeners);
-
-            assert!(file("flags").exists());
-            assert_eq!(problems.len(), 1, "{problems:?}");
-
-            problems[0].to_string()
-        };
-
-        assert_eq!(
-            problem("sh -c 'echo No >&2; exit 3'"),
-            "the --on-contamination command failed: it exited 3: No"
-        );
-        assert!(problem("/no/such/command").contains("can't be run"));
-        assert!(problem("sleep 60").contains("took longer than 1 s"));
+    /// A command that runs this script.
+    fn script(script: &str) -> CommandLine {
+        CommandLine {
+            program: "sh".to_owned(),
+            arguments: vec!["-c".to_owned(), script.to_owned()],
+        }
     }
 
-    #[test]
-    fn deliver_tells_what_was_due_once_and_only_then() {
-        let repo = Repo::new();
-        let store = Store::open(repo.path()).unwrap();
-        let told = repo.path().join("told");
-        let listeners = Listeners {
-            on_contamination: Some(CommandLine {
-                program: "sh".to_owned(),
-                arguments: vec!["-c".to_owned(), format!("cat >> {}", told.display())],
-            }),
-            on_flag: None,
-        };
+    /// A store, whose directory also has what the commands were told.
+    struct World {
+        repo: Repo,
+        store: Store,
+    }
 
-        let marked = mark(State::Contaminated, &["2026-12-02T12:00:00Z"]).to_record(
+    impl World {
+        fn new() -> Self {
+            let repo = Repo::new();
+            let store = Store::open(repo.path()).unwrap();
+
+            Self { repo, store }
+        }
+
+        /// A command that adds what it's told to the file `name`.
+        fn keep(&self, name: &str) -> CommandLine {
+            script(&format!("cat >> {}", self.repo.path().join(name).display()))
+        }
+
+        /// How often the command that adds to the file `name` was told.
+        fn count(&self, name: &str) -> usize {
+            std::fs::read_to_string(self.repo.path().join(name))
+                .map_or(0, |told| told.matches('{').count())
+        }
+
+        /// How many notices are due.
+        fn count_due(&self) -> usize {
+            Place::new(&self.store.directory().join(DUE).join("alpha"))
+                .inside()
+                .unwrap()
+                .len()
+        }
+
+        /// Makes a notice of these stops in `local_1` due for the commands.
+        fn prepare(&self, listeners: &Listeners, stops: &[&str]) {
+            let stops: Vec<Text> = stops.iter().map(|stop| text(stop)).collect();
+            let (subject, session) = (alpha(), text("local_1"));
+            let mut notices = Notices::new(&self.store, listeners, &subject, &session);
+
+            assert_eq!(notices.prepare(&stops).len(), 0);
+        }
+
+        /// Delivers what's due if this session's mark lists these stops, and says what went wrong.
+        fn deliver(&self, listeners: &Listeners, session: &str, stops: &[&str]) -> Vec<String> {
+            let (subject, session) = (alpha(), text(session));
+            let mut notices = Notices::new(&self.store, listeners, &subject, &session);
+            let log = log_of(&session, stops);
+            let setting: Setting = Ok(None);
+
+            notices
+                .deliver(&Marks::new(&log, &setting))
+                .into_iter()
+                .map(|problem| chain(&problem))
+                .collect()
+        }
+    }
+
+    /// An error and its causes.
+    fn chain(error: &dyn std::error::Error) -> String {
+        let causes = std::iter::successors(Some(error), |error| error.source());
+
+        causes
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+
+    /// A log with a mark on `session` that lists these stops, or an empty one without any.
+    fn log_of(session: &Text, stops: &[&str]) -> Log {
+        let mut mark = mark(
+            State::Contaminated,
+            &vec!["2026-12-02T12:00:00Z"; stops.len()],
+        );
+        mark.session = session.clone();
+
+        for (evidence, stop) in mark.evidence.iter_mut().zip(stops) {
+            evidence.message = text(stop);
+        }
+
+        let record = mark.to_record(
             &alpha(),
             &text("team"),
             Moment::parse("2026-12-02T13:00:00Z").unwrap(),
         );
-        let log = Log::new(vec![OfBranch {
+        let lines = if stops.is_empty() {
+            String::new()
+        } else {
+            record.to_json().as_str().to_owned()
+        };
+
+        Log::new(vec![OfBranch {
             name: "main".into(),
-            contents: Ok(marked.to_json().as_str().into()),
-        }]);
-        let setting: Setting = Ok(None);
-        let marks = Marks::new(&log, &setting);
-
-        let (subject, session) = (alpha(), text("local_1"));
-        let notice = Notice::new(&store, &listeners, &subject, &session);
-        let count = || std::fs::read_to_string(&told).map_or(0, |told| told.matches('{').count());
-
-        assert_eq!(notice.deliver(&marks).unwrap(), []);
-        assert_eq!(count(), 0);
-
-        notice.prepare().unwrap();
-
-        // Whoever isn't to tell anyone leaves it to those who are.
-        let nobody = Listeners::default();
-        let other = Notice::new(&store, &nobody, &subject, &session);
-        other.deliver(&marks).unwrap();
-
-        for _ in 0..2 {
-            assert_eq!(notice.deliver(&marks).unwrap(), []);
-            assert_eq!(count(), 1);
-        }
-
-        other.prepare().unwrap();
-        notice.deliver(&marks).unwrap();
-
-        assert_eq!(count(), 1);
+            contents: Ok(lines.into()),
+        }])
     }
 
     #[test]
-    fn deliver_is_done_without_a_mark_to_tell_of() {
-        let repo = Repo::new();
-        let store = Store::open(repo.path()).unwrap();
-        let listeners = Listeners {
-            on_contamination: None,
-            on_flag: Some(CommandLine::parse("false").unwrap()),
-        };
+    fn deliver_tells_each_command_once() {
+        let world = World::new();
+        let listeners = Listeners::new(Some(world.keep("marks")), Some(world.keep("flags")));
+
+        // Nothing is due yet.
+        assert_eq!(world.deliver(&listeners, "local_1", &["m1"]), [""; 0]);
+        assert_eq!(world.count("marks"), 0);
+
+        world.prepare(&listeners, &["m1"]);
+
+        for _ in 0..2 {
+            assert_eq!(world.deliver(&listeners, "local_1", &["m1"]), [""; 0]);
+            assert_eq!((world.count("marks"), world.count("flags")), (1, 1));
+        }
+
+        let read = |name: &str| std::fs::read_to_string(world.repo.path().join(name)).unwrap();
+
+        assert!(read("marks").contains(r#""reason":"refusal","state":"contaminated""#));
+        assert!(read("flags").contains(r#""state":"flagged""#));
+        assert_eq!(world.count_due(), 0);
+    }
+
+    #[test]
+    fn deliver_leaves_what_isnt_its_own() {
+        let world = World::new();
+        let listeners = Listeners::new(Some(world.keep("marks")), None);
+        world.prepare(&listeners, &["m1", "m2"]);
+
+        for (listeners, session, stops) in [
+            // The mark isn't in the store yet, or not with each stop.
+            (&listeners, "local_1", &[][..]),
+            (&listeners, "local_1", &["m1"]),
+            (&listeners, "local_2", &["m1", "m2"]),
+            (&Listeners::default(), "local_1", &["m1", "m2"]),
+            (
+                &Listeners::new(None, Some(world.keep("marks"))),
+                "local_1",
+                &["m1", "m2"],
+            ),
+        ] {
+            assert_eq!(world.deliver(listeners, session, stops), [""; 0]);
+            assert_eq!(world.count("marks"), 0, "{session} {stops:?}");
+            assert_eq!(world.count_due(), 1, "{session} {stops:?}");
+        }
+
+        world.deliver(&listeners, "local_1", &["m1", "m2", "m3"]);
+
+        assert_eq!(world.count("marks"), 1);
+    }
+
+    #[test]
+    fn deliver_keeps_one_that_comes_due_while_it_tells_of_another() {
+        let world = World::new();
+        let (started, done) = (world.repo.path().join("started"), world.keep("marks"));
+        let slow = script(&format!(
+            "touch {}; sleep 0.5; {}",
+            started.display(),
+            done.arguments[1]
+        ));
+        let listeners = Listeners::new(Some(slow), None);
+        world.prepare(&listeners, &["m1"]);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| world.deliver(&listeners, "local_1", &["m1"]));
+
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            world.prepare(&listeners, &["m2"]);
+        });
+
+        assert_eq!((world.count("marks"), world.count_due()), (1, 1));
+
+        world.deliver(&listeners, "local_1", &["m1", "m2"]);
+
+        assert_eq!((world.count("marks"), world.count_due()), (2, 0));
+    }
+
+    #[test]
+    fn deliver_tries_again_until_the_command_takes_it() {
+        let world = World::new();
+        let failing =
+            |command: CommandLine| Listeners::new(Some(command), Some(world.keep("flags")));
+        world.prepare(&failing(world.keep("marks")), &["m1"]);
+
+        for (command, problem) in [
+            (
+                script("echo No >&2; exit 3"),
+                "the --on-contamination command failed: it exited 3: No",
+            ),
+            (
+                CommandLine::parse("/no/such/command").unwrap(),
+                "the --on-contamination command /no/such/command can't be run: it can't be \
+                 started: No such file or directory (os error 2)",
+            ),
+            (
+                script("sleep 60"),
+                "the --on-contamination command took longer than 1 s",
+            ),
+        ] {
+            let problems = world.deliver(&failing(command), "local_1", &["m1"]);
+
+            assert_eq!(problems, [problem]);
+        }
+
+        world.deliver(&failing(world.keep("marks")), "local_1", &["m1"]);
+
+        // The one that took it wasn't told again meanwhile.
+        assert_eq!((world.count("marks"), world.count("flags")), (1, 1));
+    }
+
+    #[test]
+    fn prepare_says_if_it_cant_keep_one_which_is_delivered_all_the_same() {
+        let world = World::new();
+        let listeners = Listeners::new(Some(world.keep("marks")), None);
+        std::fs::write(world.store.directory().join(DUE), "").unwrap();
+
         let (subject, session) = (alpha(), text("local_1"));
-        let notice = Notice::new(&store, &listeners, &subject, &session);
-        let (log, setting) = (Log::default(), Ok(None));
+        let mut notices = Notices::new(&world.store, &listeners, &subject, &session);
+        let problems = notices.prepare(&[text("m1")]);
 
-        notice.prepare().unwrap();
+        assert!(
+            matches!(problems[..], [NoticeError::Unkept { .. }]),
+            "{problems:?}"
+        );
 
-        assert!(notice.due.exists());
-        assert_eq!(notice.deliver(&Marks::new(&log, &setting)).unwrap(), []);
-        assert!(!notice.due.exists());
+        assert!(notices.are_due());
+
+        let (log, setting) = (log_of(&session, &["m1"]), Ok(None));
+        notices.deliver(&Marks::new(&log, &setting));
+
+        assert!(!notices.are_due());
+        assert_eq!(world.count("marks"), 1);
+    }
+
+    #[test]
+    fn deliver_says_what_isnt_a_notice() {
+        let world = World::new();
+        let listeners = Listeners::new(Some(world.keep("marks")), None);
+        world.prepare(&listeners, &["m1"]);
+
+        let directory = world.store.directory().join(DUE).join("alpha");
+        std::fs::write(directory.join("0.json"), "{}").unwrap();
+        std::fs::write(directory.join("1.json.7-0.tmp"), "{").unwrap();
+
+        let problems = world.deliver(&listeners, "local_1", &["m1"]);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("0.json isn't a notice"),
+            "{problems:?}"
+        );
+        assert_eq!(world.count("marks"), 1);
     }
 }
