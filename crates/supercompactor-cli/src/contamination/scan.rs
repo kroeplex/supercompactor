@@ -6,6 +6,7 @@ use clap::Args;
 use supercompactor::command_line::CommandLine;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
+use supercompactor::holding;
 use supercompactor::id::Id;
 use supercompactor::index::Index;
 use supercompactor::name::Subject;
@@ -90,7 +91,7 @@ fn report(subject: &Subject, problem: impl Into<anyhow::Error>) {
 pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
     let subject = &arguments.subject;
     let listeners = arguments.listeners.listeners();
-    let setting = usage::read_setting(environment);
+    let setting = holding::setting(environment);
     let store = arguments.store.open(environment)?;
     let mut recorder = Recorder::new(
         &store,
@@ -108,6 +109,10 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
         Ok(recorded) => (recorded, None),
         Err(error) => (Recorded::default(), Some(error)),
     };
+
+    if let Some(doubt) = &recorded.doubt {
+        usage::warn(doubt);
+    }
 
     for problem in recorded.problems {
         report(subject, problem);

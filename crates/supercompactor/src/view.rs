@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::holding::Setting;
+use crate::holding::Holding;
 use crate::log::Log;
 use crate::log::LogLine;
 use crate::log::UnreadableLog;
@@ -153,15 +153,15 @@ impl View {
             }));
     }
 
-    /// What may be shown of `subject`'s `log`, on a machine with this setting and these sessions.
+    /// What may be shown of `subject`'s `log`, on a machine with these sessions.
     pub fn new(
         subject: Subject,
         log: &Log,
-        setting: &Setting,
+        holding: &Holding,
         sessions: &Records,
     ) -> Result<Self, UnreadableView> {
         let lines = log.whole()?;
-        let marks = Marks::new(log, setting);
+        let marks = Marks::new(log, holding);
 
         let origins = Origin::of(lines);
         let mut hidden = BTreeSet::new();
@@ -253,13 +253,13 @@ mod tests {
     /// What may be shown of these lines on a machine with these sessions, with holding switched on
     /// before all of them.
     fn view(lines: &[String], sessions: &tempfile::TempDir) -> Result<View, UnreadableView> {
-        let setting = Ok(Some(DateTime::UNIX_EPOCH));
+        let holding = testing::holding(Some(DateTime::UNIX_EPOCH));
         let sessions = Records::Directory(sessions.path().to_path_buf());
 
         View::new(
             Subject::parse("alpha").unwrap(),
             &log(lines),
-            &setting,
+            &holding,
             &sessions,
         )
     }
@@ -309,10 +309,9 @@ mod tests {
             ["before", "elsewhere", "not_read_from_any", marked, "after"]
         );
 
-        let setting = Ok(None);
         let sessions = Records::Directory("nowhere".into());
         let subject = Subject::parse("alpha").unwrap();
-        let never_held = View::new(subject, &log(&lines), &setting, &sessions).unwrap();
+        let never_held = View::new(subject, &log(&lines), &Holding::NEVER, &sessions).unwrap();
 
         assert!(topics(&never_held).contains(&"during".to_owned()));
     }

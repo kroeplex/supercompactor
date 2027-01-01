@@ -1,67 +1,20 @@
 //! What may be read of a session: nothing while a mark holds it, and once a person cleared
 //! that, only what came since.
 
-use std::collections::BTreeMap;
-
 use chrono::DateTime;
 use chrono::Utc;
 
 use crate::history::History;
-use crate::holding::Setting;
+use crate::holding::Holding;
 use crate::id::Id;
+use crate::log::AllLogs;
 use crate::log::Log;
 use crate::marks::Doubt;
 use crate::marks::Marks;
 use crate::marks::Verdict;
-use crate::name::Subject;
+use crate::record::Text;
 use crate::scan;
 use crate::time::Moment;
-
-/// The logs of a store that tell whether a session is held.
-#[derive(Debug)]
-pub struct Logs<'a> {
-    /// Those that it's judged by. It's held if it is by any of them.
-    judging: Vec<&'a Log>,
-
-    /// When holding was switched on, if one of the logs says so that count by their subject.
-    switched_on: Option<DateTime<Utc>>,
-}
-
-impl<'a> Logs<'a> {
-    /// What the logs of a store say of `session`. It goes by those with a mark on it, whatever
-    /// their subject, and those that can't be read in full, as they could have one. If there are
-    /// none, it goes by the subject's, or without one that's known, by all of them. Since when
-    /// holding is on is always up to the latter.
-    pub fn of(session: &Id, logs: &'a BTreeMap<&Subject, Log>, subject: Option<&Subject>) -> Self {
-        let name = scan::name(session);
-
-        let of_subject: Vec<&Log> = match subject.and_then(|subject| logs.get(subject)) {
-            Some(log) => vec![log],
-            None => logs.values().collect(),
-        };
-
-        let marked: Vec<&Log> = logs
-            .values()
-            .filter(|log| {
-                let (_, unreadable) = log.legible();
-
-                unreadable.is_some() || Marks::new(log, &Ok(None)).is_marked(&name)
-            })
-            .collect();
-
-        Self {
-            switched_on: of_subject
-                .iter()
-                .filter_map(|log| Marks::new(log, &Ok(None)).switched_on())
-                .min(),
-            judging: if marked.is_empty() {
-                of_subject
-            } else {
-                marked
-            },
-        }
-    }
-}
 
 /// That a session may be read, as it's in this history. Only [`readable`] gives one, so that
 /// nothing is read of a session that wasn't judged, or that changed since.
@@ -104,37 +57,41 @@ pub enum Readable<'a> {
 #[error("there's no telling whether the session is held: {0}")]
 pub struct Untold(String);
 
-/// What may be read of a session, by the logs of a store, or without one, by its transcripts
-/// alone. A stop in those counts also if nothing has recorded it.
+/// Whether `log` has a mark on `session`, or could have one that can't be read.
+fn concerns(log: &Log, session: &Text) -> bool {
+    let (_, unreadable) = log.legible();
+
+    unreadable.is_some() || Marks::new(log, &Holding::NEVER).is_marked(session)
+}
+
+/// What may be read of a session, by the logs of a store, if there's one. It goes by each log with a
+/// mark on it, whatever the subject, and by each that can't be read in full. A stop in its
+/// transcripts counts also if nothing has recorded it.
 pub fn readable<'a>(
-    logs: Option<&Logs<'_>>,
-    setting: &Setting,
+    logs: Option<&AllLogs>,
+    holding: &Holding,
     session: &Id,
     history: &'a History<'a>,
 ) -> Result<Readable<'a>, Untold> {
-    let nothing_known = Log::default();
     let name = scan::name(session);
+    let nothing_known = Log::default();
 
-    // Any stop holds if there's no telling since when it would, or without a store, what a person
-    // decided.
-    let since = match (logs, setting) {
-        (Some(logs), Ok(set)) => logs.switched_on.into_iter().chain(*set).min(),
-        (None, Ok(None)) => None,
-        (None, Ok(Some(_))) | (_, Err(_)) => Some(DateTime::<Utc>::MIN_UTC),
-    };
-    let setting = Ok(since);
+    let mut judging: Vec<&Log> = logs
+        .iter()
+        .flat_map(|logs| logs.iter())
+        .filter(|log| concerns(log, &name))
+        .collect();
+
+    if judging.is_empty() {
+        judging.push(&nothing_known);
+    }
 
     let mut stopped = None;
     let mut is_held = false;
     let mut cleared = None;
 
-    let logs = match logs {
-        Some(logs) if !logs.judging.is_empty() => logs.judging.as_slice(),
-        _ => &[&nothing_known],
-    };
-
-    for log in logs {
-        let mut marks = Marks::new(log, &setting);
+    for log in judging {
+        let mut marks = Marks::new(log, holding);
 
         // What's found is only judged here. A scan records it.
         let _ = scan::scan(&mut marks, session, history, None, Moment::now());
@@ -162,27 +119,23 @@ pub fn readable<'a>(
 mod tests {
     use super::*;
 
-    use std::sync::LazyLock;
+    use std::sync::Arc;
 
     use crate::environment::NoHome;
+    use crate::holding::Setting;
     use crate::log::OfBranch;
     use crate::log::UnreadableLog;
+    use crate::name::Subject;
     use crate::testing;
     use crate::testing::Session;
     use crate::time;
-
-    /// The subjects that a store has logs of.
-    static SUBJECTS: LazyLock<[Subject; 3]> =
-        LazyLock::new(|| ["alpha", "beta", "gamma"].map(|name| Subject::parse(name).unwrap()));
-
-    type Store = BTreeMap<&'static Subject, Log>;
 
     /// From when on a session may be read, or if it's held, when it was first stopped.
     type Read = Result<Option<DateTime<Utc>>, Option<DateTime<Utc>>>;
 
     /// A store with these logs, of `alpha`, `beta` and `gamma`. Each is its lines, or `None` if it
     /// can't be read.
-    fn store(logs: &[Option<&[String]>]) -> Store {
+    fn store(logs: &[Option<&[String]>]) -> AllLogs {
         let log = |lines: &Option<&[String]>| {
             Log::new(vec![OfBranch {
                 name: "main".into(),
@@ -192,7 +145,9 @@ mod tests {
             }])
         };
 
-        SUBJECTS.iter().zip(logs.iter().map(log)).collect()
+        let subjects = ["alpha", "beta", "gamma"].map(|name| Subject::parse(name).unwrap());
+
+        AllLogs::new(subjects.into_iter().zip(logs.iter().map(log)).collect())
     }
 
     fn day(day: u32) -> DateTime<Utc> {
@@ -242,74 +197,71 @@ mod tests {
         Session::new(&[&lines])
     }
 
-    /// What may be read of `local_1`, by this store or without one, where the subject is said to
-    /// be this.
-    fn read_as(
-        subject: Option<&str>,
-        store: Option<&Store>,
-        setting: &Setting,
-        session: &Session,
-    ) -> Result<Read, Untold> {
+    /// What may be read of `local_1`, by these logs of a store, on a machine with this setting.
+    fn read(store: &AllLogs, setting: &Setting, session: &Session) -> Result<Read, Untold> {
         let id = Id::parse("local_1").unwrap();
-        let subject = subject.map(|name| Subject::parse(name).unwrap());
-        let logs = store.map(|store| Logs::of(&id, store, subject.as_ref()));
+        let holding = Holding::in_store(setting, store);
 
-        match readable(logs.as_ref(), setting, &id, &session.history())? {
-            Readable::Free(permit) => Ok(Ok(permit.cleared())),
-            Readable::Nothing(stopped) => Ok(Err(stopped)),
-        }
+        Ok(
+            match readable(Some(store), &holding, &id, &session.history())? {
+                Readable::Free(permit) => Ok(permit.cleared()),
+                Readable::Nothing(stopped) => Err(stopped),
+            },
+        )
     }
 
-    /// The same for the subject `alpha`.
-    fn read(store: Option<&Store>, setting: &Setting, session: &Session) -> Read {
-        read_as(Some("alpha"), store, setting, session).unwrap()
+    /// What may be read of it without a store.
+    fn read_alone(setting: &Setting, session: &Session) -> Read {
+        let id = Id::parse("local_1").unwrap();
+        let holding = Holding::without_store(setting);
+
+        match readable(None, &holding, &id, &session.history()).unwrap() {
+            Readable::Free(permit) => Ok(permit.cleared()),
+            Readable::Nothing(stopped) => Err(stopped),
+        }
     }
 
     #[test]
     fn readable_is_nothing_after_any_stop_without_a_store_if_holding_is_on() {
         let (stopped, other) = (stopped_on(&[2]), stopped_on(&[]));
-        let nothing = Err(Some(day(2)));
-        let all = Ok(None);
 
         // Also if it's on only since after the stop, or if there's no telling.
-        for setting in [Ok(Some(day(1))), Ok(Some(day(9))), Err(NoHome.into())] {
-            assert_eq!(read(None, &setting, &stopped), nothing);
-            assert_eq!(read(None, &setting, &other), all);
+        for setting in [
+            Ok(Some(day(1))),
+            Ok(Some(day(9))),
+            Err(Arc::new(NoHome.into())),
+        ] {
+            assert_eq!(read_alone(&setting, &stopped), Err(Some(day(2))));
+            assert_eq!(read_alone(&setting, &other), Ok(None));
         }
 
-        assert_eq!(read(None, &Ok(None), &stopped), all);
+        assert_eq!(read_alone(&Ok(None), &stopped), Ok(None));
     }
 
     #[test]
     fn readable_goes_by_the_log_of_a_store() {
-        let session = stopped_on(&[2]);
+        let read = |store: &AllLogs, setting, days: &[u32]| {
+            read(store, &setting, &stopped_on(days)).unwrap()
+        };
         let held = store(&[Some(&[switch_on(1), mark(2, "contaminated")])]);
         let cleared = store(&[Some(&cleared_on(3))]);
 
-        assert_eq!(read(Some(&held), &Ok(None), &session), Err(Some(day(2))));
-        assert_eq!(read(Some(&cleared), &Ok(None), &session), Ok(Some(day(3))));
+        assert_eq!(read(&held, Ok(None), &[2]), Err(Some(day(2))));
+        assert_eq!(read(&cleared, Ok(None), &[2]), Ok(Some(day(3))));
 
         // A new stop, which nothing has recorded.
-        assert_eq!(
-            read(Some(&cleared), &Ok(None), &stopped_on(&[2, 4])),
-            Err(Some(day(4)))
-        );
+        assert_eq!(read(&cleared, Ok(None), &[2, 4]), Err(Some(day(4))));
 
-        // A store that has nothing of it, with a switch-on here after the stop, and before it.
+        // A store that has nothing of it, with a switch-on here after the stop, and before it. If
+        // the setting can't be read, the stop could be from after it.
         for store in [store(&[Some(&[])]), store(&[])] {
-            let read = |day_on| read(Some(&store), &Ok(Some(day(day_on))), &session);
-
-            assert_eq!(read(9), Ok(None));
-            assert_eq!(read(1), Err(Some(day(2))));
+            assert_eq!(read(&store, Ok(Some(day(9))), &[2]), Ok(None));
+            assert_eq!(read(&store, Ok(Some(day(1))), &[2]), Err(Some(day(2))));
+            assert_eq!(
+                read(&store, Err(Arc::new(NoHome.into())), &[2]),
+                Err(Some(day(2)))
+            );
         }
-
-        // If the setting can't be read, a stop could be from after it.
-        let empty = store(&[Some(&[])]);
-
-        assert_eq!(
-            read(Some(&empty), &Err(NoHome.into()), &session),
-            Err(Some(day(2)))
-        );
     }
 
     #[test]
@@ -321,17 +273,16 @@ mod tests {
         ];
         let session = Session::new(&[&lines]);
         let empty = store(&[Some(&[])]);
+        let (on, off) = (Ok(Some(day(1))), Ok(None));
 
-        for store in [Some(&empty), None] {
-            let read = |setting| read(store, &setting, &session);
-
-            assert_eq!(read(Ok(Some(day(1)))), Err(Some(day(2))));
-            assert_eq!(read(Ok(None)), Ok(None));
-        }
+        assert_eq!(read(&empty, &on, &session).unwrap(), Err(Some(day(2))));
+        assert_eq!(read_alone(&on, &session), Err(Some(day(2))));
+        assert_eq!(read(&empty, &off, &session).unwrap(), Ok(None));
+        assert_eq!(read_alone(&off, &session), Ok(None));
     }
 
     #[test]
-    fn readable_goes_by_every_log_with_a_mark_whatever_the_subject_is_said_to_be() {
+    fn readable_goes_by_every_log_with_a_mark() {
         let held = [switch_on(1), mark(2, "contaminated")];
         let cleared = cleared_on(3);
 
@@ -339,18 +290,10 @@ mod tests {
             store(&[Some(&cleared), Some(&held), Some(&[])]),
             store(&[Some(&held), Some(&cleared), Some(&[])]),
         ] {
-            for subject in [
-                None,
-                Some("alpha"),
-                Some("beta"),
-                Some("gamma"),
-                Some("delta"),
-            ] {
-                assert_eq!(
-                    read_as(subject, Some(&store), &Ok(None), &stopped_on(&[2])).unwrap(),
-                    Err(Some(day(2)))
-                );
-            }
+            assert_eq!(
+                read(&store, &Ok(None), &stopped_on(&[2])).unwrap(),
+                Err(Some(day(2)))
+            );
         }
     }
 
@@ -366,7 +309,7 @@ mod tests {
             (store(&[Some(&late), Some(marked)]), Ok(Some(day(1)))),
         ] {
             assert_eq!(
-                read_as(None, Some(&store), &setting, &stopped_on(&[2, 4])).unwrap(),
+                read(&store, &setting, &stopped_on(&[2, 4])).unwrap(),
                 Err(Some(day(4)))
             );
         }
@@ -379,24 +322,10 @@ mod tests {
             let store = store(&[Some(&logs[0]), Some(&logs[1])]);
 
             assert_eq!(
-                read(Some(&store), &Ok(None), &stopped_on(&[2])),
+                read(&store, &Ok(None), &stopped_on(&[2])).unwrap(),
                 Ok(Some(day(5)))
             );
         }
-    }
-
-    #[test]
-    fn readable_goes_by_the_subjects_switch_on_though_another_has_the_mark() {
-        let store = store(&[Some(&[switch_on(1)]), Some(&cleared_on(3)[1..])]);
-        let read =
-            |subject| read_as(subject, Some(&store), &Ok(None), &stopped_on(&[2, 4])).unwrap();
-
-        for subject in [None, Some("alpha"), Some("gamma")] {
-            assert_eq!(read(subject), Err(Some(day(4))));
-        }
-
-        // For this one, it was never switched on.
-        assert_eq!(read(Some("beta")), Ok(None));
     }
 
     #[test]
@@ -408,9 +337,7 @@ mod tests {
             store(&[Some(&[]), None]),
             store(&[Some(&cleared), None]),
         ] {
-            for subject in [None, Some("alpha"), Some("beta")] {
-                assert!(read_as(subject, Some(&store), &Ok(None), &stopped_on(&[])).is_err());
-            }
+            assert!(read(&store, &Ok(None), &stopped_on(&[])).is_err());
         }
     }
 }

@@ -481,7 +481,7 @@ impl<'a> Notices<'a> {
 mod tests {
     use super::*;
 
-    use crate::holding::Setting;
+    use crate::holding::Holding;
     use crate::log::Log;
     use crate::log::OfBranch;
     use crate::record::Extra;
@@ -635,10 +635,9 @@ mod tests {
             let (subject, session) = (alpha(), text(session));
             let mut notices = Notices::new(&self.store, listeners, &subject, &session);
             let log = log_of(&session, stops);
-            let setting: Setting = Ok(None);
 
             notices
-                .deliver(&Marks::new(&log, &setting))
+                .deliver(&Marks::new(&log, &Holding::NEVER))
                 .into_iter()
                 .map(|problem| chain(&problem))
                 .collect()
@@ -741,7 +740,6 @@ mod tests {
         let listeners = Listeners::new(Some(world.keep("marks")), None);
         let (subject, sessions) = (alpha(), [text("local_1"), text("local_2")]);
         let logs = sessions.each_ref().map(|session| log_of(session, &["m1"]));
-        let setting = Ok(None);
 
         // A session and its fork have the same stop, and the subject has moved on from both.
         for session in &sessions {
@@ -755,7 +753,7 @@ mod tests {
 
         // The mark of the second isn't in the store yet.
         for (log, count) in logs.iter().zip(1..) {
-            assert_eq!(notices.deliver(&Marks::new(log, &setting)).len(), 0);
+            assert_eq!(notices.deliver(&Marks::new(log, &Holding::NEVER)).len(), 0);
             assert_eq!(
                 (world.count("marks"), world.count_due()),
                 (count, 2 - count)
@@ -860,8 +858,8 @@ mod tests {
 
         assert!(notices.are_due());
 
-        let (log, setting) = (log_of(&session, &["m1"]), Ok(None));
-        let marks = Marks::new(&log, &setting);
+        let log = log_of(&session, &["m1"]);
+        let marks = Marks::new(&log, &Holding::NEVER);
 
         // It stays due for as long as there are `notices`.
         assert_eq!(notices.deliver(&marks).len(), 1);

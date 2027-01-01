@@ -1,12 +1,13 @@
 //! Keeps the mark on a session in the store as its transcripts have it, and has whoever asked for
 //! it told of each new stop.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::history::History;
 use crate::holding;
+use crate::holding::Holding;
 use crate::holding::Setting;
+use crate::holding::Unsure;
 use crate::id::Id;
 use crate::log::Log;
 use crate::log::UnreadableLog;
@@ -51,6 +52,10 @@ pub struct Recorded {
     /// The store's cursor after that, or `None` if there was nothing new.
     pub cursor: Option<String>,
 
+    /// Why there's no telling since when marked sessions are held, if there isn't. Then every mark
+    /// holds, but another machine may know nothing of that.
+    pub doubt: Option<Arc<Unsure>>,
+
     pub problems: Vec<Problem>,
 }
 
@@ -61,6 +66,9 @@ struct News {
 
     /// The messages of the stops that nobody was told of.
     stops: Vec<Text>,
+
+    /// Why there's no telling since when marked sessions are held, if there isn't.
+    doubt: Option<Arc<Unsure>>,
 }
 
 /// Records what's new of the mark on one session of a subject.
@@ -72,7 +80,7 @@ pub struct Recorder<'a> {
     /// Who the records are for.
     audience: &'a Text,
 
-    /// Since when marked sessions are held on this machine.
+    /// Since when marked sessions are held, as it's set on this machine.
     setting: &'a Setting,
 
     notices: Notices<'a>,
@@ -97,14 +105,15 @@ impl<'a> Recorder<'a> {
         }
     }
 
-    /// The subject's log, if all of it can be read.
-    fn read_log(&self) -> Result<Log, RecordError> {
-        let subjects = BTreeSet::from([self.subject.clone()]);
-        let log = self.store.logs(&subjects)?.remove(self.subject);
-        let log = log.unwrap_or_default();
+    /// The subject's log, if all of it can be read, and since when marked sessions are held.
+    fn read_log(&self) -> Result<(Log, Holding), RecordError> {
+        let logs = self.store.all_logs()?;
+        let holding = Holding::in_store(self.setting, &logs);
+
+        let log = logs.into_log(self.subject);
         log.whole()?;
 
-        Ok(log)
+        Ok((log, holding))
     }
 
     /// What the store lacks by these transcripts, and by a call on the session that was stopped.
@@ -114,8 +123,8 @@ impl<'a> Recorder<'a> {
         call: Option<&Evidence>,
     ) -> Result<News, RecordError> {
         let now = Moment::now();
-        let log = self.read_log()?;
-        let mut marks = Marks::new(&log, self.setting);
+        let (log, holding) = self.read_log()?;
+        let mut marks = Marks::new(&log, &holding);
 
         let switch_on = marks
             .unrecorded_switch_on()
@@ -129,6 +138,7 @@ impl<'a> Recorder<'a> {
         Ok(News {
             records: switch_on.into_iter().chain(mark).collect(),
             stops: change.map_or_else(Vec::new, |change| change.new_stops),
+            doubt: holding.doubt().cloned(),
         })
     }
 
@@ -140,10 +150,15 @@ impl<'a> Recorder<'a> {
         history: &History<'_>,
         call: Option<&Evidence>,
     ) -> Result<Recorded, RecordError> {
-        let mut recorded = Recorded::default();
-
         // There's rarely anything new, and it takes no lock to see that.
-        if !self.find_news(history, call)?.records.is_empty() {
+        let news = self.find_news(history, call)?;
+
+        let mut recorded = Recorded {
+            doubt: news.doubt,
+            ..Recorded::default()
+        };
+
+        if !news.records.is_empty() {
             let store = self.store.lock()?;
 
             // Somebody can have recorded the same meanwhile, or have cleared the mark.
@@ -173,9 +188,9 @@ impl<'a> Recorder<'a> {
     /// Gives what went wrong with that.
     pub fn deliver(&mut self) -> Result<Vec<NoticeError>, RecordError> {
         Ok(if self.notices.are_due() {
-            let log = self.read_log()?;
+            let (log, holding) = self.read_log()?;
 
-            self.notices.deliver(&Marks::new(&log, self.setting))
+            self.notices.deliver(&Marks::new(&log, &holding))
         } else {
             Vec::new()
         })
@@ -268,7 +283,7 @@ mod tests {
 
         // Somebody clears the mark, and has the store locked for that.
         let locked = store.lock().unwrap();
-        let log = recorder.read_log().unwrap();
+        let (log, _) = recorder.read_log().unwrap();
         let mark = match &log.whole().unwrap()[0].record.as_ref().unwrap().kind {
             Kind::Contaminated(mark) => Some(mark.clone()),
             _ => None,

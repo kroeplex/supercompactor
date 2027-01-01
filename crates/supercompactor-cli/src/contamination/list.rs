@@ -38,9 +38,8 @@ fn read_marks(
     subjects: Vec<Subject>,
     environment: &Environment,
 ) -> anyhow::Result<Vec<(Subject, ListedMark)>> {
-    let names = subjects.iter().cloned().collect();
-    let logs = store.logs(&names)?;
-    let setting = usage::read_setting(environment);
+    let logs = store.all_logs()?;
+    let holding = usage::read_holding(environment, &logs);
     let sessions = Records::of(environment)?;
     let mut marks = Vec::new();
 
@@ -49,7 +48,7 @@ fn read_marks(
             // What's missing could be a mark.
             log.whole()?;
 
-            let of_subject = listing::list(log, &setting, &sessions)?;
+            let of_subject = listing::list(log, &holding, &sessions)?;
             marks.extend(of_subject.into_iter().map(|mark| (subject.clone(), mark)));
         }
     }

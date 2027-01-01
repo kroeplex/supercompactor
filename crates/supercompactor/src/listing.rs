@@ -7,7 +7,7 @@ use chrono::DateTime;
 use chrono::TimeDelta;
 use chrono::Utc;
 
-use crate::holding::Setting;
+use crate::holding::Holding;
 use crate::json::Builder;
 use crate::json::Json;
 use crate::log::Log;
@@ -181,16 +181,16 @@ impl ListedMark {
     }
 }
 
-/// The marks in `log` on a machine with this setting and these sessions, the one with the latest
-/// record first. If the log can't be read in full, each holds its session.
+/// The marks in `log` on a machine with these sessions, the one with the latest record first. If
+/// the log can't be read in full, each holds its session.
 pub fn list(
     log: &Log,
-    setting: &Setting,
+    holding: &Holding,
     sessions: &Records,
 ) -> Result<Vec<ListedMark>, SessionError> {
     let (lines, _) = log.legible();
     let origins = Origin::of(lines);
-    let marks = Marks::new(log, setting);
+    let marks = Marks::new(log, holding);
 
     marks
         .overviews()
@@ -250,11 +250,11 @@ mod tests {
     /// The marks in `log` on a machine with these sessions, with holding switched on before all of
     /// them.
     fn list_with(log: &Log, sessions: &tempfile::TempDir) -> Result<Vec<ListedMark>, SessionError> {
-        let setting = Ok(Some(DateTime::UNIX_EPOCH));
+        let holding = testing::holding(Some(DateTime::UNIX_EPOCH));
 
         list(
             log,
-            &setting,
+            &holding,
             &Records::Directory(sessions.path().to_path_buf()),
         )
     }
@@ -372,12 +372,12 @@ mod tests {
     #[test]
     fn to_json_has_a_start_for_every_hold() {
         let stops = [stop("0001-01-01T00:00:00Z", "t-1")];
-        let setting = Ok(Some(DateTime::<Utc>::MIN_UTC));
+        let holding = testing::holding(Some(DateTime::<Utc>::MIN_UTC));
         let log = log(&[mark("10:00:00", "s-1", "contaminated", &stops, "")]);
         let sessions = tempfile::tempdir().unwrap();
         let sessions = Records::Directory(sessions.path().to_path_buf());
 
-        let marks = list(&log, &setting, &sessions).unwrap();
+        let marks = list(&log, &holding, &sessions).unwrap();
 
         assert_eq!(
             field(&marks[0], "holds"),

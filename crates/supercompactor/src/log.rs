@@ -9,6 +9,8 @@ use chrono::Utc;
 
 use crate::git::GitError;
 use crate::json::Object;
+use crate::name::Subject;
+use crate::record::Kind;
 use crate::record::Record;
 use crate::record::UnreadableRecord;
 use crate::time;
@@ -197,6 +199,29 @@ impl Log {
         }
     }
 
+    /// Since when marked sessions are held, if the log says so: the earliest time that can be read.
+    pub fn switched_on(&self) -> Option<DateTime<Utc>> {
+        self.lines
+            .iter()
+            .filter_map(|line| match &line.record {
+                Ok(Record {
+                    kind: Kind::Holding { enforce_from },
+                    ..
+                }) => Some(enforce_from.time()),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// The first line that says since when they are in a way that can't be read, such as a newer
+    /// version's. That could be any time.
+    pub fn unknown_switch_on(&self) -> Option<&LinePlace> {
+        self.lines
+            .iter()
+            .find(|line| matches!(line.record, Err(UnreadableRecord::Holding(_))))
+            .map(|line| &line.place)
+    }
+
     /// Every line of the log, or why some can't be read.
     pub fn whole(&self) -> Result<&[LogLine], Arc<UnreadableLog>> {
         self.unreadable.clone().map_or(Ok(&self.lines), Err)
@@ -206,6 +231,31 @@ impl Log {
     /// what holds a session, so that has to be told.
     pub fn legible(&self) -> (&[LogLine], Option<&UnreadableLog>) {
         (&self.lines, self.unreadable.as_deref())
+    }
+}
+
+/// The logs of all subjects in a store. Only a store gives them, so that nothing goes by some of
+/// them where the others count too.
+#[derive(Debug)]
+pub struct AllLogs(BTreeMap<Subject, Log>);
+
+impl AllLogs {
+    pub(crate) fn new(logs: BTreeMap<Subject, Log>) -> Self {
+        Self(logs)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Log> {
+        self.0.values()
+    }
+
+    /// The log of this subject, if it has one.
+    pub fn get(&self, subject: &Subject) -> Option<&Log> {
+        self.0.get(subject)
+    }
+
+    /// The log of this subject alone, which is empty if it has none.
+    pub fn into_log(mut self, subject: &Subject) -> Log {
+        self.0.remove(subject).unwrap_or_default()
     }
 }
 

@@ -9,10 +9,10 @@ use chrono::Utc;
 use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
+use supercompactor::holding::Holding;
 use supercompactor::index::message::MessageId;
 use supercompactor::name::Subject;
 use supercompactor::readable;
-use supercompactor::readable::Logs;
 use supercompactor::readable::Readable;
 use supercompactor::time;
 use supercompactor::turns;
@@ -54,8 +54,7 @@ pub struct TurnsArguments {
     #[command(flatten)]
     store: StoreArguments,
 
-    /// The session's subject. Its log in the store says since when marked sessions are held, and
-    /// whether this one is, if no log has a mark on it. Without it, all logs do.
+    /// The session's subject. It makes no difference, as the logs of all subjects count.
     #[arg(long, value_parser = usage::parse_subject)]
     subject: Option<Subject>,
 }
@@ -67,17 +66,17 @@ impl TurnsArguments {
         environment: &Environment,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
-        let setting = usage::read_setting(environment);
         let session = &self.session.id;
 
         let readable = if let Some(store) = self.store.open_any(environment)? {
-            let subjects = store.subjects()?;
-            let logs = store.logs(&subjects)?;
-            let logs = Logs::of(session, &logs, self.subject.as_ref());
+            let logs = store.all_logs()?;
+            let holding = usage::read_holding(environment, &logs);
 
-            readable::readable(Some(&logs), &setting, session, history)
+            readable::readable(Some(&logs), &holding, session, history)
         } else {
-            readable::readable(None, &setting, session, history)
+            let holding = Holding::without_store(&usage::read_setting(environment));
+
+            readable::readable(None, &holding, session, history)
         };
 
         Ok(readable?)

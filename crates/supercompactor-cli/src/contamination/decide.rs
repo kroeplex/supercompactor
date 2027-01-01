@@ -113,10 +113,9 @@ pub fn run(
     // Until the decision is in the store, nothing else can come in that it doesn't know of.
     let locked = store.lock()?;
 
-    let subjects = [target.subject.clone()].into();
-    let log = store.logs(&subjects)?.into_values().next();
-    let log = log.unwrap_or_default();
-    let setting = usage::read_setting(environment);
+    let logs = store.all_logs()?;
+    let holding = usage::read_holding(environment, &logs);
+    let log = logs.into_log(&target.subject);
 
     // What's missing could be a mark.
     log.whole()?;
@@ -127,7 +126,7 @@ pub fn run(
         now: Moment::now(),
     };
 
-    let marks = Marks::new(&log, &setting);
+    let marks = Marks::new(&log, &holding);
     let records = marks.decide(&target, decision, signature)?;
     let appended = locked.append(&records)?;
 

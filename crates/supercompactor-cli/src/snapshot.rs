@@ -48,15 +48,14 @@ fn read_views(
     subjects: Vec<Subject>,
     environment: &Environment,
 ) -> anyhow::Result<Vec<View>> {
-    let names = subjects.iter().cloned().collect();
-    let logs = store.logs(&names)?;
-    let setting = usage::read_setting(environment);
+    let logs = store.all_logs()?;
+    let holding = usage::read_holding(environment, &logs);
     let sessions = Records::of(environment)?;
 
     subjects
         .into_iter()
         .filter_map(|subject| Some((logs.get(&subject)?, subject)))
-        .map(|(log, subject)| Ok(View::new(subject, log, &setting, &sessions)?))
+        .map(|(log, subject)| Ok(View::new(subject, log, &holding, &sessions)?))
         .collect()
 }
 

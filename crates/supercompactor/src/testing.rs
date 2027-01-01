@@ -1,17 +1,24 @@
 //! Made-up transcripts, git repos, and trees of files, some of which can't be read, for
 //! tests.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::PoisonError;
 use std::time::Duration;
 
+use chrono::DateTime;
+use chrono::Utc;
+
+use crate::environment::NoHome;
 use crate::git;
 use crate::history::History;
+use crate::holding::Holding;
 use crate::id::Id;
 use crate::index::Index;
 use crate::index::cache::Cache;
@@ -20,11 +27,26 @@ use crate::index::follow::Followed;
 use crate::line::Entry;
 use crate::line::Line;
 use crate::line::Lines;
+use crate::log::AllLogs;
 use crate::process;
 use crate::projects::Transcript;
 
 /// Ends a transcript in the middle of a line.
 pub const CUT: &str = "<cut>";
+
+/// That marked sessions are held since this time, if there's one, as far as anything but a
+/// subject's own log says.
+pub fn holding(since: Option<DateTime<Utc>>) -> Holding {
+    Holding::in_store(&Ok(since), &AllLogs::new(BTreeMap::new()))
+}
+
+/// That there's no telling since when marked sessions are held.
+pub fn unsure() -> Holding {
+    Holding::in_store(
+        &Err(Arc::new(NoHome.into())),
+        &AllLogs::new(BTreeMap::new()),
+    )
+}
 
 /// What `read` gives for the entry that `json`, on one line, is.
 pub fn with_entry<T>(json: &str, read: impl FnOnce(&Entry<'_>) -> T) -> T {
