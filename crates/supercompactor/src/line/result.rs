@@ -206,16 +206,6 @@ mod tests {
 
     use crate::line::plan::PlanUpdate;
 
-    #[test]
-    fn of_reads_a_result() {
-        let block = br#"{"type": "tool_result", "tool_use_id": "toolu_01", "is_error": true, "content": [{"type": "text", "text": "No such file"}]}"#;
-        let result = ToolResult::of(&Object::parse(block).unwrap());
-
-        assert_eq!(result.call, "toolu_01");
-        assert!(result.failed);
-        assert_eq!(result.text(), "No such file");
-    }
-
     /// What a result with this text, given as JSON, says was started by a call that does
     /// `action`.
     fn started(text: &str, action: &Action) -> Started {
@@ -230,6 +220,16 @@ mod tests {
             what,
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn of_reads_a_result() {
+        let block = br#"{"type": "tool_result", "tool_use_id": "toolu_01", "is_error": true, "content": [{"type": "text", "text": "No such file"}]}"#;
+        let result = ToolResult::of(&Object::parse(block).unwrap());
+
+        assert_eq!(result.call, "toolu_01");
+        assert!(result.failed);
+        assert_eq!(result.text(), "No such file");
     }
 
     #[test]
@@ -284,6 +284,15 @@ mod tests {
 
         assert_eq!(started.task.as_deref(), Some("a1b2"));
         assert_eq!(started.resumed, None);
+    }
+
+    #[test]
+    fn started_names_a_subagent_in_the_background_too() {
+        let text = "Async agent launched. agentId: a1b2";
+        let started = started(text, &start(Background::Agent));
+
+        assert_eq!(started.task.as_deref(), Some("a1b2"));
+        assert_eq!(started.agent.as_deref(), Some("a1b2"));
     }
 
     #[test]

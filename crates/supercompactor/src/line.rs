@@ -193,7 +193,8 @@ impl<'a> Entry<'a> {
         self.fields.get("timestamp")?.text()
     }
 
-    /// When it was written, if it says so in a form that can be read: in UTC, unless it says otherwise.
+    /// When it was written, if it says so in a form that can be read. It's in UTC unless it
+    /// says otherwise.
     pub fn time(&self) -> Option<DateTime<Utc>> {
         time::parse_as_utc(&self.timestamp()?)
     }
@@ -366,7 +367,8 @@ impl<'a> Line<'a> {
     }
 }
 
-/// A transcript's lines, in order. Only `\n` ends one.
+/// A transcript's lines, in order. Only `\n` ends one. An unfinished line is always the last,
+/// even if the transcript grows meanwhile, so the next read of it starts there.
 #[derive(Debug)]
 pub struct Lines<R> {
     input: R,
@@ -390,11 +392,17 @@ impl<R: BufRead> Lines<R> {
 
     /// Reads the next line, with the byte where it starts, or `None` at the end.
     pub fn read(&mut self) -> io::Result<Option<(u64, Line<'_>)>> {
-        self.start += self.line.len() as u64;
-        self.line.clear();
-        self.input.read_until(b'\n', &mut self.line)?;
+        let is_over = self.line.last().is_some_and(|byte| *byte != b'\n');
 
-        Ok((!self.line.is_empty()).then(|| (self.start, Line::read(&self.line))))
+        if !is_over {
+            self.start += self.line.len() as u64;
+            self.line.clear();
+            self.input.read_until(b'\n', &mut self.line)?;
+        }
+
+        let has_line = !is_over && !self.line.is_empty();
+
+        Ok(has_line.then(|| (self.start, Line::read(&self.line))))
     }
 }
 
@@ -475,6 +483,40 @@ mod tests {
         ));
         assert!(lines.read().unwrap().is_none());
         assert!(lines.read().unwrap().is_none());
+    }
+
+    /// A transcript that grows each time its end is reached.
+    struct Growing(Vec<&'static [u8]>);
+
+    impl io::Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let piece = if self.0.is_empty() {
+                b"".as_slice()
+            } else {
+                self.0.remove(0)
+            };
+
+            buffer[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    #[test]
+    fn lines_ends_at_an_unfinished_line_though_the_transcript_grows() {
+        let halves: [[&[u8]; 2]; 2] = [[b"{\"type\": \"us", b"er\"}\n"], [b"{}", b"\n{}\n"]];
+
+        for [written, rest] in halves {
+            let pieces = vec![b"{}\n".as_slice(), written, b"", rest];
+            let mut lines = Lines::new(io::BufReader::new(Growing(pieces)), 0);
+
+            assert!(matches!(lines.read().unwrap(), Some((0, Line::Entry(_)))));
+            assert!(matches!(
+                lines.read().unwrap(),
+                Some((3, Line::Unfinished(_)))
+            ));
+            assert!(lines.read().unwrap().is_none());
+            assert!(lines.read().unwrap().is_none());
+        }
     }
 
     #[test]
@@ -817,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_prompt_comes_only_in_an_attachment() {
+    fn attachment_needs_an_entry_of_its_type() {
         let json = r#"{"type": "progress", "attachment": {"type": "queued_command", "prompt": "Ship it."}}"#;
 
         assert!(entry(json).prompt().is_none());
