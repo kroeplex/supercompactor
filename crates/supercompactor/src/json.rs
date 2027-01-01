@@ -1,4 +1,4 @@
-//! JSON as Python's `json` module reads it, which takes more than most parsers:
+//! JSON as Python's `json` module reads and writes it, which takes more than most parsers:
 //! `NaN` and `Infinity`, integers of any length, half of a surrogate pair, and a key given
 //! twice, whose last value counts. Nesting can be any depth.
 //!
@@ -6,6 +6,7 @@
 
 mod scan;
 mod string;
+mod write;
 
 use std::borrow::Cow;
 
@@ -82,6 +83,11 @@ impl<'a> Value<'a> {
         }
 
         Some(items)
+    }
+
+    /// This value as Python's `json.dumps(value, ensure_ascii=False)` writes it.
+    pub fn to_json(self) -> String {
+        write::write(self.0)
     }
 }
 
