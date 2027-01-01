@@ -112,17 +112,18 @@ fn offset(text: &[u8]) -> Option<TimeDelta> {
     (offset < TimeDelta::days(1)).then_some(offset)
 }
 
-/// The time of day that `text` is, and how far from UTC its offset puts it.
-fn time_of_day(text: &[u8]) -> Option<([u32; 4], TimeDelta)> {
+/// The time of day that `text` is, and how far from UTC its offset puts it, if it has one.
+fn time_of_day(text: &[u8]) -> Option<([u32; 4], Option<TimeDelta>)> {
     let mark = text
         .iter()
         .position(|byte| matches!(byte, b'+' | b'-' | b'Z'));
     let (time, zone) = text.split_at(mark.unwrap_or(text.len()));
 
     let ahead = match zone {
-        b"" | b"Z" => TimeDelta::zero(),
-        [b'+', zone @ ..] => offset(zone)?,
-        [b'-', zone @ ..] => -offset(zone)?,
+        b"" => None,
+        b"Z" => Some(TimeDelta::zero()),
+        [b'+', zone @ ..] => Some(offset(zone)?),
+        [b'-', zone @ ..] => Some(-offset(zone)?),
         _ => None?,
     };
 
@@ -135,13 +136,13 @@ fn time_of_day(text: &[u8]) -> Option<([u32; 4], TimeDelta)> {
     Some((clock(time)?, ahead))
 }
 
-/// The time that `text` gives, to the microsecond, or `None` if it doesn't give one. Without
-/// an offset, it's in UTC.
-pub fn parse(text: &str) -> Option<DateTime<Utc>> {
+/// The time that `text` gives, to the microsecond, as it's written, and how far from UTC its
+/// offset puts it, if it has one.
+fn written(text: &str) -> Option<(NaiveDateTime, Option<TimeDelta>)> {
     let (day, rest) = text.split_at_checked(date_length(text.as_bytes()).min(text.len()))?;
 
     let mut date = date(day.as_bytes())?;
-    let mut ahead = TimeDelta::zero();
+    let mut ahead = None;
     let mut time = NaiveTime::MIN;
 
     if let Some(separator) = rest.chars().next() {
@@ -159,7 +160,23 @@ pub fn parse(text: &str) -> Option<DateTime<Utc>> {
 
     (1..=9999)
         .contains(&date.year())
-        .then(|| (NaiveDateTime::new(date, time) - ahead).and_utc())
+        .then(|| (NaiveDateTime::new(date, time), ahead))
+}
+
+/// The time that `text` gives, or `None` if it doesn't give one, or doesn't say how far from
+/// UTC it is.
+pub fn parse(text: &str) -> Option<DateTime<Utc>> {
+    let (time, ahead) = written(text)?;
+
+    Some((time - ahead?).and_utc())
+}
+
+/// The time that `text` gives, which is in UTC if it doesn't say otherwise, or `None` if it
+/// doesn't give one.
+pub fn parse_as_utc(text: &str) -> Option<DateTime<Utc>> {
+    let (time, ahead) = written(text)?;
+
+    Some((time - ahead.unwrap_or_default()).and_utc())
 }
 
 #[cfg(test)]
@@ -168,11 +185,24 @@ mod tests {
 
     /// The time that `text` gives, in RFC 3339.
     fn read(text: &str) -> Option<String> {
-        parse(text).map(|time| format!("{time:?}"))
+        parse_as_utc(text).map(|time| format!("{time:?}"))
     }
 
     #[test]
-    fn parse_reads_what_a_transcript_holds() {
+    fn parse_needs_an_offset() {
+        let utc = parse("2026-12-01T12:00:00Z");
+
+        assert!(utc.is_some());
+        assert_eq!(parse("2026-12-01T14:00:00+02:00"), utc);
+        assert_eq!(parse_as_utc("2026-12-01T12:00:00"), utc);
+
+        for text in ["2026-12-01T12:00:00", "2026-12-01", "yesterday"] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn parse_as_utc_reads_what_a_transcript_holds() {
         assert_eq!(
             read("2026-12-01T12:00:00.123Z").unwrap(),
             "2026-12-01T12:00:00.123Z"
@@ -180,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_reads_the_other_forms_that_python_reads() {
+    fn parse_as_utc_reads_the_other_forms_that_python_reads() {
         let cases = [
             ("2026-12-01", "2026-12-01T00:00:00Z"),
             ("20261201", "2026-12-01T00:00:00Z"),
@@ -204,6 +234,7 @@ mod tests {
             ("2026W49T10", "2026-11-30T10:00:00Z"),
             ("2026W492T10", "2026-12-01T10:00:00Z"),
             ("2026W49 1030", "2026-11-30T10:30:00Z"),
+            ("2026W492010", "2026-12-01T10:00:00Z"),
         ];
 
         for (text, expected) in cases {
@@ -212,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_refuses_what_python_refuses() {
+    fn parse_as_utc_refuses_what_python_refuses() {
         let broken = [
             "",
             "yesterday",

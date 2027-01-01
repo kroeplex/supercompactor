@@ -9,15 +9,23 @@ mod string;
 mod write;
 
 use std::borrow::Cow;
+use std::fmt;
 
 use crate::json::scan::Next;
 
 /// A JSON value: its text, which has been checked, without white space around it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Value<'a>(&'a [u8]);
+
+impl fmt::Debug for Value<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&String::from_utf8_lossy(self.0))
+    }
+}
 
 impl<'a> Value<'a> {
     /// The value that `json` is, with any white space around it, or `None` if it isn't one.
+    /// What's wrong with it isn't told, as no caller needs more than that something is.
     pub fn parse(json: &'a [u8]) -> Option<Self> {
         let start = scan::space_end(json, 0);
         let end = scan::value_end(json, start)?;
@@ -33,15 +41,7 @@ impl<'a> Value<'a> {
 
     /// Whether this is the string `text`.
     pub fn is(self, text: &str) -> bool {
-        match self.0 {
-            [b'"', inner @ .., b'"'] if inner.len() == text.len() => inner == text.as_bytes(),
-
-            // With an escape in it, it's longer than its text.
-            [b'"', inner @ .., b'"'] if inner.len() > text.len() && inner.contains(&b'\\') => {
-                string::read(self.0) == text
-            }
-            _ => false,
-        }
+        self.text().is_some_and(|own| own == text)
     }
 
     /// Whether this is `true`.
@@ -85,6 +85,11 @@ impl<'a> Value<'a> {
         Some(items)
     }
 
+    /// An object's members, or `None` for a value that isn't an object.
+    pub fn object(self) -> Option<Object<'a>> {
+        Object::parse(self.0)
+    }
+
     /// This value as Python's `json.dumps(value, ensure_ascii=False)` writes it.
     pub fn to_json(self) -> String {
         write::write(self.0)
@@ -118,11 +123,6 @@ impl<'a> Object<'a> {
         };
 
         (scan::space_end(json, end) == json.len()).then_some(Self(members))
-    }
-
-    /// The object that `value` is, or `None` if it's missing or isn't one.
-    pub fn of(value: Option<Value<'a>>) -> Option<Self> {
-        Self::parse(value?.0)
     }
 
     /// The value of `key`, the last if it's given more than once.
@@ -194,6 +194,31 @@ mod tests {
         assert!(!value(r#""users""#).is("user"));
         assert!(!value("1").is("1"));
         assert!(!value("null").is(""));
+
+        // The same length as the JSON, which has a line break in it.
+        assert!(value(r#""C:\new""#).is("C:\new"));
+        assert!(!value(r#""C:\new""#).is(r"C:\new"));
+    }
+
+    #[test]
+    fn is_and_get_take_bytes_that_arent_utf_8_as_text_does() {
+        let message = Object::parse(b"{\"caf\xe9\": \"\xe9\"}").unwrap();
+
+        assert!(message.get("caf\u{fffd}").unwrap().is("\u{fffd}"));
+        assert!(message.get("caf").is_none());
+    }
+
+    #[test]
+    fn object_gives_an_objects_members() {
+        let message = value(r#"{"role": "user"}"#).object().unwrap();
+
+        assert!(message.get("role").unwrap().is("user"));
+        assert!(value("[1]").object().is_none());
+    }
+
+    #[test]
+    fn debug_shows_the_json() {
+        assert_eq!(format!("{:?}", value(r#" "hi" "#)), r#""hi""#);
     }
 
     #[test]

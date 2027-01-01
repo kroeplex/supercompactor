@@ -2,21 +2,6 @@
 //! module takes it. It builds nothing, and keeps what's open in a `Vec`, so no depth of
 //! nesting overflows the stack.
 
-/// A byte of 1 in each of a word's eight bytes.
-const ONES: u64 = u64::MAX / 0xff;
-
-/// The top bit of each of a word's eight bytes.
-const TOPS: u64 = ONES * 0x80;
-
-/// What comes next in an array or an object.
-pub enum Next {
-    /// An item, which starts here: in an object, with its key.
-    Item(usize),
-
-    /// Nothing, as it closed just before here.
-    Closed(usize),
-}
-
 /// Where the white space from `at` on ends.
 pub fn space_end(text: &[u8], at: usize) -> usize {
     let spaces = text[at..]
@@ -27,35 +12,15 @@ pub fn space_end(text: &[u8], at: usize) -> usize {
     at + spaces
 }
 
-/// The top bit of each byte in `word` that's below `limit`, which is at most 0x80. Bytes
-/// above such a one can be marked too, so only the lowest mark counts.
-fn below(word: u64, limit: u64) -> u64 {
-    word.wrapping_sub(ONES * limit) & !word & TOPS
-}
-
 /// Where the next byte is that a string can't hold as it is, which is a quote, a backslash or
 /// a control character; or the text's end.
 fn plain_end(text: &[u8], start: usize) -> usize {
-    let mut at = start;
-    let mut marks = 0;
-
-    while marks == 0
-        && let Some(bytes) = text[at..].first_chunk()
-    {
-        let word = u64::from_le_bytes(*bytes);
-        let quotes = below(word ^ (ONES * u64::from(b'"')), 1);
-        let backslashes = below(word ^ (ONES * u64::from(b'\\')), 1);
-
-        marks = quotes | backslashes | below(word, 0x20);
-        at += marks.trailing_zeros() as usize / 8;
-    }
-
-    let rest = text[at..]
+    let plain = text[start..]
         .iter()
         .take_while(|byte| !matches!(byte, b'"' | b'\\' | 0..0x20))
         .count();
 
-    at + rest
+    start + plain
 }
 
 /// Where the escape that starts at `at`, with its backslash, ends.
@@ -145,6 +110,15 @@ pub fn leaf_end(text: &[u8], at: usize) -> Option<usize> {
     } else {
         scalar_end(text, at)
     }
+}
+
+/// What comes next in an array or an object.
+pub enum Next {
+    /// An item, which starts here: in an object, with its key.
+    Item(usize),
+
+    /// Nothing, as it closed just before here.
+    Closed(usize),
 }
 
 /// What comes first in the array or object that opened just before `at`.

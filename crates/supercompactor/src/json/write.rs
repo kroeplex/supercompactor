@@ -10,14 +10,6 @@ use crate::json::string;
 /// What Python writes between two items.
 const SEPARATOR: &str = ", ";
 
-/// A member written into an object that's still open.
-struct Member {
-    key: String,
-
-    /// Where it starts in what's written, at its key.
-    start: usize,
-}
-
 /// Appends a string, with its quotes.
 fn write_string(out: &mut String, string: &str) {
     out.push('"');
@@ -92,8 +84,18 @@ fn scalar(token: &str) -> String {
     }
 }
 
+/// A member written into an object that's still open.
+struct Member {
+    key: String,
+
+    /// Where it starts in what's written, at its key.
+    start: usize,
+}
+
 /// Leaves each key of the object at the end of `out` once: in its first place, with its last
 /// value.
+/// This copies the object again. Nested in each other, repeats would make that slow, but a
+/// program that builds an object before it writes it can't repeat a key.
 fn drop_repeats(out: &mut String, members: &[Member]) {
     let mut last: BTreeMap<&str, usize> = members
         .iter()
@@ -117,6 +119,7 @@ fn drop_repeats(out: &mut String, members: &[Member]) {
             .collect();
 
         let kept = kept.join(SEPARATOR);
+
         out.truncate(members[0].start);
         out.push_str(&kept);
     }
@@ -168,6 +171,7 @@ pub fn write(json: &[u8]) -> String {
 
                 if before_key && let Some(Some(members)) = open.last_mut() {
                     let key = out[start..].to_owned();
+
                     members.push(Member { key, start });
                 }
             }
@@ -200,6 +204,8 @@ mod tests {
         let cases = [
             ("1E5", "100000.0"),
             ("1e-5", "1e-05"),
+            // A power of two. The nearest number with as many digits is the float below it.
+            ("5.684341886080802e-14", "5.684341886080802e-14"),
             ("0.0001", "0.0001"),
             ("0.00012345", "0.00012345"),
             ("0.000012345", "1.2345e-05"),
