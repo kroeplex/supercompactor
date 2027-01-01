@@ -100,8 +100,9 @@ this one. A cursor is opaque to readers.
     commit outside the branch's history, only the latest ask is added.
 - **Concurrency:** appends hold an `flock` on `supercompactor.lock` in the git
   directory for the whole append, from writing the logs to extending the
-  chain, so writers wait for each other. The git commands that one runs hold it
-  too, so if it's killed, the next writer waits until they have ended.
+  chain, so writers wait for each other. The git commands that change the store
+  for one hold it too, so if it's killed, the next writer waits until they have
+  ended.
 - **Recovery,** under the lock: an `index.lock`, or a lock on the branch or its
   asks, older than a minute is taken to be a dead writer's and removed, and
   uncommitted changes to the logs being written, such as a partial line, are
