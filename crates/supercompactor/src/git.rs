@@ -45,8 +45,9 @@ pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
 
 /// Settings that take the place of the user's and the repo's. None of them may run a hook, whether
 /// it's in a directory or in git's config, as nobody is there to answer one, and a file is written
-/// just as a commit has it. The events are those that the commands here have.
-const SETTINGS: [&str; 8] = [
+/// just as a commit has it. The events are those that the commands here have. What a branch moves to
+/// is on the disk before it does, as a crash of the computer could leave it without that.
+const SETTINGS: [&str; 9] = [
     "core.hooksPath=/dev/null",
     "hook.post-checkout.enabled=false",
     "hook.post-index-change.enabled=false",
@@ -55,6 +56,7 @@ const SETTINGS: [&str; 8] = [
     "core.autocrlf=false",
     "core.attributesFile=/dev/null",
     "core.fsmonitor=false",
+    "core.fsync=loose-object,reference",
 ];
 
 /// Git's file for the refs that have no file of their own.

@@ -12,13 +12,22 @@ use std::time::Instant;
 
 use supercompactor::process;
 
-/// A git that takes a second before it moves a branch, and leaves a file that says so.
+/// The variable that names the command of git that's to be slow.
+const SLOW: &str = "SLOW";
+
+/// A git that takes a second before it does that command, and leaves a file before that and after.
 const SLOW_GIT: &str = r#"#!/bin/sh
 PATH=${PATH#*:}
 case " $* " in
-  *" update-ref "*" refs/heads/"*) touch "${0%/*}/../started"; sleep 1 ;;
+  *" ${SLOW:-none} "*) ;;
+  *) exec git "$@" ;;
 esac
-exec git "$@"
+touch "${0%/*}/../started"
+sleep 1
+git "$@"
+status=$?
+touch "${0%/*}/../ended"
+exit $status
 "#;
 
 /// This program, to work on the store in `directory` with the git there.
@@ -58,8 +67,8 @@ fn make_store(directory: &Path) {
     assert!(made.status.success(), "{made:?}");
 }
 
-/// Starts to add a question with this text.
-fn start_append(directory: &Path, text: &str) -> Child {
+/// Starts to add a question with this text, with `slow` as the command of git that's slow.
+fn start_append(directory: &Path, text: &str, slow: &str) -> Child {
     let input = directory.join(text);
     let record = format!(
         r#"{{"subject":"alpha","type":"needs_user","topic":"notes","title":"Notes","text":"{text}","audience":"team","action":"Answer it"}}"#
@@ -68,6 +77,7 @@ fn start_append(directory: &Path, text: &str) -> Child {
 
     let mut append = program(directory, &["append"]);
     append
+        .env(SLOW, slow)
         .stdin(std::fs::File::open(input).unwrap())
         .stdout(Stdio::null());
 
@@ -82,7 +92,7 @@ fn needs_refs_prints_the_others_and_fails_if_one_cant_be_read() {
 
     make_store(directory);
 
-    let appended = start_append(directory, "first").wait().unwrap();
+    let appended = start_append(directory, "first", "").wait().unwrap();
 
     assert!(appended.success());
 
@@ -95,10 +105,8 @@ fn needs_refs_prints_the_others_and_fails_if_one_cant_be_read() {
     assert!(error.contains("refs/needs/other"), "{error}");
 }
 
-/// What an append started is finished even if the append is killed. So the next one waits for that,
-/// rather than having the branch move while it's at work on it.
-#[test]
-fn append_waits_for_what_a_killed_one_left_running() {
+/// Kills an append while git does `slow` for it, and makes another one.
+fn kill_append(slow: &str) {
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path();
 
@@ -116,11 +124,11 @@ fn append_waits_for_what_a_killed_one_left_running() {
 
     make_store(directory);
 
-    let mut killed = start_append(directory, "first");
+    let mut killed = start_append(directory, "first", slow);
     let deadline = Instant::now() + Duration::from_secs(60);
 
     while !directory.join("started").exists() {
-        assert!(Instant::now() < deadline, "git never moved the branch");
+        assert!(Instant::now() < deadline, "git never did {slow}");
 
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -128,10 +136,22 @@ fn append_waits_for_what_a_killed_one_left_running() {
     killed.kill().unwrap();
     killed.wait().unwrap();
 
-    let next = start_append(directory, "second").wait().unwrap();
+    let next = start_append(directory, "second", "").wait().unwrap();
+
+    assert!(next.success(), "{slow}");
+    assert!(directory.join("ended").exists(), "{slow}");
+
     let read = run(program(directory, &["read"]));
     let read = String::from_utf8(read.stdout).unwrap();
 
-    assert!(next.success());
-    assert_eq!(read.lines().count(), 2, "{read}");
+    assert_eq!(read.lines().count(), 2, "{slow}: {read}");
+}
+
+/// What an append started is finished even if the append is killed. So the next one waits for that,
+/// rather than having the branch or a file change while it's at work on it.
+#[test]
+fn append_waits_for_what_a_killed_one_left_running() {
+    for slow in ["update-ref", "checkout"] {
+        kill_append(slow);
+    }
 }
