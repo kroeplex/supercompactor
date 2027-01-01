@@ -65,7 +65,8 @@ fn source(source: &Source) -> Json {
     json.finish()
 }
 
-fn evidence(evidence: &Evidence) -> Json {
+/// The JSON of evidence, which says what kind it is, or may leave that out for a reply.
+pub fn evidence(evidence: &Evidence, is_full: bool) -> Json {
     let Evidence {
         message,
         time,
@@ -79,7 +80,7 @@ fn evidence(evidence: &Evidence) -> Json {
     json.text("time", time.as_str());
     json.text("transcript", transcript.as_str());
 
-    if *kind != Slug::REPLY {
+    if is_full || *kind != Slug::REPLY {
         json.text("kind", kind.as_str());
     }
 
@@ -116,7 +117,11 @@ fn add_mark(json: &mut Builder, mark: &Mark) {
     json.text("session", session.as_str());
     json.text("reason", reason.as_str());
     json.text("state", state.name());
-    add_list(json, "evidence", stops.iter().map(evidence));
+    add_list(
+        json,
+        "evidence",
+        stops.iter().map(|stop| evidence(stop, false)),
+    );
     add_line(json, "by", by.as_ref());
 }
 

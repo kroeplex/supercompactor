@@ -19,6 +19,7 @@ use supercompactor::view::View;
 use crate::output;
 use crate::usage;
 use crate::usage::StoreArguments;
+use crate::usage::SubjectArguments;
 
 fn parse_audience(text: &str) -> Result<Text, &'static str> {
     Text::parse(text).ok_or("not an audience")
@@ -29,9 +30,8 @@ pub struct SnapshotArguments {
     #[command(flatten)]
     store: StoreArguments,
 
-    /// A subject to show (repeatable) [default: all].
-    #[arg(long, value_parser = usage::parse_subject)]
-    subject: Vec<Subject>,
+    #[command(flatten)]
+    subjects: SubjectArguments,
 
     /// Count only records for this audience (repeatable) [default: all].
     #[arg(long, value_parser = parse_audience)]
@@ -42,18 +42,12 @@ pub struct SnapshotArguments {
     json: bool,
 }
 
-/// Reads what may be shown of each of these subjects, or else of all.
+/// Reads what may be shown of each of these subjects.
 fn read_views(
     store: &Store,
-    subjects: &[Subject],
+    subjects: Vec<Subject>,
     environment: &Environment,
 ) -> anyhow::Result<Vec<View>> {
-    let subjects = if subjects.is_empty() {
-        store.subjects()?.into_iter().collect()
-    } else {
-        subjects.to_vec()
-    };
-
     let names = subjects.iter().cloned().collect();
     let logs = store.logs(&names)?;
     let setting = usage::read_setting(environment);
@@ -99,7 +93,8 @@ fn warn(view: &View, snapshot: Option<&Snapshot<'_>>, audiences: Option<&BTreeSe
 
 pub fn run(arguments: &SnapshotArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
     let store = arguments.store.open(environment)?;
-    let views = read_views(&store, &arguments.subject, environment)?;
+    let subjects = arguments.subjects.of(&store)?;
+    let views = read_views(&store, subjects, environment)?;
 
     let audiences: BTreeSet<Text> = arguments.audience.iter().cloned().collect();
     let audiences = Some(&audiences).filter(|audiences| !audiences.is_empty());

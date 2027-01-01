@@ -80,6 +80,13 @@ pub struct Evidence {
     pub extra: Extra,
 }
 
+impl Evidence {
+    /// The evidence with every field, also those that a record can do without.
+    pub fn to_json(&self) -> Json {
+        write::evidence(self, true)
+    }
+}
+
 /// What a mark says of its session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {

@@ -1,5 +1,5 @@
 //! What the program does with a store, where the Python does something else, so that the suite can't
-//! ask for it.
+//! ask for it, or where the suite's tests need a command that the program doesn't have yet.
 #![cfg(unix)]
 
 use std::path::Path;
@@ -86,6 +86,13 @@ fn commit_log(directory: &Path, log: &str) {
 
         assert!(done.status.success(), "{done:?}");
     }
+}
+
+/// The JSON of a mark on `local_1` for this reason.
+fn mark(reason: &str) -> String {
+    format!(
+        r#"{{"subject":"alpha","type":"contaminated","topic":"notes","title":"Notes","text":"Text","time":"2026-12-01T12:00:00Z","audience":"team","session":"local_1","reason":"{reason}","state":"contaminated"}}"#
+    )
 }
 
 /// Starts to add a question with this text, with `slow` as the command of git that's slow.
@@ -474,4 +481,55 @@ fn scan_tells_and_marks_even_if_the_other_cant_be_done() {
     let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
 
     assert_eq!(log.lines().count(), 3);
+}
+
+/// Programs from before marks had reasons take every mark for a stopped reply's.
+#[test]
+fn flag_list_has_only_stopped_replies_by_the_early_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    let list = |name: &str| {
+        let finished = run(program(directory, &[name, "list", "--json"]));
+
+        assert!(finished.status.success(), "{finished:?}");
+
+        String::from_utf8(finished.stdout).unwrap()
+    };
+    let count = |text: &str, part: &str| text.matches(part).count();
+
+    make_store(directory);
+    commit_log(
+        directory,
+        &format!("{}\n{}\n", mark("refusal"), mark("leaked_key")),
+    );
+
+    let (current, early) = (list("contamination"), list("flag"));
+
+    assert_eq!(count(&current, r#""since""#), 2);
+    assert_eq!(count(&current, "flagged"), 0);
+    assert_eq!(count(&early, r#""since""#), 1);
+    assert_eq!(count(&early, "contaminated"), 0);
+}
+
+/// A list that lacks a mark looks the same as one of sessions that are free.
+#[test]
+fn list_fails_on_a_lost_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    make_store(directory);
+    commit_log(directory, &format!("{}\n", mark("refusal")));
+
+    let blob = ["-C", "store", "rev-parse", "HEAD:alpha/log.jsonl"];
+    let blob = String::from_utf8(run(command(directory, "git", &blob)).stdout).unwrap();
+    let (start, rest) = blob.trim_end().split_at(2);
+    std::fs::remove_file(directory.join("store/.git/objects").join(start).join(rest)).unwrap();
+
+    for name in ["contamination", "flag"] {
+        let finished = run(program(directory, &[name, "list", "--json"]));
+
+        assert_eq!(finished.status.code(), Some(1), "{finished:?}");
+        assert!(finished.stdout.is_empty(), "{finished:?}");
+    }
 }
