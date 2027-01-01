@@ -622,6 +622,18 @@ async def _fetch_branch(store_dir: Path, other_dir: Path, branch: str) -> None:
     )
 
 
+async def test_GitStore__records__a_broken_branch(store_dir: Path) -> None:
+    store = await GitStore.init(store_dir)
+    await store.append([make_record()])
+    _git(store_dir, 'branch', 'other')
+    (store_dir / '.git' / 'refs' / 'heads' / 'other').write_text('')
+    with pytest.raises(StoreError, match='refs/heads/other'):
+        await store.records('alpha')
+    with pytest.raises(StoreError, match='refs/heads/other'):
+        await store.subjects()
+    assert await store.append([make_record()])
+
+
 async def test_GitStore__init__writes_the_branch_named(tmp_path: Path) -> None:
     store = await GitStore.init(tmp_path / 'store', 'laptop')
     cursor = await store.append([make_record(type='needs_user')])

@@ -92,18 +92,22 @@ async def _list_flags(args: argparse.Namespace) -> None:
     those of the reason from before reasons, as they were shown then."""
     store = _get_store(args)
     listed = [
-        {'subject': subject, **_status.mark_to_json(flag, legacy=args.legacy)}
+        (subject, flag)
         for subject in args.subject or await store.subjects()
         for flag in _status.read_flags(await store.records(subject))
         if not args.legacy or flag.reason == _record.REFUSAL
     ]
     if args.json:
-        print(json.dumps(listed, indent=2))
-    for flag in [] if args.json else listed:
+        marks = [
+            {'subject': subject, **_status.mark_to_json(flag, legacy=args.legacy)}
+            for subject, flag in listed
+        ]
+        print(json.dumps(marks, indent=2))
+    for subject, flag in [] if args.json else listed:
         print(
-            f'{flag['subject']}: {flag['session']}: {flag['state']}'
-            f'{', held' if flag['held'] else ''}, {flag['count']} stopped,'
-            f' the first at {flag['first']}'
+            f'{subject}: {flag.session}:'
+            f' {_status.describe_mark(flag, legacy=args.legacy)},'
+            f' {_status.describe_stops(flag)}'
         )
 
 
