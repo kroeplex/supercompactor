@@ -9,6 +9,8 @@ pub mod environment;
 pub mod id;
 pub mod projects;
 pub mod session;
+pub mod name;
+pub mod record;
 
 #[cfg(test)]
 mod testing;

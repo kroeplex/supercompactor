@@ -4,13 +4,18 @@
 //!
 //! Nothing is built that isn't asked for: a value is a piece of the text it was read from.
 
+mod build;
 mod scan;
 mod string;
 mod write;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
+pub use crate::json::build::Builder;
+pub use crate::json::build::array;
+pub use crate::json::build::quote;
 use crate::json::scan::Next;
 
 /// A JSON value: its text, which has been checked, without white space around it.
@@ -52,6 +57,15 @@ impl<'a> Value<'a> {
     /// Whether this is `true`.
     pub fn is_true(self) -> bool {
         self.0 == b"true"
+    }
+
+    /// A boolean's value, or `None` for a value that isn't one.
+    pub fn boolean(self) -> Option<bool> {
+        match self.0 {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        }
     }
 
     /// Whether Python takes this as true in a condition: it isn't `false`, `null`, zero or
@@ -137,6 +151,25 @@ impl<'a> Object<'a> {
             .rev()
             .find(|(name, _)| name.is(key))
             .map(|(_, value)| *value)
+    }
+
+    /// Each member once, in its key's first place, with its last value, as in a Python `dict`.
+    pub fn members(&self) -> Vec<(Cow<'a, str>, Value<'a>)> {
+        let mut members: Vec<(Cow<'a, str>, Value<'a>)> = Vec::new();
+        let mut places = BTreeMap::new();
+
+        for (key, value) in &self.0 {
+            let key = key.text().unwrap_or_default();
+            let place = *places.entry(key.clone()).or_insert(members.len());
+
+            if let Some(member) = members.get_mut(place) {
+                member.1 = *value;
+            } else {
+                members.push((key, *value));
+            }
+        }
+
+        members
     }
 }
 

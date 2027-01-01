@@ -179,6 +179,11 @@ pub fn parse_as_utc(text: &str) -> Option<DateTime<Utc>> {
     Some((time - ahead.unwrap_or_default()).and_utc())
 }
 
+/// A time as supercompactor writes it: in UTC, to the second.
+pub fn format(time: DateTime<Utc>) -> String {
+    time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

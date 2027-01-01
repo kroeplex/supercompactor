@@ -11,7 +11,7 @@ use crate::json::string;
 const SEPARATOR: &str = ", ";
 
 /// Appends a string, with its quotes.
-fn write_string(out: &mut String, string: &str) {
+pub fn write_string(out: &mut String, string: &str) {
     out.push('"');
 
     for character in string.chars() {
