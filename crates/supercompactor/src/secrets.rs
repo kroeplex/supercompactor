@@ -15,31 +15,43 @@ struct Kind {
 
     /// Matches one. A group named `value` is what's replaced, or else all of it.
     pattern: Regex,
-
-    /// Whether one only starts where a word can, so that the end of a longer word isn't one.
-    starts_word: bool,
 }
+
+/// Where a word can start: not in the middle of one, but after a JSON escape, a percent escape
+/// or a color code, whose last letter or digit looks like part of one.
+const START: &str = r"(?:\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|[0-9;\[][mK]|(?-u:\b))";
 
 /// The kinds, in the order in which they name what could be more than one. To them, a letter
 /// that isn't ASCII isn't part of a word, since it isn't part of a key either.
 static KINDS: LazyLock<[Kind; 17]> = LazyLock::new(|| {
-    let kind = |name, starts_word, pattern: &str| Kind {
-        name,
-        pattern: Regex::new(pattern).unwrap(),
-        starts_word,
+    // Most kinds only start where a word can, so that the end of a longer word isn't one.
+    let kind = |name, starts_word, pattern: &str| {
+        let pattern = if starts_word {
+            Regex::new(&format!("{START}(?<value>{pattern})"))
+        } else {
+            Regex::new(pattern)
+        };
+
+        Kind {
+            name,
+            pattern: pattern.unwrap(),
+        }
     };
 
     [
-        // It ends at the first character that a key can't hold, with its last line or without.
-        // So JSON around it stays whole. It can have the numbers of its lines in it, each with
-        // a tab or an arrow after it, as from a tool that shows a file.
+        // A tool that shows a file can put a number, a file's name or a quote mark before each
+        // of a key's lines. Such text is taken with the key if the rest of its line is part of
+        // one, or if the key's last line follows soon. Otherwise, the key ends at the first
+        // character that it can't hold. It never reaches past the end of a JSON string.
         kind(
             "private_key",
             false,
             concat!(
                 r"-----BEGIN[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----",
-                r"(?:-{0,4}(?:[A-Za-z0-9+/=\s:,→]|\\+(?:[nrt/]|u2192)))*",
-                r"(?:-----END[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----)?",
+                r#"(?:(?:\s|\\+[nr])+(?:Version|Comment|Hash|Charset|MessageID): [^\n"\\]*)*"#,
+                r"(?:-{0,4}(?:[A-Za-z0-9+/=\s:,→]|\\+(?:[nrt/]|u[0-9A-Fa-f]{4}))",
+                r#"|[^\n"\\]{1,200}?[A-Za-z0-9+/=]{48,})*"#,
+                r#"(?:[^"]{0,400}?-----END[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----)?"#,
             ),
         ),
         kind("encoded_private_key", true, "LS0tLS1CRUdJTi[A-Za-z0-9+/=]+"),
@@ -66,7 +78,8 @@ static KINDS: LazyLock<[Kind; 17]> = LazyLock::new(|| {
             false,
             concat!(
                 "(?i-u:aws_secret_access_key|aws_session_token|SecretAccessKey|SessionToken)",
-                r#"\\?["']?\s*[=:]\s*\\?["']?(?<value>[A-Za-z0-9/+=]{40,})"#,
+                r#"(?:\\*["'])?(?:\s|\\+[nrt])*[=:](?:\s|\\+[nrt])*(?:\\*["'])?"#,
+                "(?<value>[A-Za-z0-9/+=]{40,})",
             ),
         ),
         kind("google_api_key", true, "AIza[0-9A-Za-z_-]{35}"),
@@ -106,24 +119,6 @@ pub fn kinds() -> Vec<&'static str> {
     names
 }
 
-/// Whether a word can start after these bytes: after anything but a word, or after a JSON
-/// escape, whose last letter or digit would look like part of one.
-fn can_start_word(before: &[u8]) -> bool {
-    let is_in_word = before
-        .last()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
-
-    match before {
-        [.., b'\\', b'b' | b'f' | b'n' | b'r' | b't'] => true,
-        [.., b'\\', b'u', a, b, c, d]
-            if [a, b, c, d].iter().all(|digit| digit.is_ascii_hexdigit()) =>
-        {
-            true
-        }
-        _ => !is_in_word,
-    }
-}
-
 /// A key or token in a text.
 struct Found {
     kind: &'static str,
@@ -146,16 +141,12 @@ fn find(text: &[u8]) -> Vec<Found> {
             let whole = captures.get_match();
             let value = captures.name("value").unwrap_or(whole);
 
-            if kind.starts_word && !can_start_word(&text[..whole.start()]) {
-                from = whole.start() + 1;
-            } else {
-                from = value.end();
-                found.push(Found {
-                    kind: kind.name,
-                    start: whole.start(),
-                    value: value.range(),
-                });
-            }
+            from = value.end();
+            found.push(Found {
+                kind: kind.name,
+                start: whole.start(),
+                value: value.range(),
+            });
         }
     }
 
@@ -263,6 +254,7 @@ mod tests {
     fn blank_takes_a_github_token_whole() {
         let tokens = [
             format!("gh{}1234567_{}", "s_", sample("jwt")),
+            format!("gh{}1234567_{}-B2_c3", "s_", sample("jwt")),
             format!("gh{}{}", "p_", "Ab1".repeat(120)),
             format!("github{}{}", "_pat_", "Ab1_".repeat(80)),
         ];
@@ -293,20 +285,105 @@ mod tests {
     }
 
     #[test]
+    fn blank_takes_a_key_with_anything_before_its_lines() {
+        let (line, last) = ("MIIEvQIBADANBgkq".repeat(4), "kiG9w0==");
+        let key = [BEGIN, &line, &line, last, END];
+
+        for before in [
+            "certs/key.pem-",
+            "> ",
+            "# ",
+            " 12 | ",
+            " 12 \u{2502} ",
+            "2026-12-01T12:00:00.1234567Z ",
+            "\u{1b}[32m+\u{1b}[m",
+            r"\u001b[32m+",
+        ] {
+            let newline = if before.starts_with('\\') {
+                r"\n"
+            } else {
+                "\n"
+            };
+            let shown = |lines: &[&str]| {
+                let lines: Vec<String> =
+                    lines.iter().map(|line| format!("{before}{line}")).collect();
+
+                blank(&format!("{}{newline}the rest", lines.join(newline)))
+            };
+            let blanked = format!("{before}[redacted private_key]{newline}the rest");
+
+            assert_eq!(shown(&key), blanked);
+
+            // Cut off, as by a tool that shows only so many lines after a match.
+            assert!(!shown(&key[..3]).contains(&line[..8]), "{before}");
+        }
+    }
+
+    #[test]
+    fn blank_leaves_what_follows_a_header_that_was_only_mentioned() {
+        let text = format!("Looked for {BEGIN}. Found it in app/config.py (see 12 above).\nDone.");
+
+        assert_eq!(
+            blank(&text),
+            "Looked for [redacted private_key]. Found it in app/config.py (see 12 above).\nDone."
+        );
+    }
+
+    #[test]
+    fn blank_takes_a_pgp_key_with_its_version() {
+        let line = |edge: &str| format!("-----{edge} PGP PRIVATE {}-----", "KEY BLOCK");
+        let shown = format!(
+            "{}\nVersion: GnuPG v2.0.22 (GNU/Linux)\n\nMIIE",
+            line("BEGIN")
+        );
+
+        assert_eq!(blank(&shown), "[redacted private_key]");
+        assert_eq!(blank(&shown.replace('\n', r"\n")), "[redacted private_key]");
+    }
+
+    #[test]
+    fn blank_finds_a_value_after_a_color_or_percent_escape() {
+        for (kind, value) in secrets::samples() {
+            for before in [
+                "\u{1b}[32m",
+                "\u{1b}[01;31m\u{1b}[K",
+                r"\u001b[32m",
+                "%3D",
+                "%2f",
+            ] {
+                assert_eq!(
+                    blank(&format!("see {before}{value}")),
+                    format!("see {before}[redacted {kind}]")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blank_takes_a_value_on_the_line_after_its_label() {
+        for between in [":\n  \"", r#":\n  \""#, r#"\\\" :\\n\\\""#] {
+            assert_eq!(
+                blank(&format!("aws_secret_access_key{between}{AWS_SECRET}\"")),
+                format!("aws_secret_access_key{between}[redacted aws_secret]\"")
+            );
+        }
+    }
+
+    #[test]
     fn blank_takes_a_key_with_escaped_slashes() {
         assert_eq!(
-            blank(&format!(r#""{BEGIN}\nMIIE\/vQIB\/ADAN""#)),
+            blank(&format!(r#""{BEGIN}\u000aMIIE\/vQIB\u002fADAN""#)),
             r#""[redacted private_key]""#
         );
     }
 
     #[test]
-    fn blank_ends_a_key_before_the_next_one() {
+    fn blank_takes_two_keys_of_which_the_first_is_cut_off() {
         let half = format!("{BEGIN}\nMIIE--vQ-");
 
         assert_eq!(
             blank(&format!("{half}{half}\n{END} {BEGIN}")),
-            "[redacted private_key]-[redacted private_key] [redacted private_key]"
+            "[redacted private_key] [redacted private_key]"
         );
     }
 
@@ -317,6 +394,10 @@ mod tests {
         assert_eq!(
             blank(&format!("{BEGIN}\nMIIE\n{token}")),
             "[redacted private_key]"
+        );
+        assert_eq!(
+            blank(&format!("{token}{}", sample("private_key"))),
+            "[redacted github_token]"
         );
         assert_eq!(
             blank(&format!("{BEGIN}\nMIIE {jwt}.")),
