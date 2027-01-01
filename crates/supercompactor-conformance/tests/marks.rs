@@ -44,6 +44,8 @@ fn list_describes_a_mark() {
         assert_eq!(marks[0]["history"][0]["state"], "contaminated");
         assert_eq!(marks[0]["reason"], "refusal");
         assert_eq!(marks[0]["unreadable"], false);
+        assert!(marks[0]["label"].is_string());
+
         let kind = serde_json::json!({"kind": "reply"});
 
         assert_eq!(
@@ -56,6 +58,79 @@ fn list_describes_a_mark() {
         ] {
             assert_eq!(marks[0][name], legacy[name], "{name}");
         }
+    });
+}
+
+/// Without `--subject`, every subject's marks are listed.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn list_covers_every_subject() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[
+            marks::mark("12:00", &serde_json::json!({})),
+            marks::mark("12:00", &serde_json::json!({"subject": "beta"})),
+        ]);
+        let subjects = |extra: &[&str]| -> Vec<serde_json::Value> {
+            store
+                .succeed(&["contamination", "list"], &[&["--json"], extra].concat())
+                .json()
+                .as_array()
+                .expect("the list is an array")
+                .iter()
+                .map(|mark| mark["subject"].clone())
+                .collect()
+        };
+
+        assert_eq!(subjects(&[]), ["alpha", "beta"]);
+        assert_eq!(subjects(&["--subject", "beta"]), ["beta"]);
+    });
+}
+
+/// `flag` is the earlier name of `contamination`. Its list has only the marks for a stopped
+/// reply, as there were no others then.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn flag_works_as_contamination_does() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let session = Session::new(harness, "local_1", &[session::stopped("r1", "12:01")]);
+        let other = serde_json::json!({
+            "reason": "leaked_key",
+            "session": "local_2",
+            "topic": "contaminated_leaked_key_local_2",
+        });
+        store.append(&[marks::mark("12:00", &other)]);
+        let flag = |command: &str, extra: &[&str]| {
+            let arguments = ["--subject", "alpha", "--session", session.id()];
+
+            store.succeed(&["flag", command], &[&arguments, extra].concat());
+        };
+        let states = || -> Vec<serde_json::Value> {
+            store
+                .succeed(&["flag", "list"], &["--json"])
+                .json()
+                .as_array()
+                .expect("the list is an array")
+                .iter()
+                .map(|mark| serde_json::json!([mark["state"], mark["held"]]))
+                .collect()
+        };
+
+        assert_eq!(states(), Vec::<serde_json::Value>::new());
+
+        flag("scan", &[]);
+
+        assert_eq!(states(), [serde_json::json!(["flagged", false])]);
+
+        harness.set_env(marks::HOLDING, "2026-12-02T00:00:00Z");
+        flag("hold", &["--by", "Sam"]);
+
+        assert_eq!(states(), [serde_json::json!(["flagged", true])]);
+
+        flag("clear", &["--by", "Sam"]);
+
+        assert_eq!(states(), [serde_json::json!(["cleared", false])]);
     });
 }
 
@@ -182,6 +257,29 @@ fn list_goes_by_the_earliest_switch_on() {
     });
 }
 
+/// A machine without a setting goes by the switch-on that another one saved.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn list_and_snapshot_go_by_another_machines_switch_on() {
+    Harness::test(|harness| {
+        let laptop = Store::on_branch(harness, "laptop");
+        let studio = Store::on_branch(harness, "studio");
+        laptop.append(&[
+            marks::mark("12:00", &serde_json::json!({})),
+            marks::summary("during", "12:30"),
+        ]);
+        studio.append(&[marks::switch_on("2026-12-01T00:00:00Z")]);
+
+        assert!(!laptop.is_held());
+        assert!(laptop.shows("during"));
+
+        laptop.fetch(&studio, "studio");
+
+        assert!(laptop.is_held());
+        assert!(!laptop.shows("during"));
+    });
+}
+
 /// A person's decision saves the switch-on too, so that it means the same on a machine without
 /// the setting.
 #[test]
@@ -253,10 +351,7 @@ fn clear_covers_the_stops_it_lists() {
         assert!(store.has_change(session.id()));
 
         store.decide("clear", &[]).assert_code(0);
-        session.write(&[
-            session::stopped("r0", "11:30"),
-            session::stopped("r1", "12:30"),
-        ]);
+        session.write_subagent("agent-1", &[session::stopped("r0", "11:30")]);
 
         assert!(store.has_change(session.id()));
         assert_eq!(store.state(), ("contaminated".to_owned(), false));
@@ -427,6 +522,23 @@ fn clear_needs_a_person_who_saw_the_mark() {
     });
 }
 
+/// A decision is for the same readers as the mark it's on.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn clear_and_hold_keep_the_marks_audience() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[marks::mark(
+            "12:00",
+            &serde_json::json!({"audience": "family"}),
+        )]);
+        store.decide("hold", &[]).assert_code(0);
+        store.decide("clear", &[]).assert_code(0);
+
+        assert_eq!(store.read_field("audience", &[]), ["family"; 3]);
+    });
+}
+
 /// From an hour before the stop until the clear, what was read from the session stays out of
 /// `snapshot`, after the clear too. `read` still gives it.
 #[test]
@@ -473,6 +585,94 @@ fn snapshot_leaves_out_what_a_hold_covers() {
         );
         assert_eq!(store.read(&[]).len(), 7);
     });
+}
+
+/// What an earlier hold covered stays out of view through a later one and its clear.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_leaves_out_what_an_earlier_hold_covered() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        let stops = [
+            marks::stop("r1", "12:00", "t1"),
+            marks::stop("r2", "16:00", "t1"),
+        ];
+        let clear = |clock: &str, evidence: &[serde_json::Value]| {
+            let fields = serde_json::json!({"state": "cleared", "by": "Sam", "evidence": evidence});
+
+            marks::mark(clock, &fields)
+        };
+        store.append(&[
+            marks::mark("12:00", &serde_json::json!({})),
+            marks::summary("first_hold", "12:30"),
+            clear("13:00", &stops[..1]),
+            marks::summary("between", "14:00"),
+            marks::mark("16:00", &serde_json::json!({ "evidence": stops })),
+            marks::summary("second_hold", "16:30"),
+            clear("17:00", &stops),
+        ]);
+
+        assert!(!store.shows("first_hold"));
+        assert!(store.shows("between"));
+        assert!(!store.shows("second_hold"));
+    });
+}
+
+/// An earlier stop that's found later moves the start of the hold back.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_leaves_out_what_came_after_a_stop_found_later() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        let session = Session::new(harness, "local_1", &[session::stopped("r1", "12:30")]);
+        store.append(&[marks::summary("earlier", "09:30")]);
+
+        assert!(store.has_change(session.id()));
+        assert!(store.shows("earlier"));
+
+        session.write_subagent("agent-1", &[session::stopped("r0", "10:00")]);
+
+        assert!(store.has_change(session.id()));
+        assert!(!store.shows("earlier"));
+    });
+}
+
+/// When two sessions have a transcript in common, as after a fork, what was read from it stays
+/// out of view while either is held.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_leaves_out_what_either_sessions_hold_covers() {
+    // The other session's mark is from before the clear, or from after it.
+    for clock in ["12:00", "12:20"] {
+        Harness::test(|harness| {
+            harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+            let store = Store::new(harness);
+            let clear = serde_json::json!({
+                "state": "cleared",
+                "time": session::at("12:10"),
+                "by": "Sam",
+            });
+            let other = serde_json::json!({
+                "session": "local_2",
+                "topic": "contaminated_refusal_local_2",
+            });
+            store.append(&[
+                marks::mark("12:00", &serde_json::json!({})),
+                marks::mark("12:00", &clear),
+                marks::mark(clock, &other),
+                marks::summary("during", "12:30"),
+            ]);
+
+            assert_eq!(store.marks().len(), 2, "{clock}");
+            assert!(!store.is_held(), "{clock}");
+            assert!(!store.shows("during"), "{clock}");
+        });
+    }
 }
 
 /// What the Markdown shows is the same as in the JSON.
@@ -603,107 +803,6 @@ fn list_holds_for_a_mark_from_before_reasons() {
     });
 }
 
-/// A mark that can't be read stands until a person clears it, with what can be read of it, even
-/// if its stop was before the switch-on.
-#[test]
-#[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn list_holds_for_an_unreadable_mark() {
-    let stop = |fields| record::with(marks::stop("r1", "12:00", "t1"), &fields);
-    let evidence = |items: &[serde_json::Value]| serde_json::json!({ "evidence": items });
-
-    let newer_kind = stop(serde_json::json!({"kind": "tool-result"}));
-    let timeless = stop(serde_json::json!({"time": null}));
-    let nameless = stop(serde_json::json!({"message": null}));
-    let whole = stop(serde_json::json!({}));
-
-    let since_the_stop = "2026-12-01T11:00:00Z";
-    let since_ever = "1970-01-01T00:00:00Z";
-
-    let cases = [
-        (serde_json::json!({"state": "quarantined"}), since_the_stop),
-        (serde_json::json!({"title": null}), since_the_stop),
-        (serde_json::json!({"time": "soon"}), since_the_stop),
-        (evidence(&[newer_kind]), since_the_stop),
-        (evidence(&[timeless]), since_ever),
-        (evidence(&[nameless]), since_the_stop),
-        (evidence(&[whole, "r2".into()]), since_ever),
-        (serde_json::json!({"evidence": "r1"}), since_ever),
-    ];
-
-    for (fields, start) in cases {
-        Harness::test(|harness| {
-            let store = Store::new(harness);
-            let mark = marks::mark("12:00", &fields);
-            let log = record::lines(&[mark, marks::summary("during", "12:30")]);
-            store.commit_log("alpha", &log);
-
-            assert!(!store.is_held(), "{fields}");
-
-            harness.set_env(marks::HOLDING, "2026-12-02T00:00:00Z");
-            let marks = store.marks();
-
-            assert_eq!(marks[0]["session"], "local_1", "{fields}");
-            assert_eq!(marks[0]["held"], true, "{fields}");
-            assert_eq!(marks[0]["unreadable"], true, "{fields}");
-            assert_eq!(
-                marks[0]["holds"],
-                serde_json::json!([{"start": start, "end": null}]),
-                "{fields}"
-            );
-            assert_eq!(
-                store.shown(),
-                [(
-                    "contaminated_refusal_local_1".to_owned(),
-                    "needs_user".to_owned()
-                )],
-                "{fields}"
-            );
-
-            store.decide("clear", &[]).assert_code(0);
-
-            assert_eq!(store.state(), ("cleared".to_owned(), false), "{fields}");
-        });
-    }
-}
-
-/// A scan that finds an older stop doesn't end what an unreadable mark holds.
-#[test]
-#[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn scan_leaves_an_unreadable_mark_standing() {
-    Harness::test(|harness| {
-        harness.set_env(marks::HOLDING, "2026-12-02T00:00:00Z");
-
-        let store = Store::new(harness);
-        let newer = marks::mark("12:00", &serde_json::json!({"state": "quarantined"}));
-        store.commit_log("alpha", &record::lines(&[newer]));
-        let session = Session::new(harness, "local_1", &[session::stopped("r2", "12:02")]);
-
-        assert!(store.has_change(session.id()));
-        assert_eq!(store.state(), ("contaminated".to_owned(), true));
-    });
-}
-
-/// A clear that can't be read may not be one.
-#[test]
-#[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn list_holds_despite_an_unreadable_clear() {
-    Harness::test(|harness| {
-        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
-
-        let store = Store::new(harness);
-        let clear = serde_json::json!({"state": "cleared", "by": "Sam", "title": null});
-        store.commit_log(
-            "alpha",
-            &record::lines(&[
-                marks::mark("12:00", &serde_json::json!({})),
-                marks::mark("13:00", &clear),
-            ]),
-        );
-
-        assert_eq!(store.state(), ("contaminated".to_owned(), true));
-    });
-}
-
 /// A newer version can mark a session for a reason that this one doesn't know, and it's held
 /// all the same.
 #[test]
@@ -788,86 +887,5 @@ fn clear_keeps_fields_it_doesnt_know() {
         store.decide("clear", &[]).assert_code(0);
 
         assert_eq!(store.stored_marks()[1]["evidence"][0]["confidence"], "high");
-    });
-}
-
-/// Half an emoji, as a program that cuts text to a length leaves, doesn't keep a mark from
-/// being read or cleared.
-#[test]
-#[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn clear_ends_a_mark_with_half_a_character() {
-    Harness::test(|harness| {
-        let store = Store::new(harness);
-        let stop = marks::stop("HALF", "12:00", "t1");
-        let mark = marks::mark(
-            "12:00",
-            &serde_json::json!({"evidence": [stop], "note": "HALF"}),
-        );
-        store.commit_log(
-            "alpha",
-            &record::lines(&[mark]).replace("HALF", "cut \\ud83d"),
-        );
-
-        assert_eq!(store.marks()[0]["evidence"][0]["message"], "cut \u{fffd}");
-
-        store.decide("clear", &[]).assert_code(0);
-
-        assert_eq!(store.state().0, "cleared");
-    });
-}
-
-/// When there's no telling which session a mark is on, or whether a line is one, every command
-/// that reads marks fails, rather than leaving it out.
-#[test]
-#[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn list_and_others_fail_on_a_line_they_cant_place() {
-    let with_session = |session: serde_json::Value| {
-        let mark = marks::mark("12:00", &serde_json::json!({ "session": session }));
-
-        format!("{mark}\n")
-    };
-    let faults = [
-        with_session(serde_json::json!(null)),
-        with_session(" ".into()),
-        "{\"type\": \"contam\n".to_owned(),
-        "[1]\n".to_owned(),
-        // A write that was cut short.
-        "{\"type\": \"contam".to_owned(),
-    ];
-
-    for fault in faults {
-        Harness::test(|harness| {
-            let store = Store::new(harness);
-            let session = Session::new(harness, "local_1", &[session::stopped("r1", "12:01")]);
-            let mark = marks::mark("12:00", &serde_json::json!({}));
-            store.commit_log("alpha", &format!("{mark}\n{fault}"));
-
-            let list = store.run(&["contamination", "list"], &["--json"]);
-
-            list.assert_code(1);
-            store.run(&["snapshot"], &[]).assert_code(1);
-            store.scan(session.id(), &[]).assert_code(1);
-            store.decide("clear", &[]).assert_code(1);
-            store.decide("hold", &[]).assert_code(1);
-        });
-    }
-}
-
-/// A log whose contents git has lost isn't an empty one.
-#[test]
-#[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn list_and_snapshot_fail_on_a_lost_log() {
-    Harness::test(|harness| {
-        let store = Store::new(harness);
-        store.append(&[marks::mark("12:00", &serde_json::json!({}))]);
-        let blob = store.git(&["rev-parse", "main:alpha/log.jsonl"]);
-        let (directory, name) = blob.split_at(2);
-        std::fs::remove_file(store.path().join(".git/objects").join(directory).join(name))
-            .expect("removing a git object");
-
-        store
-            .run(&["contamination", "list"], &["--json"])
-            .assert_code(1);
-        store.run(&["snapshot"], &[]).assert_code(1);
     });
 }

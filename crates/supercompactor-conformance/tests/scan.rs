@@ -195,6 +195,62 @@ fn scan_keeps_a_stop_whose_transcript_is_gone() {
     });
 }
 
+/// A mark stands when its transcript is deleted and the session goes on in another one.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_keeps_a_mark_whose_transcript_is_gone() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        let mut session = Session::new(harness, "local_1", &[session::stopped("r1", "12:01")]);
+
+        assert!(store.has_change(session.id()));
+
+        std::fs::remove_file(session.path()).expect("removing a transcript");
+        session.start_transcript("second", &[session::prompt("p1", "12:04", "Carry on")]);
+
+        assert!(!store.has_change(session.id()));
+        assert_eq!(store.state(), ("contaminated".to_owned(), true));
+    });
+}
+
+/// A model call for the driver that was stopped isn't in any transcript, so the mark keeps it
+/// beside a stopped reply that a scan finds.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_keeps_a_stopped_call() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let kind = serde_json::json!({"kind": "call"});
+        let call = record::with(marks::stop("c1", "12:00", "local_1-first"), &kind);
+        store.append(&[marks::mark(
+            "12:00",
+            &serde_json::json!({"evidence": [call]}),
+        )]);
+
+        let start = [session::prompt("p1", "12:00", "Hi")];
+        let stop = [session::stopped("r1", "12:03")];
+        let mut session = Session::new(harness, "local_1", &start);
+
+        assert!(!store.has_change(session.id()));
+        assert_eq!(store.state().0, "contaminated");
+
+        session.write(&[start.clone(), stop].concat());
+
+        assert!(store.has_change(session.id()));
+        assert_eq!(store.marks()[0]["count"], 2);
+
+        // A rewind undoes the reply, but not the call.
+        let other = [session::prompt("p2", "12:04", "Something else")];
+        session.start_transcript("second", &[start, other].concat());
+        store.scan(session.id(), &[]).assert_code(0);
+
+        assert_eq!(store.state().0, "contaminated");
+        assert_eq!(store.marks()[0]["count"], 2);
+    });
+}
+
 /// Going back to before a stop leaves the mark standing, for a person to clear.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -221,7 +277,72 @@ fn scan_of_a_rewound_stop_keeps_the_mark() {
 
         assert!(store.has_change(session.id()));
         assert_eq!(store.state(), ("looks_clean".to_owned(), true));
+
+        let topic = "contaminated_refusal_local_1".to_owned();
+
+        assert_eq!(store.shown(), [(topic, "needs_user".to_owned())]);
     });
+}
+
+/// Once a person has cleared a stop, going back to before it changes nothing.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_of_a_cleared_stop_marks_nothing_after_a_rewind() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let start = session::prompt("p1", "12:00", "Hi");
+        let entries = [start.clone(), session::stopped("r1", "12:01")];
+        let mut session = Session::new(harness, "local_1", &entries);
+
+        assert!(store.has_change(session.id()));
+
+        store.decide("clear", &[]).assert_code(0);
+        let other = session::prompt("p2", "12:04", "Something else");
+        session.start_transcript("second", &[start, other]);
+
+        assert!(!store.has_change(session.id()));
+        assert_eq!(store.state().0, "cleared");
+    });
+}
+
+/// A mark's topic is its reason and its session's ID, in the characters that a topic can have.
+/// Both versions go by it while they share a store.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_names_the_topic_for_the_session() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let id = "local_0a1b2c3d-1111-4222-8333-444455556666";
+        let session =
+            Session::with_transcript(harness, id, "t1", &[session::stopped("r1", "12:01")]);
+
+        assert!(store.has_change(session.id()));
+        assert_eq!(
+            store.read_field("topic", &[]),
+            ["contaminated_refusal_local_0a1b2c3d_1111_4222_8333_444455556666"]
+        );
+    });
+}
+
+/// What a scan records is private, unless it's told who it's for.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_records_for_an_audience() {
+    for (extra, audience) in [
+        (&[] as &[&str], "private"),
+        (&["--audience", "team"], "team"),
+    ] {
+        Harness::test(|harness| {
+            harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+            let store = Store::new(harness);
+            let session = Session::new(harness, "local_1", &[session::stopped("r1", "12:01")]);
+            store.scan(session.id(), extra).assert_code(0);
+
+            // The switch-on, and the mark.
+            assert_eq!(store.read_field("audience", &[]), [audience; 2]);
+        });
+    }
 }
 
 /// A session that isn't on this computer has nothing to scan, which isn't an error.
@@ -269,6 +390,25 @@ fn scan_fails_on_a_subagent_it_cant_read() {
 
         // They're on a disk that isn't there just now.
         std::os::unix::fs::symlink(harness.path("unmounted"), &directory).expect("making a link");
+
+        store.scan(session.id(), &[]).assert_code(1);
+    });
+}
+
+/// An earlier transcript's subagents may have been stopped, too.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_fails_on_an_earlier_subagent_it_cant_read() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let start = [session::prompt("p1", "12:00", "Hi")];
+        let mut session = Session::new(harness, "local_1", &start);
+        let directory = session.path().with_extension("");
+        session.start_transcript("second", &start);
+
+        assert!(!store.has_change(session.id()));
+
+        std::os::unix::fs::symlink(harness.path("unmounted"), directory).expect("making a link");
 
         store.scan(session.id(), &[]).assert_code(1);
     });
@@ -418,6 +558,26 @@ fn scan_reports_a_later_stop() {
             reports,
             [(1.into(), false.into()), (2.into(), false.into())]
         );
+    });
+}
+
+/// A stop from before the switch-on is reported too, as one that holds nothing.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_reports_a_stop_that_holds_nothing() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-02T00:00:00Z");
+
+        let store = Store::new(harness);
+        let session = Session::new(harness, "local_1", &[session::stopped("r1", "12:01")]);
+        store
+            .scan(session.id(), &["--on-contamination", "tee reported"])
+            .assert_code(0);
+
+        let text = std::fs::read_to_string(harness.path("reported")).expect("the command ran");
+        let report: serde_json::Value = serde_json::from_str(&text).expect("the report is JSON");
+
+        assert_eq!(report["held"], false);
     });
 }
 
