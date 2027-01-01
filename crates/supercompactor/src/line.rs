@@ -2,8 +2,9 @@
 //! answered here, so that each command that reads a transcript answers it alike.
 //!
 //! Claude Code appends an entry, a JSON object, for each message and event. The format isn't a
-//! documented contract, so this reads as few of its fields as it can. A field that holds
-//! another kind of value than it should counts as missing.
+//! documented contract, so this reads as few of its fields as it can. A field or a list's
+//! item that is another kind of value than it should be counts as missing, except that a flag
+//! such as `isMeta` is set by whatever Python takes as true.
 
 pub mod text;
 pub mod speaker;
@@ -15,6 +16,8 @@ pub mod arrival;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::io;
+use std::io::BufRead;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -49,6 +52,7 @@ pub enum ReplyPart<'a> {
 fn reply_part<'a>(block: &Object<'a>) -> Option<ReplyPart<'a>> {
     if text::is_type(block, "text") {
         let text = block.get("text").and_then(Value::text);
+
         Some(ReplyPart::Text(text.unwrap_or_default()))
     } else {
         text::is_type(block, "tool_use").then(|| ReplyPart::Call(ToolCall::of(block)))
@@ -144,6 +148,28 @@ impl<'a> Entry<'a> {
         self.kind == Kind::Assistant && given.is_some_and(|given| given.is(reason))
     }
 
+    /// Whether it's a slash command that ran in the client, or what that printed.
+    fn is_local_command(&self) -> bool {
+        match &self.content {
+            Content::Text(text) => LOCAL_COMMAND
+                .iter()
+                .any(|opening| text::trim_start(text).starts_with(opening)),
+            Content::Blocks(_) => false,
+        }
+    }
+
+    /// Whether it says that a request to the model failed.
+    fn is_error(&self) -> bool {
+        self.fields
+            .get("isApiErrorMessage")
+            .is_some_and(Value::is_true)
+    }
+
+    /// Whether it says that the user interrupted the turn.
+    fn is_interrupt(&self) -> bool {
+        self.is_main_prompt() && text::trim_start(&self.content.flatten()).starts_with(INTERRUPTED)
+    }
+
     /// What's attached in the main thread, if it's of this type.
     fn attachment(&self, kind: &str) -> Option<Object<'a>> {
         let is_attached = self.kind == Kind::Attachment && self.is_main;
@@ -174,6 +200,7 @@ impl<'a> Entry<'a> {
             Prompt::of(&self.fields, &self.content)
         } else {
             let queued = self.attachment("queued_command")?;
+
             Prompt::of(&queued, &Content::of(queued.get("prompt")))
         }
     }
@@ -235,7 +262,7 @@ impl<'a> Entry<'a> {
 
     /// Whether it records a reply that the model's safeguards stopped, in the main thread or a
     /// subagent's: the stopped reply, or the note that there was one, which is the only trace
-    /// of one that was run again on another model.
+    /// of one that was run again on another model. It can lack an ID, and is a stop all the same.
     pub fn is_stopped_reply(&self) -> bool {
         let subtype = self.fields.get("subtype").and_then(Value::text);
         let is_note = subtype.is_some_and(|subtype| subtype.starts_with("model_refusal"));
@@ -257,33 +284,15 @@ impl<'a> Entry<'a> {
     /// Where it leaves the turn it's in, or `None` for an entry that doesn't say: an event, a
     /// subagent's message, or a slash command that ran in the client.
     pub fn turn(&self) -> Option<Turn> {
-        let is_local = match &self.content {
-            Content::Text(text) => LOCAL_COMMAND
-                .iter()
-                .any(|opening| text::trim_start(text).starts_with(opening)),
-            Content::Blocks(_) => false,
-        };
+        let has_turn = self.is_main_prompt() || self.is_main_reply();
 
-        let is_error = || {
-            self.fields
-                .get("isApiErrorMessage")
-                .is_some_and(Value::is_true)
-        };
-
-        let is_interrupt = || {
-            self.is_main_prompt()
-                && text::trim_start(&self.content.flatten()).starts_with(INTERRUPTED)
-        };
-
-        let turn = || {
-            if self.is_final_reply() || is_error() || is_interrupt() {
+        (has_turn && !self.is_local_command()).then(|| {
+            if self.is_final_reply() || self.is_error() || self.is_interrupt() {
                 Turn::Over
             } else {
                 Turn::UnderWay
             }
-        };
-
-        ((self.is_main_prompt() || self.is_main_reply()) && !is_local).then(turn)
+        })
     }
 
     /// The prompt that arrives in the main thread with it, for what that brings to an end. A
@@ -291,6 +300,7 @@ impl<'a> Entry<'a> {
     pub fn arrival(&self) -> Option<Arrival> {
         let text = if self.is_main_prompt() {
             let has_results = !self.results().is_empty();
+
             (!has_results).then(|| self.content.flatten())?
         } else {
             Content::of(self.attachment("queued_command")?.get("prompt")).flatten()
@@ -337,8 +347,9 @@ pub enum Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    /// Reads a line, given with its newline if it has one. Only `\n` ends a line.
-    pub fn read(line: &'a [u8]) -> Self {
+    /// Reads a line, given with its newline if it has one. Without it, the line counts as
+    /// unfinished.
+    fn read(line: &'a [u8]) -> Self {
         let entry = Entry::parse(line);
 
         match entry {
@@ -347,6 +358,38 @@ impl<'a> Line<'a> {
             None if line.trim_ascii().is_empty() => Self::Blank,
             None => Self::Broken,
         }
+    }
+}
+
+/// A transcript's lines, in order. Only `\n` ends one.
+#[derive(Debug)]
+pub struct Lines<R> {
+    input: R,
+
+    /// Where the line that was read last starts.
+    start: u64,
+
+    /// That line, with its newline.
+    line: Vec<u8>,
+}
+
+impl<R: BufRead> Lines<R> {
+    /// The lines of a transcript from byte `start` on, where a line starts and `input` is.
+    pub fn new(input: R, start: u64) -> Self {
+        Self {
+            input,
+            start,
+            line: Vec::new(),
+        }
+    }
+
+    /// Reads the next line, with the byte where it starts, or `None` at the end.
+    pub fn read(&mut self) -> io::Result<Option<(u64, Line<'_>)>> {
+        self.start += self.line.len() as u64;
+        self.line.clear();
+        self.input.read_until(b'\n', &mut self.line)?;
+
+        Ok((!self.line.is_empty()).then(|| (self.start, Line::read(&self.line))))
     }
 }
 
@@ -410,6 +453,23 @@ mod tests {
                 "{end}"
             );
         }
+    }
+
+    #[test]
+    fn lines_says_what_each_is_and_where_it_starts() {
+        let text = b"{\"type\": \"us\n\n{}\r\n{}\n{\"type\"";
+        let mut lines = Lines::new(text.as_slice(), 100);
+
+        assert!(matches!(lines.read().unwrap(), Some((100, Line::Broken))));
+        assert!(matches!(lines.read().unwrap(), Some((113, Line::Blank))));
+        assert!(matches!(lines.read().unwrap(), Some((114, Line::Entry(_)))));
+        assert!(matches!(lines.read().unwrap(), Some((118, Line::Entry(_)))));
+        assert!(matches!(
+            lines.read().unwrap(),
+            Some((121, Line::Unfinished(None)))
+        ));
+        assert!(lines.read().unwrap().is_none());
+        assert!(lines.read().unwrap().is_none());
     }
 
     #[test]
@@ -601,6 +661,14 @@ mod tests {
     }
 
     #[test]
+    fn is_stopped_reply_needs_no_id() {
+        let json = message("assistant", r#""stop_reason": "refusal""#, "");
+
+        assert!(entry(&json).is_stopped_reply());
+        assert_eq!(entry(&json).id(), None);
+    }
+
+    #[test]
     fn is_stopped_reply_goes_by_those_fields_alone() {
         let others = [
             message("assistant", r#""stop_reason": "end_turn""#, ""),
@@ -673,6 +741,21 @@ mod tests {
     }
 
     #[test]
+    fn turn_takes_an_interrupt_or_a_command_only_where_one_starts() {
+        let interrupt = r#""content": "It said [Request interrupted by user] again.""#;
+        let command = r#""content": "What does <command-name>/model</command-name> do?""#;
+        let quoted = r#""content": [{"type": "text", "text": "[Request interrupted by user] is what it said."}]"#;
+
+        for json in [
+            message("user", interrupt, ""),
+            message("user", command, ""),
+            message("assistant", quoted, ""),
+        ] {
+            assert_eq!(entry(&json).turn(), Some(Turn::UnderWay), "{json}");
+        }
+    }
+
+    #[test]
     fn turn_says_nothing_of_local_commands_and_events() {
         let others = [
             message(
@@ -718,6 +801,22 @@ mod tests {
 
         assert_eq!(arrival.ended_tasks(), ["b7fe"]);
         assert!(!arrival.scheduled);
+    }
+
+    #[test]
+    fn arrival_takes_a_queued_prompts_schedule_from_its_entry() {
+        let queued = r#""type": "queued_command", "prompt": "check the build""#;
+        let scheduled = attached(queued, r#", "turnOrigin": "scheduled""#);
+
+        assert!(entry(&scheduled).arrival().unwrap().scheduled);
+    }
+
+    #[test]
+    fn a_queued_prompt_comes_only_in_an_attachment() {
+        let json = r#"{"type": "progress", "attachment": {"type": "queued_command", "prompt": "Ship it."}}"#;
+
+        assert!(entry(json).prompt().is_none());
+        assert_eq!(entry(json).arrival(), None);
     }
 
     #[test]

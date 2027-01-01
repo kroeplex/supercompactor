@@ -26,13 +26,12 @@ pub enum Speaker {
 impl Speaker {
     /// Who a prompt is from, by the fields of its entry or, for one queued while a turn runs,
     /// of its attachment. `None` for text that the harness put there from nowhere.
-    ///
-    /// The kind is its origin's, or else its turn's, or else a queued command's mode, unless
-    /// that's `prompt`, which says nothing.
     pub fn of(prompt: &Object<'_>) -> Option<Self> {
         let holds = |key| prompt.get(key).is_some_and(Value::is_truthy);
         let origin = Object::of(prompt.get("origin")).unwrap_or_default();
 
+        // Its origin's kind, or else its turn's, or else a queued command's mode, unless
+        // that's `prompt`, which says nothing.
         let kind = origin
             .get("kind")
             .filter(|kind| kind.is_truthy())
@@ -50,6 +49,7 @@ impl Speaker {
 
                 Some(Self::Peer(sender.map(Cow::into_owned).unwrap_or_default()))
             }
+            Some("user") => Some(Self::User),
             Some(kind) if kind != "human" => Some(Self::Other(kind.to_owned())),
             _ if holds("isMeta") => None,
             _ => Some(Self::User),
@@ -58,9 +58,7 @@ impl Speaker {
 
     /// Whether it's a person or another session, rather than something that runs by itself.
     pub fn is_attending(&self) -> bool {
-        let label = self.to_string();
-
-        matches!(label.split(' ').next(), Some("user" | "peer"))
+        matches!(self, Self::User | Self::Peer(_))
     }
 }
 
@@ -133,6 +131,14 @@ mod tests {
     }
 
     #[test]
+    fn of_takes_the_kind_user_as_a_person_even_for_meta_text() {
+        assert_eq!(
+            speaker(r#"{"isMeta": true, "origin": {"kind": "user"}}"#),
+            Some(Speaker::User)
+        );
+    }
+
+    #[test]
     fn of_takes_a_compactions_summary_before_all_else() {
         let summary = r#"{"isCompactSummary": true, "isMeta": true, "turnOrigin": "peer"}"#;
 
@@ -144,7 +150,6 @@ mod tests {
     fn is_attending_takes_people_and_sessions() {
         assert!(Speaker::User.is_attending());
         assert!(Speaker::Peer("release".to_owned()).is_attending());
-        assert!(Speaker::Other("user".to_owned()).is_attending());
         assert!(!Speaker::Compacted.is_attending());
         assert!(!Speaker::Other("scheduled".to_owned()).is_attending());
         assert!(!Speaker::Other("peerless".to_owned()).is_attending());

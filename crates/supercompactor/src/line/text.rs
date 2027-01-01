@@ -123,6 +123,7 @@ impl<'a> Content<'a> {
             Self::Text(text) => text.clone(),
             Self::Blocks(blocks) => {
                 let texts: Vec<Cow<'_, str>> = blocks.iter().map(block_text).collect();
+
                 Cow::Owned(texts.join("\n"))
             }
         };

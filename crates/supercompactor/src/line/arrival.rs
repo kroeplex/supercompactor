@@ -37,6 +37,7 @@ impl Arrival {
         let (arguments, _) = rest.split_once("</command-args>")?;
 
         let command = format!("{} {}", text::trim(name), text::trim(arguments));
+
         Some(text::trim(&command).to_owned())
     }
 

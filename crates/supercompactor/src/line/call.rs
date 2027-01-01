@@ -87,6 +87,7 @@ impl<'a> ToolCall<'a> {
         let input = Object::of(self.input).unwrap_or_default();
         let text = |key: &str| {
             let text = input.get(key).and_then(Value::text);
+
             text.map(Cow::into_owned).unwrap_or_default()
         };
 
@@ -208,6 +209,16 @@ mod tests {
             Some(Action::Schedule {
                 prompt: "check the build".to_owned(),
                 detail: "*/4 * * * *".to_owned(),
+            })
+        );
+        assert_eq!(
+            action(
+                "CronCreate",
+                r#"{"cron": "*/4 * * * *", "prompt": "check", "description": "Watch the build"}"#
+            ),
+            Some(Action::Schedule {
+                prompt: "check".to_owned(),
+                detail: "Watch the build".to_owned(),
             })
         );
         assert_eq!(

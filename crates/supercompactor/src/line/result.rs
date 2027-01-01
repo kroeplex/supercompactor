@@ -2,10 +2,14 @@
 
 use std::borrow::Cow;
 
+use chrono::DateTime;
 use chrono::TimeDelta;
+use chrono::Utc;
 
 use crate::json::Object;
 use crate::json::Value;
+use crate::line::call::Action;
+use crate::line::call::Background;
 use crate::line::text;
 use crate::line::text::Content;
 
@@ -17,29 +21,32 @@ pub struct Scheduled {
     /// Whether it runs again and again, until it expires or is deleted, and not just once.
     pub recurring: bool,
 
-    /// How long after this result it expires, if it does. Its last run is the first one
-    /// after that.
-    pub expires_after: Option<TimeDelta>,
+    /// How long after its result it expires, if it does.
+    expires_after: Option<TimeDelta>,
 }
 
-/// What a tool result says was started. Any tool's output can hold such words, so each of
-/// these counts only as the result of a call with the action it names.
+impl Scheduled {
+    /// When it expires, if it does, by when its result was written. Its last run is the first
+    /// one after that.
+    pub fn expires(&self, written: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        written.checked_add_signed(self.expires_after?)
+    }
+}
+
+/// What a tool call's result says was started.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Started {
-    /// The ID of a task that goes on in the background, for
-    /// [`Action::Start`](crate::line::call::Action::Start).
+    /// The ID of a task that goes on in the background.
     pub task: Option<String>,
 
-    /// The ID of the subagent that a message resumed in the background, for
-    /// [`Background::Message`](crate::line::call::Background::Message).
+    /// The ID of the subagent that a message resumed in the background, unless it started a
+    /// task.
     pub resumed: Option<String>,
 
-    /// The ID of the subagent that ran, in the background or not, for
-    /// [`Background::Agent`](crate::line::call::Background::Agent).
+    /// The ID of the subagent that ran, in the background or not.
     pub agent: Option<String>,
 
-    /// The prompt that was scheduled, for
-    /// [`Action::Schedule`](crate::line::call::Action::Schedule).
+    /// The prompt that was scheduled.
     pub scheduled: Option<Scheduled>,
 }
 
@@ -69,35 +76,38 @@ fn agent_ids(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// What follows the words that say a command was moved to the background, which start with
+/// its task's ID.
+fn moved(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("Command ")?;
+
+    let after_timeout = rest
+        .strip_prefix("did not complete within its ")
+        .and_then(|rest| rest.split_once("s timeout and "))
+        .filter(|(seconds, _)| {
+            !seconds.is_empty() && seconds.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(|(_, rest)| rest);
+
+    after_timeout
+        .unwrap_or(rest)
+        .strip_prefix("was moved to the background (ID: ")
+}
+
+/// The ID of the subagent that a result says was launched in the background.
+fn launched_agent(text: &str) -> Option<&str> {
+    text.strip_prefix("Async agent launched")
+        .filter(|rest| !rest.starts_with(text::is_word))
+        .and_then(|rest| agent_ids(rest).next())
+}
+
 /// The ID of the background task that a result says was started.
 fn task(text: &str) -> Option<&str> {
-    let moved = || {
-        let rest = text.strip_prefix("Command ")?;
-
-        let after_timeout = rest
-            .strip_prefix("did not complete within its ")
-            .and_then(|rest| rest.split_once("s timeout and "))
-            .filter(|(seconds, _)| {
-                !seconds.is_empty() && seconds.bytes().all(|byte| byte.is_ascii_digit())
-            })
-            .map(|(_, rest)| rest);
-
-        after_timeout
-            .unwrap_or(rest)
-            .strip_prefix("was moved to the background (ID: ")
-    };
-
-    let agent = || {
-        text.strip_prefix("Async agent launched")
-            .filter(|rest| !rest.starts_with(text::is_word))
-            .and_then(|rest| agent_ids(rest).next())
-    };
-
     text.strip_prefix("Command running in background with ID: ")
         .or_else(|| text.strip_prefix("Command was manually backgrounded by user with ID: "))
-        .or_else(moved)
+        .or_else(|| moved(text))
         .and_then(text::leading_id)
-        .or_else(agent)
+        .or_else(|| launched_agent(text))
 }
 
 /// The ID of the subagent that a message's result says it resumed.
@@ -163,23 +173,38 @@ impl<'a> ToolResult<'a> {
         Content::of(self.content).flatten()
     }
 
-    /// What the result says was started.
-    pub fn started(&self) -> Started {
+    /// What the result says was started, if it's the result of a call that does `action`. Any
+    /// tool's output can hold the same words, such as a file that was read.
+    pub fn started(&self, action: &Action) -> Started {
         let text = self.text();
         let text = text::trim(&text);
+        let mut started = Started::default();
 
-        Started {
-            task: task(text).map(str::to_owned),
-            resumed: resumed(text).map(str::to_owned),
-            agent: agent_ids(text).last().map(str::to_owned),
-            scheduled: scheduled(text),
+        match action {
+            Action::Start { what, .. } => {
+                started.task = task(text).map(str::to_owned);
+
+                if *what == Background::Agent {
+                    started.agent = agent_ids(text).last().map(str::to_owned);
+                }
+
+                if *what == Background::Message && started.task.is_none() {
+                    started.resumed = resumed(text).map(str::to_owned);
+                }
+            }
+            Action::Schedule { .. } => started.scheduled = scheduled(text),
+            Action::UpdatePlan(_) | Action::WrapUp | Action::Unschedule(_) | Action::Stop(_) => {}
         }
+
+        started
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::line::plan::PlanUpdate;
 
     #[test]
     fn of_reads_a_result() {
@@ -189,16 +214,87 @@ mod tests {
         assert_eq!(result.call, "toolu_01");
         assert!(result.failed);
         assert_eq!(result.text(), "No such file");
-        assert_eq!(result.started(), Started::default());
+    }
+
+    /// What a result with this text, given as JSON, says was started by a call that does
+    /// `action`.
+    fn started(text: &str, action: &Action) -> Started {
+        let block = format!(r#"{{"content": "{text}"}}"#);
+
+        ToolResult::of(&Object::parse(block.as_bytes()).unwrap()).started(action)
+    }
+
+    /// The action of a call that starts `what`.
+    fn start(what: Background) -> Action {
+        Action::Start {
+            what,
+            detail: String::new(),
+        }
     }
 
     #[test]
     fn started_reads_the_text_without_white_space_around_it() {
-        let block =
-            br#"{"content": "\n Command running in background with ID: b7fe. Output: /srv/out"}"#;
-        let started = ToolResult::of(&Object::parse(block).unwrap()).started();
+        let text = r"\n Command running in background with ID: b7fe. Output: /srv/out";
 
-        assert_eq!(started.task.as_deref(), Some("b7fe"));
+        assert_eq!(
+            started(text, &start(Background::Command)).task.as_deref(),
+            Some("b7fe")
+        );
+    }
+
+    #[test]
+    fn started_gives_only_what_the_call_can_start() {
+        let schedule = Action::Schedule {
+            prompt: String::new(),
+            detail: String::new(),
+        };
+
+        // As a file can, this holds the words for everything but a launched task.
+        let text = r#"Scheduled one-shot task ff01. agentId: a1b2, \"resumedAgentId\": \"c3d4\""#;
+
+        let agent = Started {
+            agent: Some("a1b2".to_owned()),
+            ..Started::default()
+        };
+
+        let message = Started {
+            resumed: Some("c3d4".to_owned()),
+            ..Started::default()
+        };
+
+        assert_eq!(started(text, &start(Background::Agent)), agent);
+        assert_eq!(started(text, &start(Background::Message)), message);
+        assert_eq!(started(text, &schedule).scheduled.unwrap().id, "ff01");
+
+        for action in [
+            start(Background::Command),
+            Action::WrapUp,
+            Action::Stop("b7fe".to_owned()),
+            Action::Unschedule("ff01".to_owned()),
+            Action::UpdatePlan(PlanUpdate::default()),
+        ] {
+            assert_eq!(started(text, &action), Started::default(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn started_takes_a_launched_task_before_a_resumed_one() {
+        let text = r#"Async agent launched. agentId: a1b2, \"resumedAgentId\": \"c3d4\""#;
+        let started = started(text, &start(Background::Message));
+
+        assert_eq!(started.task.as_deref(), Some("a1b2"));
+        assert_eq!(started.resumed, None);
+    }
+
+    #[test]
+    fn started_names_a_subagent_by_its_last_id() {
+        // The subagent's report comes first, and can quote another's ID.
+        let text = r"It was agentId: a1b2 that failed.\nagentId: c3d4 (for a later message)";
+
+        assert_eq!(
+            started(text, &start(Background::Agent)).agent.as_deref(),
+            Some("c3d4")
+        );
     }
 
     #[test]
@@ -306,9 +402,30 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_never_expires_after_more_days_than_time_holds() {
-        let text = "Scheduled recurring job 0a1b. Auto-expires after 99999999999999999999 days";
+    fn expires_counts_from_the_result() {
+        let written = DateTime::from_timestamp(1_796_126_400, 0).unwrap();
+        let text = "Scheduled recurring job 0a1b. Auto-expires after 3 days";
 
-        assert_eq!(scheduled(text).unwrap().expires_after, None);
+        assert_eq!(
+            scheduled(text).unwrap().expires(written),
+            Some(written + TimeDelta::days(3))
+        );
+        assert_eq!(
+            scheduled("Scheduled recurring job 0a1b")
+                .unwrap()
+                .expires(written),
+            None
+        );
+    }
+
+    #[test]
+    fn expires_never_comes_after_more_days_than_time_holds() {
+        let written = DateTime::from_timestamp(1_796_126_400, 0).unwrap();
+
+        for days in ["99999999999", "99999999999999999999"] {
+            let text = format!("Scheduled recurring job 0a1b. Auto-expires after {days} days");
+
+            assert_eq!(scheduled(&text).unwrap().expires(written), None, "{days}");
+        }
     }
 }
