@@ -122,7 +122,7 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
     let printed = output::finish(cursor.unwrap_or_default().as_bytes());
 
     // What was due before needs neither the transcripts nor anything to be added.
-    for problem in recorder.deliver()? {
+    for problem in recorder.deliver(&|| false)? {
         report(subject, problem);
     }
 

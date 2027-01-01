@@ -185,12 +185,12 @@ impl<'a> Recorder<'a> {
 
     /// Tells of new stops whose mark is in the store, if nobody was told. That goes for those from
     /// earlier too, and for the subject's other sessions, so it's also for after `record` failed.
-    /// Gives what went wrong with that.
-    pub fn deliver(&mut self) -> Result<Vec<NoticeError>, RecordError> {
+    /// Gives what went wrong with that. Once `is_over` says so, it's left for the next time.
+    pub fn deliver(&mut self, is_over: &dyn Fn() -> bool) -> Result<Vec<NoticeError>, RecordError> {
         Ok(if self.notices.are_due() {
             let (log, holding) = self.read_log()?;
 
-            self.notices.deliver(&Marks::new(&log, &holding))
+            self.notices.deliver(&Marks::new(&log, &holding), is_over)
         } else {
             Vec::new()
         })

@@ -149,6 +149,9 @@ pub enum NoticeError {
 
     #[error("the {option} command took longer than {} s", LONGEST.as_secs())]
     TookTooLong { option: &'static str },
+
+    #[error("the {option} command was ended, as this program had to end")]
+    Ended { option: &'static str },
 }
 
 /// A command that's told of each new stop.
@@ -161,8 +164,8 @@ struct Listener {
 }
 
 impl Listener {
-    /// Runs the command with `told` on its stdin.
-    fn tell(&self, told: &Json) -> Result<(), NoticeError> {
+    /// Runs the command with `told` on its stdin. It's ended once `is_over` says so.
+    fn tell(&self, told: &Json, is_over: &dyn Fn() -> bool) -> Result<(), NoticeError> {
         let option = self.option;
         let deadline = Instant::now() + LONGEST;
 
@@ -170,7 +173,7 @@ impl Listener {
             self.command.command(),
             told.as_str().into(),
             Ends::Group,
-            || Instant::now() >= deadline,
+            || is_over() || Instant::now() >= deadline,
         );
 
         match finished {
@@ -183,6 +186,7 @@ impl Listener {
                     outcome: outcome.join(": ").trim_end_matches(": ").to_owned(),
                 })
             }
+            Ok(None) if is_over() => Err(NoticeError::Ended { option }),
             Ok(None) => Err(NoticeError::TookTooLong { option }),
             Err(error) => Err(NoticeError::Unrun {
                 option,
@@ -404,11 +408,9 @@ impl<'a> Notices<'a> {
                 path: None,
             };
 
-            if known.iter().any(|known| known.is_same(&due)) {
-                continue;
-            }
+            let is_kept = known.iter().any(|known| known.is_same(&due));
 
-            if let Err(problem) = self.keep(&due) {
+            if !is_kept && let Err(problem) = self.keep(&due) {
                 problems.push(problem);
                 self.unkept.push(due);
             }
@@ -426,7 +428,13 @@ impl<'a> Notices<'a> {
     }
 
     /// Tells each command of `mark`, if one of these notices is for it and of stops that this lists.
-    fn tell(&mut self, due: &[Due], mark: &Mark, is_held: bool) -> Vec<NoticeError> {
+    fn tell(
+        &mut self,
+        due: &[Due],
+        mark: &Mark,
+        is_held: bool,
+        is_over: &dyn Fn() -> bool,
+    ) -> Vec<NoticeError> {
         let mut problems = Vec::new();
 
         for listener in &self.listeners.0 {
@@ -435,8 +443,11 @@ impl<'a> Notices<'a> {
                 .filter(|due| due.option == listener.option && due.is_of(mark))
                 .collect();
 
-            let told = (!due.is_empty())
-                .then(|| listener.tell(&describe(self.subject, mark, is_held, listener.names)));
+            let told = (!due.is_empty() && !is_over()).then(|| {
+                let told = describe(self.subject, mark, is_held, listener.names);
+
+                listener.tell(&told, is_over)
+            });
 
             match told {
                 Some(Ok(())) => {
@@ -453,8 +464,8 @@ impl<'a> Notices<'a> {
 
     /// Tells the commands of each session's mark, which is the latest in `marks`, if that's due. The
     /// subject can have moved on to another session since. A notice that a command didn't take well
-    /// stays due for the next time.
-    pub fn deliver(&mut self, marks: &Marks<'_>) -> Vec<NoticeError> {
+    /// stays due for the next time, and so does what's left once `is_over` says to end.
+    pub fn deliver(&mut self, marks: &Marks<'_>, is_over: &dyn Fn() -> bool) -> Vec<NoticeError> {
         let mut problems = Vec::new();
 
         if !self.listeners.0.is_empty() {
@@ -469,7 +480,7 @@ impl<'a> Notices<'a> {
             {
                 let is_held = matches!(marks.judge(&mark.session), Verdict::Held { .. });
 
-                problems.extend(self.tell(&due, mark, is_held));
+                problems.extend(self.tell(&due, mark, is_held, is_over));
             }
         }
 
@@ -637,7 +648,7 @@ mod tests {
             let log = log_of(&session, stops);
 
             notices
-                .deliver(&Marks::new(&log, &Holding::NEVER))
+                .deliver(&Marks::new(&log, &Holding::NEVER), &|| false)
                 .into_iter()
                 .map(|problem| chain(&problem))
                 .collect()
@@ -753,7 +764,12 @@ mod tests {
 
         // The mark of the second isn't in the store yet.
         for (log, count) in logs.iter().zip(1..) {
-            assert_eq!(notices.deliver(&Marks::new(log, &Holding::NEVER)).len(), 0);
+            assert_eq!(
+                notices
+                    .deliver(&Marks::new(log, &Holding::NEVER), &|| false)
+                    .len(),
+                0
+            );
             assert_eq!(
                 (world.count("marks"), world.count_due()),
                 (count, 2 - count)
@@ -862,11 +878,34 @@ mod tests {
         let marks = Marks::new(&log, &Holding::NEVER);
 
         // It stays due for as long as there are `notices`.
-        assert_eq!(notices.deliver(&marks).len(), 1);
+        assert_eq!(notices.deliver(&marks, &|| false).len(), 1);
         assert!(notices.are_due());
-        assert_eq!(notices.deliver(&marks).len(), 0);
+        assert_eq!(notices.deliver(&marks, &|| false).len(), 0);
         assert!(!notices.are_due());
         assert_eq!(world.count("marks"), 1);
+    }
+
+    #[test]
+    fn deliver_ends_a_command_with_this_program() {
+        let world = World::new();
+        let slow = Listeners::new(Some(script("sleep 60")), Some(world.keep("flags")));
+        world.prepare(&slow, &["m1"]);
+
+        let (subject, session) = (alpha(), text("local_1"));
+        let mut notices = Notices::new(&world.store, &slow, &subject, &session);
+        let log = log_of(&session, &["m1"]);
+        let started = Instant::now();
+        let is_over = || started.elapsed() > Duration::from_millis(500);
+        let problems = notices.deliver(&Marks::new(&log, &Holding::NEVER), &is_over);
+
+        assert!(
+            matches!(problems[..], [NoticeError::Ended { .. }]),
+            "{problems:?}"
+        );
+        assert!(started.elapsed() < LONGEST);
+
+        // Nobody else is told then, and both are still due.
+        assert_eq!((world.count("flags"), world.count_due()), (0, 2));
     }
 
     #[test]
