@@ -183,12 +183,19 @@ impl Harness {
         self.write(&format!("{PROJECT}/{id}.jsonl"), record::lines(entries));
     }
 
+    /// The path where `profile` of the desktop app keeps the session `id`'s record for `account`.
+    pub fn session_path(&self, profile: &str, account: &str, id: &str) -> PathBuf {
+        let directory = format!("{PROFILES}/{profile}/claude-code-sessions/{account}");
+
+        self.path(&format!("{directory}/organization/{id}.json"))
+    }
+
     /// Writes `text` where `profile` of the desktop app keeps the session `id`'s record for
     /// `account`.
     pub fn write_session_text(&self, profile: &str, account: &str, id: &str, text: &str) {
-        let directory = format!("{PROFILES}/{profile}/claude-code-sessions/{account}");
+        let path = self.session_path(profile, account, id);
 
-        self.write(&format!("{directory}/organization/{id}.json"), text);
+        self.write(path.to_str().expect("a scratch path is UTF-8"), text);
     }
 
     /// Writes `record`, a session's record, as `profile` of the desktop app keeps it for

@@ -48,7 +48,7 @@ _cargo_fmt() {
 
 _cargo_clippy() {
   base::show_banner 'Running cargo clippy ...'
-  cargo clippy --workspace --all-targets -- --deny warnings
+  cargo clippy --workspace --all-targets --all-features -- --deny warnings
 }
 
 _cargo_test() {
