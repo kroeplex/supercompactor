@@ -11,6 +11,19 @@
 
 ### Deployment notes
 
+#### Look for the rest of a private key in each store
+
+A private key that was shown with line numbers, or with a file's name before each
+line, was only blanked up to its first line. Reading such a store with this version doesn't hide the rest, since the
+header that tells it's a key is gone. For each store, run:
+
+```bash
+git -C STORE log --all -p | grep -E 'redacted private_key\](→|/|\.[0-9a-z]|\\+[tu/])'
+```
+
+If it finds a key, replace that key wherever it's used. A header that was only
+mentioned can also match.
+
 #### Upgrade every reader of a store before its writers
 
 A session's mark is now a `contaminated` record, which a version from before
