@@ -158,12 +158,12 @@ fn transcript_fails_when_it_may_be_elsewhere() {
 }
 
 /// A session has a record in each account, or profile of the app, that it was used in. The
-/// latest one counts, and one that can't be read doesn't.
+/// latest one counts.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn transcript_goes_by_the_latest_record() {
     Harness::test(|harness| {
-        for name in ["t1", "t2", "t3"] {
+        for name in ["t1", "t2"] {
             harness.write_transcript(name, &[]);
         }
 
@@ -174,15 +174,6 @@ fn transcript_goes_by_the_latest_record() {
                 "sessionId": "local_1",
                 "cliSessionId": "t1",
                 "lastActivityAt": 1_000,
-            }),
-        );
-        harness.write_session(
-            "Claude",
-            "broken",
-            &serde_json::json!({
-                "sessionId": "local_1",
-                "cliSessionId": "../t3",
-                "lastActivityAt": 9_000,
             }),
         );
 
@@ -201,6 +192,35 @@ fn transcript_goes_by_the_latest_record() {
 
         assert_eq!(transcripts(harness, &[]), ["t2"]);
     });
+}
+
+/// A record that can't be read could be the latest one, and name a transcript that no other
+/// does.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn transcript_fails_on_a_record_it_cant_read() {
+    let with_path = serde_json::json!({"sessionId": "local_1", "cliSessionId": "../t2"});
+    let with_number = serde_json::json!({"sessionId": "local_1", "cliSessionId": 7});
+
+    for broken in [
+        "",
+        "{",
+        "[]",
+        &with_path.to_string(),
+        &with_number.to_string(),
+    ] {
+        Harness::test(|harness| {
+            Session::with_transcript(harness, "local_1", "t1", &[]);
+            harness.write_session_text("Claude", "broken", "local_1", broken);
+
+            for command in ["transcript", "turns", "stops"] {
+                let finished = harness.run(&["claude-code", command, "local_1"]);
+
+                assert_eq!(finished.code, 1, "{command}, {broken:?}");
+                assert_eq!(finished.text(), "", "{command}, {broken:?}");
+            }
+        });
+    }
 }
 
 /// Where sessions' records and transcripts are can be options, or for transcripts Claude Code's
@@ -751,8 +771,8 @@ fn turns_reads_a_replayed_message_once() {
 }
 
 /// A time range keeps each message by its own time, from every transcript, as they aren't
-/// always in order. Its start is part of it, and its end isn't. A message without a time may
-/// be from then, so it's kept.
+/// always in order. Its start is part of it, and its end isn't. A message without a time goes
+/// by the one before it in its transcript.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn turns_keeps_a_time_range() {
@@ -772,9 +792,10 @@ fn turns_keeps_a_time_range() {
             "t2",
             &[
                 session::prompt("p3", "12:00", "Early"),
-                record::with(session::prompt("p4", "12:15", "No offset"), &no_offset),
-                record::with(session::prompt("p5", "12:00", "No time"), &no_time),
-                session::prompt("p6", "12:20", "End"),
+                record::with(session::prompt("p4", "12:15", "Early too"), &no_time),
+                record::with(session::prompt("p5", "12:15", "No offset"), &no_offset),
+                record::with(session::prompt("p6", "12:00", "No time"), &no_time),
+                session::prompt("p7", "12:20", "End"),
             ],
         );
         let arguments = [
@@ -792,7 +813,7 @@ fn turns_keeps_a_time_range() {
                 "--- transcript t2 ---",
                 "[2026-12-01T12:15:00] user: No offset",
                 "user: No time",
-                "next: --after p5",
+                "next: --after p6",
             ]
         );
 
@@ -917,4 +938,42 @@ fn turns_prints_nothing_of_a_held_session() {
         );
         assert!(is_held(&[]));
     });
+}
+
+/// After a clear, nothing of a stop without a time is printed either, even if its text or its
+/// prompt is a message of its own.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_prints_nothing_of_a_cleared_stop_without_a_time() {
+    for time in [serde_json::Value::Null, "".into(), "soon".into()] {
+        Harness::test(|harness| {
+            let no_time = serde_json::json!({ "timestamp": time });
+            let later = serde_json::json!({"timestamp": "2100-01-01T00:00:00Z"});
+            let secret = serde_json::json!([{"type": "text", "text": "Secret plans"}]);
+            let entries = [
+                session::prompt("p1", "12:00", "Hello"),
+                record::with(session::prompt("p2", "12:01", "Secret plans"), &no_time),
+                record::with(session::reply_blocks("a1", "12:02", &secret), &no_time),
+                record::with(session::stopped("r1", "12:02"), &no_time),
+            ];
+            let next = record::with(session::prompt("p3", "12:03", "Go on"), &later);
+            harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+            let store = Store::new(harness);
+            let session = Session::with_transcript(harness, "local_1", "t1", &entries);
+            store.scan(session.id(), &[]).assert_code(0);
+            store.decide("clear", &[]).assert_code(0);
+            session.write(&[&entries[..], &[next]].concat());
+
+            assert_eq!(
+                turns(harness, &["--store", store.name(), "--subject", "alpha"]),
+                [
+                    "--- transcript t1 ---",
+                    "[2100-01-01T00:00:00Z] user: Go on",
+                    "next: --after p3",
+                ],
+                "{time}"
+            );
+        });
+    }
 }

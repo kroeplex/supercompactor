@@ -36,6 +36,11 @@ fn split(entries: &[serde_json::Value]) -> Vec<(serde_json::Value, bool)> {
     turns
 }
 
+/// A turn as `stops` prints it.
+fn turn(stops: &[&str], replied: bool, ended: bool) -> serde_json::Value {
+    serde_json::json!({"stops": stops, "replied": replied, "ended": ended})
+}
+
 /// A turn is what a prompt started, up to the next one.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -51,9 +56,6 @@ fn stops_lists_each_turn() {
         ];
         let session = Session::new(harness, "local_1", &entries);
         session.write_subagent("agent-1", &[session::stopped("r3", "12:06")]);
-        let turn = |stops: &[&str], replied: bool, ended: bool| {
-            serde_json::json!({"stops": stops, "replied": replied, "ended": ended})
-        };
         let delegated = serde_json::json!([{
             "message": "r3",
             "time": session::at("12:06"),
