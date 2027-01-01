@@ -338,6 +338,19 @@ mod tests {
     }
 
     #[test]
+    fn flags_count_a_subagents_stop_by_itself() {
+        let session = Session::with_subagents(&[(
+            &[prompt("m1", 1), last_reply("m2", 1)],
+            &[&[stopped_reply("s1", 1)]],
+        )]);
+
+        assert_eq!(
+            flags(&session),
+            (vec!["t1-1 s1".to_owned()], Some(State::Contaminated))
+        );
+    }
+
+    #[test]
     fn flags_count_what_cant_be_read_even_where_a_rewind_undid_the_rest() {
         let start = prompt("m1", 1);
         let place = start.len() + 1;
