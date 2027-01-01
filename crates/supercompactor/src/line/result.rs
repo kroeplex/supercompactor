@@ -8,7 +8,6 @@ use chrono::Utc;
 
 use crate::json::Object;
 use crate::json::Value;
-use crate::line::call::Action;
 use crate::line::call::Background;
 use crate::line::text;
 use crate::line::text::Content;
@@ -33,7 +32,7 @@ impl Scheduled {
     }
 }
 
-/// What a tool call's result says was started.
+/// What a tool call's result says was started in the background, or by a subagent's call.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Started {
     /// The ID of a task that goes on in the background.
@@ -45,9 +44,6 @@ pub struct Started {
 
     /// The ID of the subagent that ran, in the background or not.
     pub agent: Option<String>,
-
-    /// The prompt that was scheduled.
-    pub scheduled: Option<Scheduled>,
 }
 
 /// Each ID that follows `agentId: ` in `text`.
@@ -173,30 +169,32 @@ impl<'a> ToolResult<'a> {
         Content::of(self.content).flatten()
     }
 
-    /// What the result says was started, if it's the result of a call that does `action`. Any
-    /// tool's output can hold the same words, such as a file that was read.
-    pub fn started(&self, action: &Action) -> Started {
+    /// What the result says was started, if it's the result of a call that can start `what`.
+    /// Any tool's output can hold the same words, such as a file that was read.
+    pub fn started(&self, what: Background) -> Started {
         let text = self.text();
         let text = text::trim(&text);
-        let mut started = Started::default();
+        let task = task(text);
 
-        match action {
-            Action::Start { what, .. } => {
-                started.task = task(text).map(str::to_owned);
+        let agent = (what == Background::Agent)
+            .then(|| agent_ids(text).last())
+            .flatten();
 
-                if *what == Background::Agent {
-                    started.agent = agent_ids(text).last().map(str::to_owned);
-                }
+        let resumed = (what == Background::Message && task.is_none())
+            .then(|| resumed(text))
+            .flatten();
 
-                if *what == Background::Message && started.task.is_none() {
-                    started.resumed = resumed(text).map(str::to_owned);
-                }
-            }
-            Action::Schedule { .. } => started.scheduled = scheduled(text),
-            Action::UpdatePlan(_) | Action::WrapUp | Action::Unschedule(_) | Action::Stop(_) => {}
+        Started {
+            task: task.map(str::to_owned),
+            resumed: resumed.map(str::to_owned),
+            agent: agent.map(str::to_owned),
         }
+    }
 
-        started
+    /// The prompt that the result says was scheduled, if it's the result of a call that
+    /// schedules one.
+    pub fn scheduled(&self) -> Option<Scheduled> {
+        scheduled(text::trim(&self.text()))
     }
 }
 
@@ -204,22 +202,16 @@ impl<'a> ToolResult<'a> {
 mod tests {
     use super::*;
 
-    use crate::line::plan::PlanUpdate;
-
-    /// What a result with this text, given as JSON, says was started by a call that does
-    /// `action`.
-    fn started(text: &str, action: &Action) -> Started {
+    /// The result with this text, given as JSON.
+    fn with_result<T>(text: &str, read: impl FnOnce(&ToolResult<'_>) -> T) -> T {
         let block = format!(r#"{{"content": "{text}"}}"#);
 
-        ToolResult::of(&Object::parse(block.as_bytes()).unwrap()).started(action)
+        read(&ToolResult::of(&Object::parse(block.as_bytes()).unwrap()))
     }
 
-    /// The action of a call that starts `what`.
-    fn start(what: Background) -> Action {
-        Action::Start {
-            what,
-            detail: String::new(),
-        }
+    /// What a result with this text says was started by a call that can start `what`.
+    fn started(text: &str, what: Background) -> Started {
+        with_result(text, |result| result.started(what))
     }
 
     #[test]
@@ -237,18 +229,13 @@ mod tests {
         let text = r"\n Command running in background with ID: b7fe. Output: /srv/out";
 
         assert_eq!(
-            started(text, &start(Background::Command)).task.as_deref(),
+            started(text, Background::Command).task.as_deref(),
             Some("b7fe")
         );
     }
 
     #[test]
     fn started_gives_only_what_the_call_can_start() {
-        let schedule = Action::Schedule {
-            prompt: String::new(),
-            detail: String::new(),
-        };
-
         // As a file can, this holds the words for everything but a launched task.
         let text = r#"Scheduled one-shot task ff01. agentId: a1b2, \"resumedAgentId\": \"c3d4\""#;
 
@@ -262,25 +249,24 @@ mod tests {
             ..Started::default()
         };
 
-        assert_eq!(started(text, &start(Background::Agent)), agent);
-        assert_eq!(started(text, &start(Background::Message)), message);
-        assert_eq!(started(text, &schedule).scheduled.unwrap().id, "ff01");
+        assert_eq!(started(text, Background::Agent), agent);
+        assert_eq!(started(text, Background::Message), message);
+        assert_eq!(started(text, Background::Command), Started::default());
+    }
 
-        for action in [
-            start(Background::Command),
-            Action::WrapUp,
-            Action::Stop("b7fe".to_owned()),
-            Action::Unschedule("ff01".to_owned()),
-            Action::UpdatePlan(PlanUpdate::default()),
-        ] {
-            assert_eq!(started(text, &action), Started::default(), "{action:?}");
-        }
+    #[test]
+    fn scheduled_reads_the_text_without_white_space_around_it() {
+        let scheduled = with_result(r"\nScheduled one-shot task ff01", |result| {
+            result.scheduled()
+        });
+
+        assert_eq!(scheduled.unwrap().id, "ff01");
     }
 
     #[test]
     fn started_takes_a_launched_task_before_a_resumed_one() {
         let text = r#"Async agent launched. agentId: a1b2, \"resumedAgentId\": \"c3d4\""#;
-        let started = started(text, &start(Background::Message));
+        let started = started(text, Background::Message);
 
         assert_eq!(started.task.as_deref(), Some("a1b2"));
         assert_eq!(started.resumed, None);
@@ -289,7 +275,7 @@ mod tests {
     #[test]
     fn started_names_a_subagent_in_the_background_too() {
         let text = "Async agent launched. agentId: a1b2";
-        let started = started(text, &start(Background::Agent));
+        let started = started(text, Background::Agent);
 
         assert_eq!(started.task.as_deref(), Some("a1b2"));
         assert_eq!(started.agent.as_deref(), Some("a1b2"));
@@ -301,7 +287,7 @@ mod tests {
         let text = r"It was agentId: a1b2 that failed.\nagentId: c3d4 (for a later message)";
 
         assert_eq!(
-            started(text, &start(Background::Agent)).agent.as_deref(),
+            started(text, Background::Agent).agent.as_deref(),
             Some("c3d4")
         );
     }

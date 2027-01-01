@@ -188,6 +188,11 @@ impl<'a> Entry<'a> {
         self.fields.get("uuid")?.text()
     }
 
+    /// Whether it's of the session's own thread, and not of a subagent's.
+    pub fn is_main(&self) -> bool {
+        self.is_main
+    }
+
     /// When it was written, as the transcript says it.
     pub fn timestamp(&self) -> Option<Cow<'a, str>> {
         self.fields.get("timestamp")?.text()
@@ -404,6 +409,17 @@ impl<R: BufRead> Lines<R> {
 
         Ok(has_line.then(|| (self.start, Line::read(&self.line))))
     }
+
+    /// Where the whole lines that were read end, which is where the next read has to start.
+    pub fn end(&self) -> u64 {
+        let length = if self.line.ends_with(b"\n") {
+            self.line.len()
+        } else {
+            0
+        };
+
+        self.start + length as u64
+    }
 }
 
 #[cfg(test)]
@@ -518,6 +534,32 @@ mod tests {
             assert!(lines.read().unwrap().is_none());
             assert!(lines.read().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn lines_end_after_the_last_whole_one() {
+        let ends = |text: &str| {
+            let mut lines = Lines::new(text.as_bytes(), 100);
+            let mut ends = vec![lines.end()];
+
+            while lines.read().unwrap().is_some() {
+                ends.push(lines.end());
+            }
+
+            ends.push(lines.end());
+            ends
+        };
+
+        assert_eq!(ends("{}\n{}\r\n"), [100, 103, 107, 107]);
+        assert_eq!(ends("{}\n{}"), [100, 103, 103, 103]);
+        assert_eq!(ends(""), [100, 100]);
+    }
+
+    #[test]
+    fn is_main_leaves_out_subagents() {
+        assert!(entry("{}").is_main());
+        assert!(entry(r#"{"isSidechain": false}"#).is_main());
+        assert!(!entry(r#"{"isSidechain": true}"#).is_main());
     }
 
     #[test]
