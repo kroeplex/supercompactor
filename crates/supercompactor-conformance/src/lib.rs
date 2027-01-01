@@ -8,3 +8,4 @@ pub mod harness;
 pub mod record;
 pub mod store;
 pub mod secrets;
+pub mod session;
