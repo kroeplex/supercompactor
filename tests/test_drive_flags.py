@@ -8,7 +8,10 @@ from pathlib import Path
 from supercompactor import _flagging
 from supercompactor import _record
 from supercompactor import claude_code
+from tests._claude_code import prompt
 from tests._claude_code import refusal
+from tests._claude_code import reply
+from tests._claude_code import unreadable
 from tests._claude_code import write_session
 from tests._claude_code import write_transcript
 from tests._drive import TURNS
@@ -287,9 +290,9 @@ async def test_Driver__wake__reads_a_rewound_session_from_its_clear(
     )
     fixture.reply({'output': {'records': [make_model_record(at(6, 1))]}})
     await fixture.driver.wake(fixture.state)
-    (prompt,) = fixture.read_prompts()
-    assert 'Step 6' in prompt
-    assert 'Step 1' not in prompt
+    (sent,) = fixture.read_prompts()
+    assert 'Step 6' in sent
+    assert 'Step 1' not in sent
 
 
 @pytest.mark.usefixtures('enforced')
@@ -316,3 +319,106 @@ async def test_Driver__wake__makes_no_call_on_a_stop_written_as_it_reads(
     monkeypatch.setattr(claude_code, 'read_flags', read_flags_then_stop)
     await fixture.driver.wake(fixture.state)
     assert not fixture.read_prompts()
+
+
+STOPPED_TEXT = reply('a4', {'type': 'text', 'text': 'Stopped words'})
+
+
+@pytest.mark.parametrize(
+    'stop',
+    [
+        pytest.param([refusal('r4')], id='reply'),
+        pytest.param([STOPPED_TEXT, refusal('r4')], id='text-before-reply'),
+        pytest.param(
+            [
+                STOPPED_TEXT,
+                {'type': 'system', 'subtype': 'model_refusal_fallback', 'uuid': 'r4'},
+            ],
+            id='text-before-rerun',
+        ),
+        pytest.param([prompt('u4', 'Stopped words'), refusal('r4')], id='prompt'),
+    ],
+)
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__sends_nothing_of_a_cleared_stop_without_a_time(
+    tmp_path: Path, stop: list[dict[str, object]]
+) -> None:
+    """Nor of one that the driver reads for the first time after the clear."""
+    untimed = [
+        {key: value for key, value in entry.items() if key != 'timestamp'}
+        for entry in stop
+    ]
+    fixture = await make_fixture(tmp_path, [*TURNS, *untimed, *make_turn(5)])
+    await fixture.driver.wake(fixture.state)
+    (flag,) = await _read_flagged(fixture)
+    await fixture.store.append(
+        [make_clear(flag, datetime(2026, 12, 1, 12, 5, 30, tzinfo=UTC))]
+    )
+    (fixture.state / 'cursor').unlink()
+    write_transcript(tmp_path / 'projects', 'b', [*TURNS, *untimed, *make_turn(6)])
+    fixture.reply({'output': {'records': [make_model_record(at(6, 1))]}})
+    await fixture.driver.wake(fixture.state)
+    (sent,) = fixture.read_prompts()
+    assert 'Step 6' in sent
+    assert 'Stopped words' not in sent and 'API Error' not in sent
+
+
+def _write_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """This machine's setting, from after every stop in these tests."""
+    monkeypatch.delenv(_flagging.ENFORCE_VARIABLE, raising=False)
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    path = _flagging.find_enforce_file()
+    path.parent.mkdir(parents=True)
+    path.write_text('2026-12-01T13:00:00Z')
+    return path
+
+
+async def test_Driver__wake__loses_no_turns_to_a_setting_that_cant_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flag is from before the switch-on, so it holds nothing once the setting
+    can be read."""
+    path = _write_setting(tmp_path, monkeypatch)
+    setting = path.read_text()
+    fixture = await make_fixture(tmp_path, FLAGGED)
+    with unreadable(path.parent), pytest.raises(PermissionError):
+        await fixture.driver.wake(fixture.state)
+    path.write_text('2026-12-01T25:00')
+    with pytest.raises(ValueError, match='not a time'):
+        await fixture.driver.wake(fixture.state)
+    assert _list_flags(await fixture.store.records('alpha')) == [
+        ('contaminated', ['r4'])
+    ]
+    assert not fixture.read_prompts()
+    assert fixture.read_cursor() == 'a1'
+    path.write_text(setting)
+    fixture.reply({'output': {'records': [make_model_record(at(5, 1))]}})
+    await fixture.driver.wake(fixture.state)
+    (sent,) = fixture.read_prompts()
+    assert 'Step 2' in sent
+    assert fixture.read_cursor() == 'a5'
+
+
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__needs_no_setting_for_what_the_records_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = await make_fixture(tmp_path, FLAGGED)
+    await fixture.driver.wake(fixture.state)
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, 'soon')
+    write_transcript(tmp_path / 'projects', 'b', [*FLAGGED, *make_turn(6)])
+    await fixture.driver.wake(fixture.state)
+    assert not fixture.read_prompts()
+    assert fixture.read_cursor() == 'a6'
+
+
+async def test_Driver__wake__needs_no_setting_without_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_setting(tmp_path, monkeypatch)
+    fixture = await make_fixture(tmp_path, TURNS)
+    fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
+    with unreadable(path.parent):
+        await fixture.driver.wake(fixture.state)
+    assert len(fixture.read_prompts()) == 1
+    assert fixture.read_cursor() == 'a3'

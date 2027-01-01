@@ -29,7 +29,7 @@ to 1.0:
 - **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
   go into a file of their own in the suite, which the job that runs it against the
   Python leaves out.
-- **What the rest shares:** the record's types, and whether a session is held.
+- **What the rest shares:** whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
 - **Writing:** `init`, `append`, and scanning, clearing and holding marks.
@@ -59,3 +59,4 @@ to 1.0:
   `snapshot`, and the marks that hold a session.
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
+- It reads and writes a store's records, and says what's wrong with one that isn't valid.

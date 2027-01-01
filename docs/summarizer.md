@@ -259,7 +259,9 @@ botwatch does. When it exits, do a wake, then run it again with `--ack SEQ`, the
 either reached its quiet timeout, so just wait again, or, exiting 143, was
 replaced by a newer run on the same state file, so don't start another. Exiting
 75, it names the transcript your subject has moved to: do a wake, which re-arms
-on it, then wait again with the `--ack` you last used.
+on it, then wait again with the `--ack` you last used. Exiting 1, it failed, and
+says why on stderr, such as a session's record that can't be read: waiting again
+would only fail again, so just end your turn.
 
 With `--skip`, `wait` sleeps through the subject's routine turns: when every
 reply since your cursor matches `SKIP` and no human or peer has prompted the

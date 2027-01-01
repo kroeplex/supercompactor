@@ -8,6 +8,7 @@ from supercompactor import StoreError
 from supercompactor import _flagging
 from supercompactor import _record
 from supercompactor import claude_code
+from tests._claude_code import unreadable
 from tests._claude_code import write_session
 
 SWITCH_ON = datetime(2026, 12, 1, 12, 30, tzinfo=UTC)
@@ -87,6 +88,17 @@ def test_record_stopped_call__keeps_the_stops_it_lists() -> None:
         'contaminated',
         ['r1', 'w1', 'w2'],
     )
+
+
+@pytest.mark.parametrize('time', ['', ' ', 'soon'])
+def test_update__a_stop_without_a_time(time: str) -> None:
+    """It could be from after the switch-on, so it holds its session, and it's
+    marked only once."""
+    flags = claude_code.Flags((claude_code.Refusal('r1', time, 'a'),), 'contaminated')
+    flag = _flagging.update('alpha', 'local_1', flags, [], 'team')
+    assert flag is not None
+    assert _flagging.is_held([flag], datetime(2030, 1, 1, tzinfo=UTC))
+    assert _flagging.update('alpha', 'local_1', flags, [flag], 'team') is None
 
 
 @pytest.mark.parametrize(
@@ -170,6 +182,37 @@ def test_find_enforce_from(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     assert _flagging.find_enforce_from() == _flagging.UNREADABLE_SWITCH_ON
 
 
+@pytest.mark.parametrize('name', ['config', 'config/supercompactor'])
+def test_find_enforce_from__in_a_directory_that_cant_be_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    """It could be set there, so every flag holds."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    (tmp_path / 'config' / 'supercompactor').mkdir(parents=True)
+    assert _flagging.find_enforce_from() is None
+    with unreadable(tmp_path / name):
+        assert _flagging.find_enforce_from() == _flagging.UNREADABLE_SWITCH_ON
+        assert _flagging.record_switch_on('alpha', [], 'team') is None
+
+
+@pytest.mark.parametrize(
+    'name',
+    ['config', 'config/supercompactor', 'config/supercompactor/enforce-flags-from'],
+)
+def test_find_enforce_from__through_a_link_to_nowhere(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    """It could be on a disk that isn't there just now."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    link = tmp_path / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(tmp_path / 'unmounted')
+    assert _flagging.find_enforce_from() == _flagging.UNREADABLE_SWITCH_ON
+    (tmp_path / 'unmounted').mkdir()
+    if name != 'config/supercompactor/enforce-flags-from':
+        assert _flagging.find_enforce_from() is None
+
+
 def _switch_on(enforce_from: object) -> dict[str, object]:
     return {
         'time': '2026-12-01T12:31:00Z',
@@ -192,8 +235,8 @@ def test_find_enforce_from__from_the_store(monkeypatch: pytest.MonkeyPatch) -> N
     assert _flagging.find_enforce_from([recorded]) == datetime(
         2026, 12, 1, 12, tzinfo=UTC
     )
-    unreadable = _switch_on('soon')
-    assert _flagging.find_enforce_from([recorded, unreadable]) == (
+    broken = _switch_on('soon')
+    assert _flagging.find_enforce_from([recorded, broken]) == (
         _flagging.UNREADABLE_SWITCH_ON
     )
 
@@ -295,8 +338,8 @@ def test_an_unreadable_flag__holds_from_its_first_stop(
     )
     readable = _at_time(_flag('contaminated', _refused('r0', 30)), 31)
     (later,) = _store(_at_time(_flag('contaminated', _refused('r1', 10)), 40))
-    unreadable = {**later, 'state': 'quarantined', 'evidence': changed}
-    for raw in ([unreadable], [*_store(readable), unreadable]):
+    broken = {**later, 'state': 'quarantined', 'evidence': changed}
+    for raw in ([broken], [*_store(readable), broken]):
         history = _flagging.read_history(raw, 'local_1')
         assert _flagging.find_holds(history, SWITCH_ON) == [_hold(start)]
 
@@ -532,14 +575,11 @@ def test_leave_out_held(tmp_path: Path) -> None:
 
 
 def test_leave_out_held__transcripts_that_cant_be_found(tmp_path: Path) -> None:
-    """The session's record names them, whatever became of their files."""
-    write_session(
-        tmp_path,
-        'account',
-        sessionId='local_1',
-        cliSessionId='current',
-        priorCliSessionIds=['earlier'],
-    )
+    """Each of the session's records that can be read names some, whatever became of
+    their files."""
+    write_session(tmp_path, 'old', sessionId='local_1', cliSessionId='earlier')
+    write_session(tmp_path, 'new', sessionId='local_1', cliSessionId='current')
+    write_session(tmp_path, 'broken', sessionId='local_1').write_text('{')
     raw = [
         json.loads(_at_time(_flag('contaminated', _refused('r1', 40)), 41).to_json()),
         _summary('2026-12-01T12:55:00Z', 'earlier'),

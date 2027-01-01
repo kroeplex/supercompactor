@@ -123,7 +123,7 @@ class Evidence(pydantic.BaseModel):
     """The reply's message ID."""
 
     time: _Text
-    """Its timestamp, as the transcript holds it."""
+    """Its timestamp, as the transcript holds it, or ``unknown`` if it has none."""
 
     transcript: _Text
     """The ID of the transcript holding it."""

@@ -96,14 +96,29 @@ def _pick_latest(paths: Sequence[Path]) -> Path:
     return max(paths, key=lambda path: path.stat().st_mtime)
 
 
-def _read_record(path: Path) -> SessionRecord | None:
-    """A session record, or None if it can't be read as one."""
+def _read_record(path: Path) -> SessionRecord:
+    """A session record.
+
+    Raises:
+        OSError: It can't be read, or isn't one.
+    """
+    text = path.read_text(encoding='utf-8', errors='replace')
     try:
-        text = path.read_text(encoding='utf-8', errors='replace')
         record = SessionRecord.model_validate(_turns.parse_line(text))
-    except OSError, pydantic.ValidationError:
-        record = None
+    except pydantic.ValidationError:
+        # Its message would quote the record.
+        raise OSError(f'{path} isn\'t a session record') from None
     return record
+
+
+def _list_records(session_id: str, sessions_dir: Path | None) -> list[Path]:
+    """The records with a session's ID, readable or not, in ``sessions_dir`` or else
+    in any profile that :func:`find_sessions_pattern` covers."""
+    where = sessions_dir or find_sessions_pattern()
+    root, pattern = (
+        (where, '.') if sessions_dir else (where.parents[1], '/'.join(where.parts[-2:]))
+    )
+    return sorted(root.glob(f'{pattern}/*/*/{check_id(session_id)}.json'))
 
 
 def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRecord:
@@ -112,20 +127,30 @@ def find_session(session_id: str, sessions_dir: Path | None = None) -> SessionRe
     several.
 
     Raises:
-        LookupError: No readable record has that ID.
+        LookupError: No record has that ID.
+        OSError: One that does can't be read, and could be the current one.
     """
-    where = sessions_dir or find_sessions_pattern()
-    root, pattern = (
-        (where, '.') if sessions_dir else (where.parents[1], '/'.join(where.parts[-2:]))
-    )
-    paths = sorted(root.glob(f'{pattern}/*/*/{check_id(session_id)}.json'))
-    records = [record for record in map(_read_record, paths) if record is not None]
+    records = [_read_record(path) for path in _list_records(session_id, sessions_dir)]
     if not records:
         raise LookupError(
-            f'no readable session record for {session_id} in {where}'
-            f' ({len(paths)} found)',
+            f'no session record for {session_id} in'
+            f' {sessions_dir or find_sessions_pattern()}'
         )
     return max(records, key=lambda record: record.last_activity_at or 0)
+
+
+def list_known_transcripts(
+    session_id: str, sessions_dir: Path | None = None
+) -> list[str]:
+    """The IDs of a session's transcripts, as every record of it that can be read
+    names them, whether or not they can be found."""
+    transcripts: list[str] = []
+    for path in _list_records(session_id, sessions_dir):
+        with contextlib.suppress(OSError):
+            record = _read_record(path)
+            transcripts += record.prior_cli_session_ids or ()
+            transcripts += [record.cli_session_id] if record.cli_session_id else []
+    return transcripts
 
 
 def _check_link(path: str | Path) -> None:

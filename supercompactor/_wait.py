@@ -125,13 +125,17 @@ def _read_session_id(options: Options) -> str:
 
 
 def _find_transcript(options: Options) -> Path | None:
-    """The subject's current transcript; None if it can't be found."""
+    """The subject's current transcript; None if it can't be found.
+
+    Raises:
+        OSError: It could be in what can't be read, so a wait might never wake.
+    """
     try:
         session = claude_code.find_session(
             _read_session_id(options), options.sessions_dir
         )
         transcript = claude_code.find_current_transcript(session, options.projects_dir)
-    except LookupError, OSError:
+    except LookupError:
         transcript = None
     return transcript
 

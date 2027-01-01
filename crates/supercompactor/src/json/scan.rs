@@ -192,6 +192,26 @@ pub fn value_end(text: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+/// How deep the arrays and objects in `json`, which has been checked, are nested.
+pub fn depth(json: &[u8]) -> usize {
+    let mut open: usize = 0;
+    let mut deepest = 0;
+    let mut at = 0;
+
+    while let Some(byte) = json.get(at) {
+        match byte {
+            b'{' | b'[' => open += 1,
+            b'}' | b']' => open -= 1,
+            _ => {}
+        }
+
+        deepest = deepest.max(open);
+        at = string_end(json, at).unwrap_or(at + 1);
+    }
+
+    deepest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
