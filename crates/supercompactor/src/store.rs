@@ -10,27 +10,36 @@ use std::sync::Arc;
 
 use crate::git::Git;
 use crate::git::GitError;
+use crate::git::Refs;
 use crate::log::Log;
 use crate::log::OfBranch;
 use crate::log::UnreadableLog;
 use crate::name::Subject;
 
-/// What the names of the writers' branches start with: every branch here is one.
-const BRANCHES: &str = "refs/heads/";
+/// Where git has the writers' branches: every branch here is one.
+const BRANCHES: &str = "refs/heads";
 
-/// What the names of the refs of each branch's asks start with.
-const ASKS: &str = "refs/needs/";
+/// Where git has the refs of each branch's asks.
+const ASKS: &str = "refs/needs";
 
 /// The name of a log's file, in its subject's directory.
 const LOG: &str = "log.jsonl";
 
+/// A writer's branch.
+struct Branch {
+    name: String,
+
+    /// The commit that it's at.
+    commit: String,
+
+    /// The subjects that it has a log of.
+    subjects: BTreeSet<Subject>,
+}
+
 /// A subject's log on a branch.
 struct OnBranch<'a, 'b> {
     subject: &'a Subject,
-    branch: &'b str,
-
-    /// The commit that the branch is at.
-    commit: &'b str,
+    branch: &'b Branch,
 }
 
 impl OnBranch<'_, '_> {
@@ -40,8 +49,19 @@ impl OnBranch<'_, '_> {
 
     /// What it's called in an error.
     fn name(&self) -> Arc<str> {
-        format!("{} on {}", self.path(), self.branch).into()
+        format!("{} on {}", self.path(), self.branch.name).into()
     }
+}
+
+/// What can be told of any subject's log on branches with this wrong with them.
+fn of_broken(broken: &[String]) -> Vec<OfBranch> {
+    broken
+        .iter()
+        .map(|error| OfBranch {
+            name: Arc::default(),
+            contents: Err(UnreadableLog::Branch(error.clone())),
+        })
+        .collect()
 }
 
 /// Why a store can't do what was asked.
@@ -49,6 +69,13 @@ impl OnBranch<'_, '_> {
 pub enum StoreError {
     #[error("{} is not a store; create it with `supercompactor init`", .0.display())]
     NotAStore(PathBuf),
+
+    #[error(
+        "{} keeps its branches in tables, and git doesn't tell if those are damaged; \
+         convert it with `git refs migrate --ref-format=files`",
+        .0.display(),
+    )]
+    Tables(PathBuf),
 
     #[error("git can't read a branch: {0}")]
     BrokenBranch(String),
@@ -69,26 +96,24 @@ impl Store {
     /// The store at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let path = std::path::absolute(path)?;
+        let in_git = path.join(".git");
 
-        if path.join(".git").is_dir() {
+        if !in_git.is_dir() {
+            Err(StoreError::NotAStore(path))
+        } else if in_git.join("refs/heads").is_file() {
+            // Git leaves a file there if it keeps a repo's refs in tables.
+            Err(StoreError::Tables(path))
+        } else {
             Ok(Self {
                 git: Git::new(&path),
             })
-        } else {
-            Err(StoreError::NotAStore(path))
         }
     }
 
-    /// The ref of each branch's asks, sorted, with the commit that it's at. What reads every
-    /// writer's asks waits on each of them.
-    pub fn asks(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let refs = self.git.refs(ASKS)?;
-
-        Ok(refs
-            .tips
-            .into_iter()
-            .map(|(branch, commit)| (format!("{ASKS}{branch}"), commit))
-            .collect())
+    /// The ref of each branch's asks, and what of them git can't read. What reads every
+    /// writer's asks waits on each of these refs.
+    pub fn asks(&self) -> Result<Refs, StoreError> {
+        Ok(self.git.refs(ASKS)?)
     }
 
     /// The subjects with a log in `commit`.
@@ -98,34 +123,57 @@ impl Store {
         Ok(files
             .iter()
             .filter_map(|path| {
-                let (subject, name) = str::from_utf8(path).ok()?.split_once('/')?;
+                let mut parts = str::from_utf8(path).ok()?.split('/');
+                let subject = parts.next()?;
 
-                (name == LOG).then(|| Subject::parse(subject)).flatten()
+                // A directory in a log's place counts too, and can't be read as one.
+                (parts.next() == Some(LOG))
+                    .then(|| Subject::parse(subject))
+                    .flatten()
             })
             .collect())
     }
 
+    /// Each branch that can be read, and what's wrong with the others.
+    fn branches(&self) -> Result<(Vec<Branch>, Vec<String>), GitError> {
+        let prefix = format!("{BRANCHES}/");
+        let Refs { tips, mut broken } = self.git.refs(BRANCHES)?;
+        let mut branches = Vec::new();
+
+        for (name, commit) in tips {
+            match self.subjects_in(&commit) {
+                Ok(subjects) => branches.push(Branch {
+                    name: name.strip_prefix(&prefix).unwrap_or(&name).to_owned(),
+                    commit,
+                    subjects,
+                }),
+
+                Err(error) => broken.push(format!("{name}: {error}")),
+            }
+        }
+
+        Ok((branches, broken))
+    }
+
     /// The subjects with a log on any branch.
     pub fn subjects(&self) -> Result<BTreeSet<Subject>, StoreError> {
-        let branches = self.git.refs(BRANCHES)?;
-        let mut subjects = BTreeSet::new();
+        let (branches, broken) = self.branches()?;
 
-        if !branches.broken.is_empty() {
-            Err(StoreError::BrokenBranch(branches.broken.join("; ")))?;
+        if broken.is_empty() {
+            Ok(branches
+                .into_iter()
+                .flat_map(|branch| branch.subjects)
+                .collect())
+        } else {
+            Err(StoreError::BrokenBranch(broken.join("; ")))
         }
-
-        for (_, commit) in &branches.tips {
-            subjects.append(&mut self.subjects_in(commit)?);
-        }
-
-        Ok(subjects)
     }
 
     /// What each of `logs` holds.
     fn read(&self, logs: &[OnBranch<'_, '_>]) -> Vec<Result<Vec<u8>, UnreadableLog>> {
         let names: Vec<String> = logs
             .iter()
-            .map(|log| format!("{}:{}", log.commit, log.path()))
+            .map(|log| format!("{}:{}", log.branch.commit, log.path()))
             .collect();
 
         match (self.git.files_at(&names), logs) {
@@ -135,13 +183,22 @@ impl Store {
                 .map(|(log, contents)| contents.ok_or_else(|| UnreadableLog::Lost(log.name())))
                 .collect(),
 
-            (Err(error), [_]) => vec![Err(error.into())],
+            (Err(_), []) => Vec::new(),
+
+            (Err(error), [log]) => vec![Err(UnreadableLog::Git {
+                log: log.name(),
+                error,
+            })],
 
             // Git gives up at the first one that's damaged, and the others may be fine.
-            (Err(_), _) => logs
-                .iter()
-                .flat_map(|log| self.read(std::slice::from_ref(log)))
-                .collect(),
+            (Err(_), _) => {
+                let (one, other) = logs.split_at(logs.len() / 2);
+
+                [self.read(one), self.read(other)]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
         }
     }
 
@@ -150,36 +207,21 @@ impl Store {
         &self,
         subjects: &'a BTreeSet<Subject>,
     ) -> Result<BTreeMap<&'a Subject, Log>, StoreError> {
-        let branches = self.git.refs(BRANCHES)?;
-        let mut broken = branches.broken;
-        let mut on_branches = Vec::new();
+        let (branches, broken) = self.branches()?;
 
-        for (branch, commit) in &branches.tips {
-            match self.subjects_in(commit) {
-                Ok(listed) => {
-                    let with_log = subjects.iter().filter(|subject| listed.contains(subject));
-
-                    on_branches.extend(with_log.map(|subject| OnBranch {
-                        subject,
-                        branch,
-                        commit,
-                    }));
-                }
-
-                Err(error) => broken.push(format!("{branch}: {error}")),
-            }
-        }
+        let on_branches: Vec<OnBranch<'_, '_>> = branches
+            .iter()
+            .flat_map(|branch| {
+                subjects
+                    .iter()
+                    .filter(|subject| branch.subjects.contains(subject))
+                    .map(move |subject| OnBranch { subject, branch })
+            })
+            .collect();
 
         let mut of_branches: BTreeMap<&Subject, Vec<OfBranch>> = subjects
             .iter()
-            .map(|subject| {
-                let broken = broken.iter().map(|error| OfBranch {
-                    name: Arc::default(),
-                    contents: Err(UnreadableLog::Branch(error.clone())),
-                });
-
-                (subject, broken.collect())
-            })
+            .map(|subject| (subject, of_broken(&broken)))
             .collect();
 
         for (log, contents) in on_branches.iter().zip(self.read(&on_branches)) {
@@ -226,7 +268,7 @@ mod tests {
             .into_values()
             .map(|log| {
                 let (lines, unreadable) = log.legible();
-                let texts = lines.into_iter().map(|line| line.text).collect::<Vec<_>>();
+                let texts: Vec<Vec<u8>> = lines.into_iter().map(|line| line.text).collect();
                 let error = unreadable.map_or(String::new(), |error| format!("!{error}"));
 
                 format!("{}{error}", String::from_utf8(texts.concat()).unwrap())
@@ -252,6 +294,22 @@ mod tests {
     }
 
     #[test]
+    fn open_refuses_branches_in_tables() {
+        let repo = Repo::new();
+        repo.commit("alpha/log.jsonl", "{}\n");
+        repo.git(&["refs", "migrate", "--ref-format=reftable"]);
+
+        assert!(matches!(
+            Store::open(repo.path()),
+            Err(StoreError::Tables(_))
+        ));
+
+        repo.git(&["refs", "migrate", "--ref-format=files"]);
+
+        assert_eq!(open(&repo).subjects().unwrap(), subjects(&["alpha"]));
+    }
+
+    #[test]
     fn asks_lists_each_branchs_ref() {
         let repo = Repo::new();
         let commit = repo.commit("alpha/log.jsonl", "{}\n");
@@ -260,12 +318,16 @@ mod tests {
             repo.git(&["update-ref", &format!("refs/needs/{branch}"), "HEAD"]);
         }
 
+        testing::write(&repo.path().join(".git/refs/needs/studio"), "?");
+
         let names = ["refs/needs/laptop", "refs/needs/main"];
+        let asks = open(&repo).asks().unwrap();
 
         assert_eq!(
-            open(&repo).asks().unwrap(),
-            names.map(|name| (name.to_owned(), commit.clone()))
+            asks.tips,
+            names.map(|name| (name.to_owned(), commit.clone())).into()
         );
+        assert_eq!(asks.broken, ["refs/needs/studio"]);
     }
 
     #[test]
@@ -293,12 +355,15 @@ mod tests {
             subjects(&["alpha", "gamma"])
         );
 
-        testing::write(&repo.path().join(".git/refs/heads/broken"), "?");
+        repo.lose("laptop");
 
-        assert!(matches!(
-            open(&repo).subjects(),
-            Err(StoreError::BrokenBranch(_))
-        ));
+        let fails = || matches!(open(&repo).subjects(), Err(StoreError::BrokenBranch(_)));
+
+        assert!(fails(), "a commit that's lost");
+
+        testing::write(&repo.path().join(".git/refs/heads/laptop"), "?");
+
+        assert!(fails(), "a ref that isn't a commit");
     }
 
     #[test]
@@ -343,7 +408,10 @@ mod tests {
         repo.commit_damaged("beta/log.jsonl");
         let damaged = read(&open(&repo), &names);
 
-        assert!(damaged[1].starts_with("!git failed: "), "{damaged:?}");
+        assert!(
+            damaged[1].starts_with("!beta/log.jsonl on main: git failed: "),
+            "{damaged:?}"
+        );
         assert_eq!([&damaged[0], &damaged[2]], [lost, r#"{"on":"delta"}"#]);
     }
 
@@ -358,8 +426,8 @@ mod tests {
         let is_told = || {
             let read = read(&open(&repo), &["alpha", "beta"]);
 
-            read[0].starts_with("{\"a\":1}!git can't read a branch: ")
-                && read[1].starts_with("!git can't read a branch: ")
+            read[0].starts_with("{\"a\":1}!git can't read a branch: refs/heads/laptop")
+                && read[1].starts_with("!git can't read a branch: refs/heads/laptop")
         };
 
         assert!(is_told(), "a commit that's lost");
@@ -367,5 +435,16 @@ mod tests {
         testing::write(&repo.path().join(".git/refs/heads/laptop"), "?");
 
         assert!(is_told(), "a ref that isn't a commit");
+    }
+
+    #[test]
+    fn logs_tells_of_a_directory_in_a_logs_place() {
+        let repo = Repo::new();
+        repo.commit("alpha/log.jsonl/part", "{}\n");
+
+        assert_eq!(
+            read(&open(&repo), &["alpha"]),
+            ["!line 1 of alpha/log.jsonl on main isn't a JSON object"]
+        );
     }
 }

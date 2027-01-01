@@ -9,6 +9,8 @@ use chrono::Utc;
 
 use crate::git::GitError;
 use crate::json::Object;
+use crate::record::Record;
+use crate::record::UnreadableRecord;
 use crate::time;
 
 /// The place of a line, such as `line 3 of alpha/log.jsonl on main`.
@@ -32,6 +34,73 @@ impl fmt::Display for Place {
 pub struct Line {
     pub place: Place,
     pub text: Vec<u8>,
+
+    /// Its record, or what a reader has to make of it without one.
+    pub record: Result<Record, UnreadableRecord>,
+}
+
+/// Why a log may have more than what was read of it.
+#[derive(Debug, thiserror::Error)]
+pub enum UnreadableLog {
+    #[error("{0} isn't a JSON object")]
+    NotAnObject(Place),
+
+    #[error("git can't read {0}")]
+    Lost(Arc<str>),
+
+    /// The branch could have a log of any subject.
+    #[error("git can't read a branch: {0}")]
+    Branch(String),
+
+    /// The log is damaged, or git is.
+    #[error("{log}: {error}")]
+    Git { log: Arc<str>, error: GitError },
+}
+
+/// What a branch has of a subject's log.
+#[derive(Debug)]
+pub(crate) struct OfBranch {
+    /// What it's called in an error, such as `alpha/log.jsonl on main`.
+    pub name: Arc<str>,
+
+    pub contents: Result<Vec<u8>, UnreadableLog>,
+}
+
+impl OfBranch {
+    /// The lines that can be read, and why there may be more, if so.
+    fn read(self) -> (Vec<Line>, Option<UnreadableLog>) {
+        let Self { name, contents } = self;
+
+        let (contents, mut unreadable) = match contents {
+            Ok(contents) => (contents, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+
+        let mut lines = Vec::new();
+
+        for (i, text) in contents.split(|&byte| byte == b'\n').enumerate() {
+            let place = Place {
+                log: Arc::clone(&name),
+                line: i + 1,
+            };
+
+            match Record::read_stored(text) {
+                _ if text.is_empty() => {}
+
+                Err(UnreadableRecord::Line) => {
+                    unreadable.get_or_insert(UnreadableLog::NotAnObject(place));
+                }
+
+                record => lines.push(Line {
+                    place,
+                    text: text.to_vec(),
+                    record,
+                }),
+            }
+        }
+
+        (lines, unreadable)
+    }
 }
 
 /// When a line says that its record was written, if that can be read.
@@ -43,7 +112,6 @@ fn written(line: &Line) -> Option<DateTime<Utc>> {
 
 /// The lines of several branches' logs, in the order that they were written in. Each branch
 /// keeps its own order, and of two lines from the same time, the earlier branch's comes first.
-///
 /// A line that's on more than one branch, as when one branch began as a copy of another, is
 /// there as many times as one branch has it.
 fn merge(branches: Vec<Vec<Line>>) -> Vec<Line> {
@@ -78,34 +146,8 @@ fn merge(branches: Vec<Vec<Line>>) -> Vec<Line> {
         .collect()
 }
 
-/// Why a log may have more than what was read of it.
-#[derive(Debug, thiserror::Error)]
-pub enum UnreadableLog {
-    #[error("{0} isn't a JSON object")]
-    NotAnObject(Place),
-
-    #[error("git can't read {0}")]
-    Lost(Arc<str>),
-
-    /// The branch could have a log of any subject.
-    #[error("git can't read a branch: {0}")]
-    Branch(String),
-
-    #[error(transparent)]
-    Git(#[from] GitError),
-}
-
-/// What a branch has of a subject's log.
-#[derive(Debug)]
-pub(crate) struct OfBranch {
-    /// What it's called in an error, such as `alpha/log.jsonl on main`.
-    pub name: Arc<str>,
-
-    pub contents: Result<Vec<u8>, UnreadableLog>,
-}
-
 /// A subject's log: what every branch has of it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Log {
     lines: Vec<Line>,
 
@@ -116,39 +158,12 @@ pub struct Log {
 impl Log {
     /// The log of which each branch has this.
     pub(crate) fn new(of_branches: Vec<OfBranch>) -> Self {
-        let mut branches = Vec::new();
-        let mut unreadable = None;
-
-        for OfBranch { name, contents } in of_branches {
-            let contents = contents.unwrap_or_else(|error| {
-                unreadable.get_or_insert(error);
-                Vec::new()
-            });
-
-            let mut lines = Vec::new();
-
-            for (i, text) in contents.split(|&byte| byte == b'\n').enumerate() {
-                let place = Place {
-                    log: Arc::clone(&name),
-                    line: i + 1,
-                };
-
-                if Object::parse(text).is_some() {
-                    lines.push(Line {
-                        place,
-                        text: text.to_vec(),
-                    });
-                } else if !text.is_empty() {
-                    unreadable.get_or_insert(UnreadableLog::NotAnObject(place));
-                }
-            }
-
-            branches.push(lines);
-        }
+        let (branches, unreadable): (Vec<Vec<Line>>, Vec<Option<UnreadableLog>>) =
+            of_branches.into_iter().map(OfBranch::read).unzip();
 
         Self {
             lines: merge(branches),
-            unreadable,
+            unreadable: unreadable.into_iter().flatten().next(),
         }
     }
 
@@ -215,20 +230,50 @@ mod tests {
     }
 
     #[test]
+    fn whole_gives_each_lines_record() {
+        let read = concat!(
+            r#"{"time":"2026-12-01T12:00:00Z","subject":"alpha","type":"summary","topic":"notes""#,
+            r#","title":"Notes","text":"Took notes.","audience":"team"}"#
+        );
+        let newer = r#"{"type":"newer"}"#;
+
+        let whole = log(&[&[read.to_owned(), newer.to_owned()]])
+            .whole()
+            .unwrap();
+
+        assert_eq!(whole[0].record, Record::read_stored(read.as_bytes()));
+        assert!(whole[0].record.is_ok());
+        assert_eq!(whole[1].record, Record::read_stored(newer.as_bytes()));
+        assert!(whole[1].record.is_err());
+    }
+
+    #[test]
     fn whole_fails_on_a_line_that_isnt_an_object() {
-        for line in ["[]", "{", " ", "null"] {
-            let lines = [record(1, "a"), line.to_owned(), record(2, "b")];
+        let (first, last) = (record(1, "a"), record(2, "b"));
 
-            let failed = log(&[&lines]).whole().unwrap_err();
-            let (legible, unreadable) = texts(log(&[&lines]));
+        for line in [
+            b"[]",
+            &b"{"[..],
+            b" ",
+            b"null",
+            b"\0",
+            b"{\"text\":\"\xe9\"}",
+        ] {
+            let log = || {
+                Log::new(vec![OfBranch {
+                    name: "log 0".into(),
+                    contents: Ok([first.as_bytes(), line, last.as_bytes()].join(&b'\n')),
+                }])
+            };
 
+            let failed = log().whole().unwrap_err().to_string();
+
+            assert_eq!(failed, "line 2 of log 0 isn't a JSON object", "{line:?}");
             assert_eq!(
-                failed.to_string(),
-                "line 2 of log 0 isn't a JSON object",
+                texts(log()),
+                (vec![first.clone(), last.clone()], Some(failed)),
                 "{line:?}"
             );
-            assert_eq!(legible, [record(1, "a"), record(2, "b")], "{line:?}");
-            assert_eq!(unreadable, Some(failed.to_string()), "{line:?}");
         }
     }
 

@@ -4,6 +4,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::git;
+
 /// A file with this text, with the directories above it.
 pub fn write(path: &Path, text: &str) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -62,17 +64,22 @@ impl Repo {
     }
 
     /// What git prints for these arguments, without the newline at the end, whatever the
-    /// user's own settings are.
+    /// user's own settings are and whatever repo the environment points it at.
     pub fn git(&self, arguments: &[&str]) -> String {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .arg("-C")
             .arg(self.path())
             .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
             .args(arguments)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+
+        for variable in git::REPO_VARIABLES {
+            command.env_remove(variable);
+        }
+
+        let output = command.output().unwrap();
 
         let error = String::from_utf8_lossy(&output.stderr);
 
