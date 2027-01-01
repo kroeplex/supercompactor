@@ -61,3 +61,4 @@ suite, the Rust finds a session and reads its transcripts' lines. From here to 1
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
+- It reads a subject's log from every branch of a store, and says what of it can't be read.

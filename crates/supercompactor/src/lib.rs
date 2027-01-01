@@ -11,6 +11,9 @@ pub mod projects;
 pub mod session;
 pub mod name;
 pub mod record;
+pub mod git;
+pub mod log;
+pub mod store;
 
 #[cfg(test)]
 mod testing;

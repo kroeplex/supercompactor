@@ -1,7 +1,8 @@
-//! Made-up trees of files, some of which can't be read, for tests.
+//! Made-up trees of files, some of which can't be read, and git repos, for tests.
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 
 /// A file with this text, with the directories above it.
 pub fn write(path: &Path, text: &str) -> PathBuf {
@@ -41,5 +42,79 @@ impl Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         self.set_mode(0o700);
+    }
+}
+
+/// A git repo in a directory that's deleted with it, made by git itself.
+pub struct Repo(tempfile::TempDir);
+
+impl Repo {
+    /// An empty one, with `main` checked out.
+    pub fn new() -> Self {
+        let repo = Self(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "-b", "main"]);
+
+        repo
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// What git prints for these arguments, without the newline at the end, whatever the
+    /// user's own settings are.
+    pub fn git(&self, arguments: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(self.path())
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(arguments)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+
+        let error = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "git {arguments:?}: {error}");
+
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// Commits this file with this text to the branch that's checked out, and gives the commit.
+    pub fn commit(&self, path: &str, text: &str) -> String {
+        write(&self.path().join(path), text);
+        self.git(&["add", "-f", path]);
+        self.git(&["commit", "-q", "-m", "A commit"]);
+
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Where git keeps what it has for `name`, such as `main:notes.txt`.
+    fn object(&self, name: &str) -> PathBuf {
+        let id = self.git(&["rev-parse", name]);
+        let (directory, file) = id.split_at(2);
+
+        self.path().join(".git/objects").join(directory).join(file)
+    }
+
+    /// Loses what git has for `name`.
+    pub fn lose(&self, name: &str) {
+        std::fs::remove_file(self.object(name)).unwrap();
+    }
+
+    /// Commits a log to this path of which git can only read the start.
+    pub fn commit_damaged(&self, path: &str) {
+        let lines: String = (0..1000).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        self.commit(path, &lines);
+
+        let object = self.object(&format!("HEAD:{path}"));
+        let contents = std::fs::read(&object).unwrap();
+
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(&object, &contents[..contents.len() / 2]).unwrap();
     }
 }
