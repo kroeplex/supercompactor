@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import pytest
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -219,31 +220,37 @@ async def test_GitStore__despite_the_user_s_git_config(
     assert [entry.record['text'] for entry in await store.read()] == ['One.', 'Two.']
 
 
-async def test_GitStore__append__runs_no_hook(
+async def test_GitStore__runs_no_hook(
     store_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Neither the user's hooks nor the store's own."""
-    store = await GitStore.init(store_dir)
-    hooks = [store_dir / '.git' / 'hooks', tmp_path / 'hooks']
+    """Neither the user's hooks, in a directory or in git's config, nor the store's
+    own."""
+    hooks = tmp_path / 'hooks'
+    hooks.mkdir()
     ran = tmp_path / 'ran'
-    for directory in hooks:
-        directory.mkdir(exist_ok=True)
-        for name in (
-            'pre-commit',
-            'prepare-commit-msg',
-            'commit-msg',
-            'post-commit',
-            'post-index-change',
-            'reference-transaction',
-        ):
-            hook = directory / name
-            hook.write_text(f'#!/bin/sh\necho {name} >> "{ran}"\nexit 1\n')
-            hook.chmod(0o755)
+    settings = [f'[core]\n\thooksPath = {hooks}\n']
+    for event in (
+        'pre-commit',
+        'prepare-commit-msg',
+        'commit-msg',
+        'post-commit',
+        'post-index-change',
+        'reference-transaction',
+    ):
+        hook = hooks / event
+        hook.write_text(f'#!/bin/sh\necho {event} >> "{ran}"\nexit 1\n')
+        hook.chmod(0o755)
+        settings.append(
+            f'[hook "my-{event}"]\n\tevent = {event}\n\tcommand = "{hook}"\n'
+        )
     config = tmp_path / 'gitconfig'
+    config.write_text(''.join(settings))
 
-    await store.append([make_record(type='needs_user')])
-    config.write_text(f'[core]\n\thooksPath = {hooks[1]}\n')
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
+    store = await GitStore.init(store_dir)
+    await store.append([make_record(type='needs_user')])
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
+    shutil.copytree(hooks, store_dir / '.git' / 'hooks', dirs_exist_ok=True)
     await store.append([make_record()])
 
     assert not ran.exists()

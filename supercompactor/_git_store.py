@@ -85,9 +85,29 @@ _LOGGER = logging.getLogger(__name__)
 _COMMIT_OPTIONS = ('-c', 'commit.gpgsign=false')
 """Store commits are machine-written, so a signing prompt has no one to answer it."""
 
-_NO_HOOKS = ('-c', 'core.hooksPath=/dev/null')
-"""Keeps git from running a hook, the user's or the repo's: nobody is there to answer
-one, and a commit's message is read back."""
+_HOOK_EVENTS = (
+    'pre-commit',
+    'prepare-commit-msg',
+    'commit-msg',
+    'post-commit',
+    'post-checkout',
+    'post-index-change',
+    'pre-auto-gc',
+    'reference-transaction',
+)
+"""The events of the store's git commands that can run a hook."""
+
+_NO_HOOKS = (
+    '-c',
+    'core.hooksPath=/dev/null',
+    *(
+        option
+        for event in _HOOK_EVENTS
+        for option in ('-c', f'hook.{event}.enabled=false')
+    ),
+)
+"""Keeps git from running a hook, the user's or the repo's, in a directory or in git's
+config: nobody is there to answer one, and a commit's message is read back."""
 
 
 class GitError(_store.StoreError):
@@ -251,6 +271,7 @@ class GitStore:
             'git',
             '-C',
             str(store.path),
+            *_NO_HOOKS,
             'init',
             '-q',
             '-b',
@@ -634,6 +655,8 @@ class GitStore:
                     *_COMMIT_OPTIONS,
                     'commit',
                     '-q',
+                    # For git 2.54, whose config can set a hook but not turn off an event.
+                    '--no-verify',
                     '-m',
                     _describe(records, repeats),
                     '--',
