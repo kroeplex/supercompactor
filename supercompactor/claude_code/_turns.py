@@ -147,16 +147,25 @@ def _describe_prompt(
                 yield f'{speaker}: {shorten(text, TEXT_CHARS)}'
 
 
-def _describe_reply(reader: _Reader, content: object) -> Iterator[str]:
+def _describe_reply(content: object) -> Iterator[str]:
     for block in content if isinstance(content, list) else []:
         if isinstance(block, dict) and block.get('type') == 'text':
             text = str(block.get('text', ''))
             yield f'assistant: {shorten(text, TEXT_CHARS)}'
         elif isinstance(block, dict) and block.get('type') == 'tool_use':
-            name = str(block.get('name'))
-            reader.tool_names[str(block.get('id'))] = name
             arguments = json.dumps(block.get('input'), ensure_ascii=False)
-            yield f'  → {name} {shorten(arguments, TOOL_CHARS)}'
+            yield f'  → {block.get('name')} {shorten(arguments, TOOL_CHARS)}'
+
+
+def _note_tools(reader: _Reader, entry: dict[str, object]) -> None:
+    """Note the tools that a main-thread reply calls, for their results, which
+    can come in a later read than the calls."""
+    message = entry.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    if entry.get('type') == 'assistant' and not entry.get('isSidechain'):
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get('type') == 'tool_use':
+                reader.tool_names[str(block.get('id'))] = str(block.get('name'))
 
 
 def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
@@ -170,7 +179,7 @@ def _describe(reader: _Reader, entry: dict[str, object]) -> list[str]:
         if entry.get('type') == 'user':
             lines = list(_describe_prompt(reader, entry, content))
         elif entry.get('type') == 'assistant':
-            lines = list(_describe_reply(reader, content))
+            lines = list(_describe_reply(content))
         elif attachment.get('type') == 'queued_command':
             prompt = attachment.get('prompt')
             lines = list(_describe_prompt(reader, attachment, prompt))
@@ -439,9 +448,11 @@ def read_turns(
     window = _Window(max_chars)
     scope = transcripts if after is not None or since is not None else transcripts[-1:]
     for transcript, entry, unread in _read_after(scope, after):
-        lines = _describe(reader, entry)
+        _note_tools(reader, entry)
+        # Only what's kept is described, as blanking and shortening a whole
+        # history costs far more than parsing it.
         if unread and _is_in_range(entry, since, until):
-            if not window.add(transcript, entry, lines):
+            if not window.add(transcript, entry, _describe(reader, entry)):
                 break
     return window.to_turns(after)
 
@@ -474,11 +485,11 @@ def read_recent(transcripts: Sequence[Path], max_chars: int) -> Turns:
     ``max_chars``. A replayed message is read once, as in :func:`read_turns`.
     """
     reader = _Reader()
-    messages = [
-        (transcript, entry, _describe(reader, entry))
-        for transcript, entry, unread in _read_after(transcripts[-1:], None)
-        if unread
-    ]
+    messages: list[tuple[str, dict[str, object], list[str]]] = []
+    for transcript, entry, unread in _read_after(transcripts[-1:], None):
+        _note_tools(reader, entry)
+        if unread:
+            messages.append((transcript, entry, _describe(reader, entry)))
     window = _Window(None)
     for transcript, entry, lines in messages[_find_recent_start(messages, max_chars) :]:
         window.add(transcript, entry, lines)

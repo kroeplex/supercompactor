@@ -319,6 +319,25 @@ def test_read_turns__a_subagent_result_reads_like_a_reply(tmp_path: Path) -> Non
     assert claude_code.read_turns([transcript]).lines[-1].endswith('y' * 1000)
 
 
+def test_read_turns__describes_only_what_it_keeps(
+    tmp_path: Path, mocker: pytest_mock.MockerFixture
+) -> None:
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            prompt('u1', 'Old'),
+            reply('a1', {'type': 'tool_use', 'id': 't1', 'name': 'Agent', 'input': {}}),
+            tool_result('u2', 't1', 'x' * 1000),
+        ],
+    )
+    shorten = mocker.spy(_turns, 'shorten')
+    turns = claude_code.read_turns([transcript], 'a1')
+    # The result is a subagent's, by a call that was read before, so it isn't cut.
+    assert turns.lines[-1] == f'[2026-12-01T12:00:02.000Z]   ← {'x' * 1000}'
+    shorten.assert_called_once()
+
+
 def test_read_turns__after_a_message(tmp_path: Path) -> None:
     transcript = write_transcript(
         tmp_path,
