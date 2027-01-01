@@ -22,7 +22,7 @@ reads needs a case, since the Rust decides in one module what each means.
 ## Next
 
 The suite covers `blank`, the commands that read and write the store, and marks.
-Besides the suite, the Rust finds a session and reads its transcripts' lines. From here
+Besides the suite, the Rust finds a session and indexes its transcripts. From here
 to 1.0:
 
 - **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
@@ -62,3 +62,5 @@ to 1.0:
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
 - It reads a subject's log from every branch of a store, and says what of it can't be read.
+- It indexes a transcript, with its subagents', and keeps that in a cache, so that only
+  what was added is read.
