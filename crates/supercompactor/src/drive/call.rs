@@ -9,12 +9,12 @@ use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::claude::CallError;
+use crate::claude;
+use crate::drive::answer;
+use crate::drive::answer::Answer;
 use crate::process;
 use crate::process::Ends;
-
-use super::answer;
-use super::answer::Answer;
+use crate::process::RunError;
 
 /// The exit status if the account or the service failed, or a connection was dropped, so
 /// that the call can be tried again.
@@ -39,9 +39,7 @@ struct Files {
 
 impl Files {
     fn write() -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("supercompactor-call-")
-            .tempdir()?;
+        let directory = claude::directory()?;
         let instructions = directory.path().join("instructions.md");
         let schema = directory.path().join("schema.json");
 
@@ -78,19 +76,47 @@ impl Template {
     }
 }
 
-/// Makes a call with this prompt. It's ended, with all that it started, if it takes
-/// longer than `timeout`, or once `is_over` says so.
+/// Why a call gave no answer. What the command printed is in none of these, as it could be
+/// the model's words. The end of what it wrote to stderr can be, without keys.
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    /// The model never got the prompt, so the call can be made again.
+    #[error("{doing}")]
+    Unstarted {
+        doing: &'static str,
+        source: io::Error,
+    },
+
+    /// The account or the service failed, or a connection was dropped. The call can be made
+    /// again.
+    #[error("{0}")]
+    Passing(String),
+
+    #[error("the model's safeguards stopped the call")]
+    Stopped,
+
+    /// Anything else. It can't be made again, as the safeguards could be why.
+    #[error("{0}")]
+    Failed(String),
+
+    /// It was ended, as `drive` ends. It can't be made again either.
+    #[error("the call was ended before it finished")]
+    Ended,
+}
+
+/// Makes a call with this prompt. It's ended, with all that it started, if it takes longer
+/// than `timeout`, or once `is_over` says so.
 pub fn call(
     template: &Template,
     prompt: String,
     timeout: Duration,
     is_over: impl Fn() -> bool,
 ) -> Result<Answer, CallError> {
-    let io = |doing| move |source| CallError::Io { doing, source };
+    let unstarted = |doing| move |source| CallError::Unstarted { doing, source };
 
-    let files = Files::write().map_err(io("writing the call's files"))?;
-    let deadline = Instant::now() + timeout;
-    let is_late = || Instant::now() >= deadline;
+    let files = Files::write().map_err(unstarted("writing the call's files"))?;
+    let started = Instant::now();
+    let is_late = || started.elapsed() >= timeout;
 
     let finished = process::run(
         template.command(&files),
@@ -98,17 +124,23 @@ pub fn call(
         Ends::Group,
         || is_late() || is_over(),
     )
-    .map_err(io("running the call"))?;
+    .map_err(|error| match error {
+        RunError::Unstarted(source) => unstarted("starting the call")(source),
+        RunError::Lost(source) => {
+            CallError::Failed(format!("there's no telling how the call ended: {source}"))
+        }
+    })?;
 
-    let Some(finished) = finished else {
-        return Err(if is_late() {
+    // While it was ending, it can have got late as well.
+    let finished = finished.ok_or_else(|| {
+        if is_over() {
+            CallError::Ended
+        } else {
             let seconds = timeout.as_secs_f64();
 
             CallError::Failed(format!("the call timed out after {seconds} s"))
-        } else {
-            CallError::Ended
-        });
-    };
+        }
+    })?;
 
     let has = |status: u8| finished.status.code() == Some(status.into());
     let error = || {
@@ -134,7 +166,7 @@ pub fn call(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -173,11 +205,13 @@ mod tests {
         let error = |script: &str| run(script, 60).unwrap_err();
 
         let passing = error("echo 'No quota' >&2; exit 75");
+
         assert!(matches!(&passing, CallError::Passing(_)));
         assert_eq!(passing.to_string(), "the call exited 75: No quota");
 
         let token = format!("ghp_{}", "a1B2".repeat(9));
         let leaked = error(&format!("echo 'Key {token}' >&2; exit 1"));
+
         assert_eq!(
             leaked.to_string(),
             "the call exited 1: Key [redacted github_token]"
@@ -185,6 +219,7 @@ mod tests {
 
         // What it printed could be the model's words.
         let failed = error("echo 'The reply'; exit 1");
+
         assert!(matches!(&failed, CallError::Failed(_)));
         assert_eq!(failed.to_string(), "the call exited 1");
 
@@ -193,33 +228,72 @@ mod tests {
             CallError::Stopped
         ));
 
+        let killed = error(r#"echo '{"records": []}'; kill -9 $$"#);
+
+        assert!(matches!(&killed, CallError::Failed(_)));
+
         let no_answer = error("echo 'The reply'");
+
         assert!(matches!(&no_answer, CallError::Failed(_)));
         assert!(!no_answer.to_string().contains("reply"), "{no_answer}");
     }
 
-    #[test]
-    fn call_ends_one_that_takes_too_long_or_isnt_wanted_any_more() {
-        let late = run("sleep 60", 0).unwrap_err();
-        assert!(matches!(late, CallError::Failed(_)));
-        assert_eq!(late.to_string(), "the call timed out after 0 s");
+    /// Whether the process whose ID the file at `path` has still runs.
+    fn is_running(path: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(path).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
 
+        // An orphan may still have to be reaped by the system.
+        std::thread::sleep(Duration::from_millis(50));
+
+        rustix::process::test_kill_process(pid).is_ok()
+    }
+
+    #[test]
+    fn call_ends_one_that_takes_too_long_with_all_that_it_started() {
+        let tree = tempfile::tempdir().unwrap();
+        let started = tree.path().join("started");
+        let script = format!("sleep 60 & echo $! > {}; wait", started.display());
+        let late = run(&script, 1).unwrap_err();
+
+        assert!(matches!(late, CallError::Failed(_)));
+        assert_eq!(late.to_string(), "the call timed out after 1 s");
+        assert!(!is_running(&started));
+    }
+
+    #[test]
+    fn call_ends_one_that_isnt_wanted_any_more_whatever_the_time() {
         let template = Template {
             program: "sleep".to_owned(),
             arguments: vec!["60".to_owned()],
         };
-        let over = call(&template, String::new(), Duration::from_secs(60), || true);
-        assert!(matches!(over, Err(CallError::Ended)));
+
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            let over = call(&template, String::new(), timeout, || true);
+
+            assert!(matches!(over, Err(CallError::Ended)), "{over:?}");
+        }
     }
 
     #[test]
-    fn call_fails_without_its_program() {
+    fn call_can_be_made_again_without_its_program() {
         let template = Template {
             program: "/nowhere/model".to_owned(),
             arguments: Vec::new(),
         };
         let missing = call(&template, String::new(), Duration::from_secs(60), || false);
 
-        assert!(matches!(missing, Err(CallError::Io { .. })));
+        assert!(matches!(missing, Err(CallError::Unstarted { .. })));
+    }
+
+    #[test]
+    fn files_are_only_for_the_user_to_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let files = Files::write().unwrap();
+        let directory = files.instructions.parent().unwrap();
+        let mode = directory.metadata().unwrap().permissions().mode();
+
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

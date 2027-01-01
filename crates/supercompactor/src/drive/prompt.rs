@@ -4,17 +4,17 @@
 //! A call knows nothing of the ones before it, so the topics stand in for that. They're
 //! given by the latest record on each, so this doesn't grow with the subject's age.
 
+use crate::drive::window::Window;
 use crate::json::Builder;
 use crate::json::Json;
 use crate::json::Object;
 use crate::name::Subject;
+use crate::record::Kind;
 use crate::record::Record;
 use crate::record::Text;
 use crate::secrets;
 use crate::snapshot::Topic;
 use crate::snapshot::TopicState;
-
-use super::window::Window;
 
 /// How many of the dormant topics are listed, from the latest on.
 const DORMANT: usize = 20;
@@ -69,9 +69,9 @@ fn brief(record: &Record) -> String {
     json.finish().to_string()
 }
 
-/// The prompt for a window of a subject's session. The topics are in the order of its
-/// snapshot. Records and turns are in it as JSON, so that none of their text passes for a
-/// part of the prompt itself.
+/// The prompt for a window of a subject's session. The topics are those of its snapshot, in
+/// that order, of which the marks are left out. Records and turns are in it as JSON, so that
+/// none of their text passes for a part of the prompt itself.
 pub fn prompt(
     subject: &Subject,
     audiences: &[Audience],
@@ -80,6 +80,7 @@ pub fn prompt(
 ) -> String {
     let (dormant, open): (Vec<&Topic<'_>>, Vec<&Topic<'_>>) = topics
         .iter()
+        .filter(|topic| !matches!(topic.latest.kind, Kind::Contaminated(_)))
         .partition(|topic| topic.state == TopicState::Dormant);
 
     let kind = if window.is_backfill() {
@@ -263,6 +264,33 @@ mod tests {
         assert!(!backfill.contains("# Re-assert"));
         assert!(backfill.contains("\n\nBackfill: "));
         assert!(!build(&records[2..], &[], false).contains("# Re-assert"));
+    }
+
+    #[test]
+    fn prompt_shows_no_mark() {
+        let mark = |state: &str| {
+            format!(
+                concat!(
+                    r#","session":"local_1","reason":"refusal","state":"{}""#,
+                    r#","evidence":[{{"message":"m1","time":"unknown","transcript":"t1"}}]"#
+                ),
+                state
+            )
+        };
+
+        for state in ["contaminated", "looks_clean", "cleared"] {
+            let prompt = build(
+                &[
+                    ("contaminated_x", "contaminated", 1, &mark(state)),
+                    ("notes", "summary", 0, ""),
+                ],
+                &[],
+                false,
+            );
+
+            assert!(prompt.contains(r#""topic":"notes""#), "{state}");
+            assert!(!prompt.contains("contaminated"), "{state}: {prompt}");
+        }
     }
 
     #[test]

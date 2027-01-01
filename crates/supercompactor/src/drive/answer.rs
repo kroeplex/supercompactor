@@ -3,6 +3,11 @@
 //! The model writes the fields that take judgement. `drive` adds the others, such as the
 //! time and where the record comes from.
 
+use chrono::DateTime;
+use chrono::Utc;
+
+use crate::drive::prompt::Audience;
+use crate::drive::window::Window;
 use crate::id::Id;
 use crate::json::Builder;
 use crate::json::Json;
@@ -19,9 +24,6 @@ use crate::time;
 use crate::time::Moment;
 use crate::turns::Stamp;
 
-use super::prompt::Audience;
-use super::window::Window;
-
 /// The types of record that the model can write. The others come from a session's
 /// transcripts or a person, and from nothing that a model reads in them.
 const TYPES: [Type; 5] = [
@@ -31,6 +33,9 @@ const TYPES: [Type; 5] = [
     Type::NeedsOrchestrator,
     Type::TopicDormant,
 ];
+
+/// When the last message that a record is about was sent, as the window has it.
+const LAST: &str = "last";
 
 /// What a field holds.
 #[derive(Clone, Copy)]
@@ -97,9 +102,6 @@ impl Shape {
     }
 }
 
-/// When the last message that a record is about was sent, as the window has it.
-const LAST: &str = "last";
-
 /// The fields of a record as the model writes it.
 const FIELDS: [(&str, Shape); 14] = [
     ("type", Shape::Type),
@@ -117,10 +119,6 @@ const FIELDS: [(&str, Shape); 14] = [
     ("blocking", Shape::OptionalBoolean),
     ("refused", Shape::OptionalText),
 ];
-
-/// The fields that only a record of something that's waited for has. The model sometimes
-/// writes them on others, where they're left out.
-const OF_A_WAIT: [&str; 3] = ["action", "blocking", "refused"];
 
 /// An object with these properties and no others, as JSON Schema.
 fn object<'a>(properties: impl IntoIterator<Item = (&'a str, Json, bool)>) -> Json {
@@ -167,40 +165,6 @@ pub struct Usage {
     pub output: Option<i64>,
 }
 
-/// Why what a call printed isn't an answer. It has none of what the model said.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum NoAnswer {
-    #[error("it isn't a JSON object with a list of records")]
-    Shape,
-
-    #[error("record {number} has no valid `{field}`")]
-    Record { number: usize, field: &'static str },
-
-    #[error("record {number} has a field that it can't have")]
-    UnknownField { number: usize },
-}
-
-/// Checks that a record has the fields of one that the model writes.
-fn check(number: usize, record: &Object<'_>) -> Result<(), NoAnswer> {
-    for (field, shape) in FIELDS {
-        let fits = record
-            .get(field)
-            .map_or(!shape.is_required(), |value| shape.fits(value));
-
-        if !fits {
-            return Err(NoAnswer::Record { number, field });
-        }
-    }
-
-    let is_known = |name: &str| FIELDS.iter().any(|(field, _)| *field == name);
-
-    if record.members().iter().all(|(name, _)| is_known(name)) {
-        Ok(())
-    } else {
-        Err(NoAnswer::UnknownField { number })
-    }
-}
-
 /// The usage that a call reports. What isn't a whole number isn't known.
 fn usage(value: Value<'_>) -> Option<Usage> {
     let usage = value.object()?;
@@ -214,14 +178,53 @@ fn usage(value: Value<'_>) -> Option<Usage> {
     })
 }
 
-/// One of the records isn't valid, such as for a topic that's no slug.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("record {number}: {invalid}")]
-pub struct InvalidAnswer {
-    /// Its number, from 1 on.
-    pub number: usize,
+/// Checks that a record has the fields of one that the model writes.
+fn check(record: &Object<'_>) -> Result<(), Invalid> {
+    let invalid = |field: &str, problem| {
+        Err(Invalid {
+            field: field.to_owned(),
+            problem,
+        })
+    };
 
-    pub invalid: Invalid,
+    let wrong = FIELDS.iter().find(|(field, shape)| {
+        record
+            .get(field)
+            .map_or(shape.is_required(), |value| !shape.fits(value))
+    });
+
+    let is_known = |name: &str| FIELDS.iter().any(|(field, _)| *field == name);
+
+    if let Some((field, _)) = wrong {
+        invalid(field, "is missing, or isn't what it has to be")
+    } else if !record.members().iter().all(|(name, _)| is_known(name)) {
+        // Its name is the model's own.
+        invalid("record", "has a field that it can't have")
+    } else {
+        Ok(())
+    }
+}
+
+/// A record as the model writes it, without what only a wait has if it isn't one, as the model
+/// sometimes writes that on others.
+fn clean(written: &Object<'_>) -> Json {
+    let wait = [Type::NeedsUser, Type::NeedsOrchestrator];
+    let is_wait = written
+        .get("type")
+        .is_some_and(|name| wait.iter().any(|wait| name.is(wait.name())));
+    let of_a_wait = Type::NeedsUser.fields();
+
+    let mut json = Builder::default();
+
+    for (name, value) in written.members() {
+        let is_stray = !is_wait && of_a_wait.contains(&name.as_ref());
+
+        if name != LAST && !is_stray {
+            json.add(&name, &value.to_source());
+        }
+    }
+
+    json.finish()
 }
 
 /// What `drive` knows about the records that the model writes about a window.
@@ -270,6 +273,18 @@ impl Context<'_> {
         }
     }
 
+    /// The last message that a record is about, and when that was. The same time can be written
+    /// in several ways, and the last message at that time counts.
+    fn last(&self, written: &Object<'_>) -> Option<(&Stamp, DateTime<Utc>)> {
+        let at = time::parse_as_utc(&written.get(LAST)?.text()?)?;
+        let stamps = self.window.turns.stamps.iter();
+        let last = stamps
+            .rev()
+            .find(|stamp| time::parse_as_utc(&stamp.time) == Some(at))?;
+
+        Some((last, at))
+    }
+
     /// The record that the model's makes.
     fn record(&self, written: &Object<'_>) -> Result<Record, Invalid> {
         let invalid = |field: &str, problem| Invalid {
@@ -277,36 +292,13 @@ impl Context<'_> {
             problem,
         };
 
-        // The same time can be written in several ways. The last message at that time
-        // counts.
-        let at = written
-            .get(LAST)
-            .and_then(|last| time::parse_as_utc(&last.text()?));
+        check(written)?;
 
-        let last = self
-            .window
-            .turns
-            .stamps
-            .iter()
-            .rfind(|stamp| at.is_some() && time::parse_as_utc(&stamp.time) == at)
+        let (last, at) = self
+            .last(written)
             .ok_or_else(|| invalid(LAST, "isn't the time of a message in the window"))?;
-
-        let is_wait = written.get("type").is_some_and(|name| {
-            name.is(Type::NeedsUser.name()) || name.is(Type::NeedsOrchestrator.name())
-        });
-
-        let mut json = Builder::default();
-
-        for (name, value) in written.members() {
-            let is_stray = !is_wait && OF_A_WAIT.contains(&name.as_ref());
-
-            if name != LAST && !is_stray {
-                json.add(&name, &value.to_source());
-            }
-        }
-
-        let json = json.finish();
-        let mut record = Record::read_new(json.as_str(), Some(self.subject), self.now)?;
+        let json = clean(written);
+        let record = Record::read_new(json.as_str(), Some(self.subject), self.now)?;
 
         if !self
             .audiences
@@ -316,15 +308,33 @@ impl Context<'_> {
             Err(invalid("audience", "isn't one of the subject's"))?;
         }
 
-        record.source = Some(self.source(last));
-        record.backfill = self.window.is_backfill();
-        record.as_of = at
-            .and_then(Moment::new)
-            .filter(|_| record.backfill)
-            .map(|at| at.min(self.now));
+        let backfill = self.window.is_backfill();
 
-        Ok(record)
+        Ok(Record {
+            source: Some(self.source(last)),
+            backfill,
+            as_of: Moment::new(at)
+                .filter(|_| backfill)
+                .map(|at| at.min(self.now)),
+            ..record
+        })
     }
+}
+
+/// What a call printed isn't a JSON object with a list of records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("it isn't a JSON object with a list of records")]
+pub struct NoAnswer;
+
+/// One of an answer's records isn't valid, such as for a topic that's no slug. This has nothing
+/// of what the model said.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("record {number}: {invalid}")]
+pub struct InvalidAnswer {
+    /// Its number, from 1 on.
+    pub number: usize,
+
+    pub invalid: Invalid,
 }
 
 /// What a call answered.
@@ -339,16 +349,11 @@ pub struct Answer {
 impl Answer {
     /// The answer that a call printed.
     pub fn parse(printed: &[u8]) -> Result<Self, NoAnswer> {
-        let answer = Object::parse(printed).ok_or(NoAnswer::Shape)?;
-
+        let answer = Object::parse(printed).ok_or(NoAnswer)?;
         let records = answer
             .get("records")
             .and_then(Value::items)
-            .ok_or(NoAnswer::Shape)?;
-
-        for (index, record) in records.iter().enumerate() {
-            check(index + 1, &record.object().ok_or(NoAnswer::Shape)?)?;
-        }
+            .ok_or(NoAnswer)?;
 
         Ok(Self {
             records: records.into_iter().map(Value::to_source).collect(),
@@ -486,12 +491,14 @@ mod tests {
     fn records_of_a_backfill_are_from_when_it_happened() {
         let stamps = [stamp("2026-12-01T12:01:00.500Z", "t1", "m1")];
         let record = read_in(&stamps, &answer(""), true).unwrap().concat();
+
         assert!(record.contains(r#""as_of":"2026-12-01T12:01:00Z","backfill":true"#));
 
         // A message can be from a clock that's ahead.
         let later = [stamp("2026-12-09T00:00:00Z", "t1", "m1")];
         let answer = changed(&[("2026-12-01T12:01:00.500Z", "2026-12-09T00:00:00Z")]);
         let record = read_in(&later, &answer, true).unwrap().concat();
+
         assert!(record.contains(r#""as_of":"2026-12-02T00:00:00Z""#));
     }
 
@@ -527,6 +534,7 @@ mod tests {
     #[test]
     fn records_have_what_a_wait_is_for_only_on_a_wait() {
         let asked = r#","action":"Merge it","blocking":false,"refused":"gh pr merge 1""#;
+
         assert!(!read(&answer(asked)).unwrap().concat().contains("Merge it"));
 
         for kind in ["needs_user", "needs_orchestrator"] {
@@ -560,53 +568,45 @@ mod tests {
                     .trim_end_matches("]}")
             ),
         )]);
+
         assert!(read(&second).unwrap_err().starts_with("record 2: topic: "));
     }
 
     #[test]
-    fn parse_takes_only_what_the_model_can_write() {
-        let unknown = "record 1 has a field that it can't have";
+    fn parse_takes_only_a_list_of_records() {
+        for answer in [
+            "",
+            "Sorry",
+            "[]",
+            "{}",
+            r#"{"records": {}}"#,
+            r#"{"records": []} x"#,
+        ] {
+            assert_eq!(Answer::parse(answer.as_bytes()), Err(NoAnswer), "{answer}");
+        }
+    }
+
+    #[test]
+    fn records_have_only_what_the_model_can_write() {
+        let unknown = "record 1: record: has a field that it can't have";
+        let wrong =
+            |field: &str| format!("record 1: {field}: is missing, or isn't what it has to be");
+        let as_type = |name: &str| changed(&[("summary", name)]);
 
         for (answer, error) in [
-            ("Sorry".to_owned(), NoAnswer::Shape.to_string()),
-            ("[]".to_owned(), NoAnswer::Shape.to_string()),
-            (r#"{"records": {}}"#.to_owned(), NoAnswer::Shape.to_string()),
-            (
-                r#"{"records": ["Sorry"]}"#.to_owned(),
-                NoAnswer::Shape.to_string(),
-            ),
+            (r#"{"records": ["Sorry"]}"#.to_owned(), wrong("type")),
             (answer(r#","backfill":true"#), unknown.to_owned()),
             (answer(r#","source":{}"#), unknown.to_owned()),
-            (
-                answer("").replace("summary", "contaminated"),
-                "record 1 has no valid `type`".to_owned(),
-            ),
-            (
-                answer("").replace("summary", "holding"),
-                "record 1 has no valid `type`".to_owned(),
-            ),
-            (
-                answer("").replace(r#""title":"Notes","#, ""),
-                "record 1 has no valid `title`".to_owned(),
-            ),
-            (
-                answer(r#","links":[1]"#),
-                "record 1 has no valid `links`".to_owned(),
-            ),
-            (
-                answer(r#","links":null"#),
-                "record 1 has no valid `links`".to_owned(),
-            ),
-            (
-                answer(r#","blocking":"no""#),
-                "record 1 has no valid `blocking`".to_owned(),
-            ),
+            (as_type("contaminated"), wrong("type")),
+            (as_type("holding"), wrong("type")),
+            (changed(&[(r#""title":"Notes","#, "")]), wrong("title")),
+            (changed(&[(r#""Notes""#, "7")]), wrong("title")),
+            (answer(r#","status":7"#), wrong("status")),
+            (answer(r#","links":[1]"#), wrong("links")),
+            (answer(r#","links":null"#), wrong("links")),
+            (answer(r#","blocking":"no""#), wrong("blocking")),
         ] {
-            assert_eq!(
-                Answer::parse(answer.as_bytes()).unwrap_err().to_string(),
-                error,
-                "{answer}"
-            );
+            assert_eq!(read(&answer), Err(error), "{answer}");
         }
     }
 
