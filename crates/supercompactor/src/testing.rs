@@ -1,6 +1,7 @@
 //! Made-up transcripts, git repos, and trees of files, some of which can't be read, for
 //! tests.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -26,6 +27,7 @@ use crate::index::follow::Followed;
 use crate::line::Entry;
 use crate::line::Line;
 use crate::line::Lines;
+use crate::log::AllLogs;
 use crate::process;
 use crate::projects::Transcript;
 
@@ -35,12 +37,15 @@ pub const CUT: &str = "<cut>";
 /// That marked sessions are held since this time, if there's one, as far as anything but a
 /// subject's own log says.
 pub fn holding(since: Option<DateTime<Utc>>) -> Holding {
-    Holding::in_store(&Ok(since), [])
+    Holding::in_store(&Ok(since), &AllLogs::new(BTreeMap::new()))
 }
 
 /// That there's no telling since when marked sessions are held.
 pub fn unsure() -> Holding {
-    Holding::in_store(&Err(Arc::new(NoHome.into())), [])
+    Holding::in_store(
+        &Err(Arc::new(NoHome.into())),
+        &AllLogs::new(BTreeMap::new()),
+    )
 }
 
 /// What `read` gives for the entry that `json`, on one line, is.

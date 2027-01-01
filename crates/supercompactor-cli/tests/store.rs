@@ -66,6 +66,18 @@ fn run(mut command: Command) -> Output {
         .unwrap()
 }
 
+/// What `command` prints, and what it says on stderr.
+fn succeed(command: Command) -> (String, String) {
+    let finished = run(command);
+
+    assert!(finished.status.success(), "{finished:?}");
+
+    (
+        String::from_utf8(finished.stdout).unwrap(),
+        String::from_utf8(finished.stderr).unwrap(),
+    )
+}
+
 /// Makes a store in `directory`.
 fn make_store(directory: &Path) {
     let made = run(program(directory, &["init", "store"]));
@@ -84,30 +96,39 @@ fn git(directory: &Path, arguments: &[&str]) {
     assert!(done.status.success(), "{done:?}");
 }
 
-/// Commits `log` as the log of `alpha`, whatever is in it.
-fn commit_log(directory: &Path, log: &str) {
-    std::fs::create_dir_all(directory.join("store/alpha")).unwrap();
-    std::fs::write(directory.join("store/alpha/log.jsonl"), log).unwrap();
+/// Commits `log` as the log of this subject, whatever is in it.
+fn commit_log_of(directory: &Path, subject: &str, log: &str) {
+    let of_subject = directory.join("store").join(subject);
+
+    std::fs::create_dir_all(&of_subject).unwrap();
+    std::fs::write(of_subject.join("log.jsonl"), log).unwrap();
 
     git(directory, &["add", "--all"]);
-    git(directory, &["commit", "--message=Log"]);
+    git(directory, &["commit", "--allow-empty", "--message=Log"]);
+}
+
+/// Commits `log` as the log of `alpha`, whatever is in it.
+fn commit_log(directory: &Path, log: &str) {
+    commit_log_of(directory, "alpha", log);
 }
 
 /// Commits a log of `beta` that says since when sessions are held.
 fn commit_switch_on(directory: &Path, since: &str) {
     let switch_on = format!(
-        r#"{{"subject":"beta","type":"holding","topic":"holding","title":"On","text":"On.","time":"2026-12-01T00:00:00Z","audience":"team","enforce_from":"{since}"}}"#
+        concat!(
+            r#"{{"subject":"beta","type":"holding","topic":"holding","title":"On","text":"On.""#,
+            r#","time":"2026-12-01T00:00:00Z","audience":"team","enforce_from":"{}"}}"#,
+            "\n"
+        ),
+        since
     );
 
-    std::fs::create_dir_all(directory.join("store/beta")).unwrap();
-    std::fs::write(
-        directory.join("store/beta/log.jsonl"),
-        format!("{switch_on}\n"),
-    )
-    .unwrap();
+    commit_log_of(directory, "beta", &switch_on);
+}
 
-    git(directory, &["add", "--all"]);
-    git(directory, &["commit", "--message=Log"]);
+/// The log of `alpha`.
+fn read_log(directory: &Path) -> String {
+    std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap()
 }
 
 /// The JSON of a mark on `local_1` for this reason.
@@ -115,6 +136,20 @@ fn mark(reason: &str) -> String {
     format!(
         r#"{{"subject":"alpha","type":"contaminated","topic":"notes","title":"Notes","text":"Text","time":"2026-12-01T12:00:00Z","audience":"team","session":"local_1","reason":"{reason}","state":"contaminated"}}"#
     )
+}
+
+/// A log that has the mark on `local_1` for its stop `m1`, and then a summary of the session, but
+/// not since when marked sessions are held.
+fn marked_log() -> String {
+    let stop = r#"{"message":"m1","time":"2026-12-01T12:00:00Z","transcript":"t1"}"#;
+    let marked = mark("refusal").replace(r#""state""#, &format!(r#""evidence":[{stop}],"state""#));
+    let summary = concat!(
+        r#"{"subject":"alpha","type":"summary","topic":"work","title":"Work","text":"Took notes.""#,
+        r#","time":"2026-12-01T13:00:00Z","audience":"team""#,
+        r#","source":{"session":"local_1","transcript":"t1"}}"#,
+    );
+
+    format!("{marked}\n{summary}\n")
 }
 
 /// What `contamination list` prints as JSON, by this name of `contamination`.
@@ -351,11 +386,11 @@ fn write_stops(directory: &Path, stops: &[&str]) {
     .unwrap();
 }
 
-/// Starts to scan that session, and has this script told of new stops. `slow` is the command of
-/// git that's slow.
-fn start_scan(directory: &Path, script: &str, slow: &str) -> Child {
+/// Scans that session, and has this script told of new stops.
+fn scan(directory: &Path, script: &str) -> Command {
     let listener = format!("sh -c '{script}'");
-    let mut scan = program(
+
+    program(
         directory,
         &[
             "contamination",
@@ -367,7 +402,13 @@ fn start_scan(directory: &Path, script: &str, slow: &str) -> Child {
             "--on-contamination",
             &listener,
         ],
-    );
+    )
+}
+
+/// Starts to scan that session, and has this script told of new stops. `slow` is the command of
+/// git that's slow.
+fn start_scan(directory: &Path, script: &str, slow: &str) -> Child {
+    let mut scan = scan(directory, script);
     scan.env(SLOW, slow).stdout(Stdio::null());
 
     process::start(&mut scan).unwrap()
@@ -524,57 +565,44 @@ fn scan_tells_and_marks_even_if_the_other_cant_be_done() {
     assert_eq!(log.lines().count(), 3);
 }
 
-/// Programs from before marks had reasons take every mark for a stopped reply's.
-/// A machine without the setting has to hold a new subject's stopped session too, before the stop is
-/// recorded and after.
-#[test]
-fn holding_counts_for_every_subject_if_any_log_says_it_is_on() {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = directory.path();
-    let run = |arguments: &[&str]| {
-        let finished = run(program(directory, arguments));
-
-        assert!(finished.status.success(), "{finished:?}");
-
-        String::from_utf8(finished.stdout).unwrap()
-    };
-
-    make_store(directory);
-    write_stops(directory, &["m1"]);
-    commit_switch_on(directory, "2026-12-01T00:00:00Z");
-
-    // This was read from the session after the stop.
-    commit_log(
+/// What `turns` prints of that session.
+fn read_turns(directory: &Path) -> Command {
+    program(
         directory,
-        r#"{"subject":"alpha","type":"summary","topic":"notes","title":"Notes","text":"Text","time":"2026-12-01T13:00:00Z","audience":"team","source":{"session":"local_1","transcript":"t1"}}
-"#,
-    );
-
-    let is_held = || {
-        let turns = run(&[
+        &[
             "claude-code",
             "turns",
             "local_1",
-            "--subject=alpha",
             "--sessions-dir=records",
             "--projects-dir=projects",
-        ]);
+        ],
+    )
+}
 
-        turns.starts_with("[flagged")
-    };
+/// A machine without the setting has to hold a new subject's stopped session too, before the stop
+/// is recorded and after.
+#[test]
+fn turns_holds_a_stopped_session_if_any_log_says_that_holding_is_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let is_held = || succeed(read_turns(directory)).0.starts_with("[flagged");
+
+    make_store(directory);
+    write_stops(directory, &["m1"]);
+
+    assert!(!is_held());
+
+    commit_switch_on(directory, "2026-12-01T00:00:00Z");
 
     assert!(is_held());
-    assert!(run(&["snapshot", "--subject=alpha"]).contains("Notes"));
 
-    let scan = start_scan(directory, TELL, "").wait().unwrap();
+    let scanned = start_scan(directory, TELL, "").wait().unwrap();
 
-    assert!(scan.success());
+    assert!(scanned.success());
     assert!(is_held());
-    assert!(!run(&["snapshot", "--subject=alpha"]).contains("Notes"));
-    assert!(list(directory, "contamination").contains(r#""held": true"#));
 
     // The Python goes by this log alone.
-    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+    let log = read_log(directory);
 
     assert!(
         log.contains(r#""enforce_from":"2026-12-01T00:00:00Z""#),
@@ -582,6 +610,98 @@ fn holding_counts_for_every_subject_if_any_log_says_it_is_on() {
     );
 }
 
+/// The Python marks a session on a machine without the setting, and says nothing of since when.
+#[test]
+fn list_and_snapshot_hold_a_marked_session_if_any_log_says_that_holding_is_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    let look = || {
+        let of_alpha = |command: &[&str]| {
+            succeed(program(
+                directory,
+                &[command, &["--subject=alpha"]].concat(),
+            ))
+            .0
+        };
+
+        (
+            of_alpha(&["contamination", "list"]).contains("held"),
+            of_alpha(&["snapshot"]).contains("Took notes"),
+        )
+    };
+
+    make_store(directory);
+    commit_log(directory, &marked_log());
+
+    assert_eq!(look(), (false, true));
+
+    commit_switch_on(directory, "2026-12-01T00:00:00Z");
+
+    assert_eq!(look(), (true, false));
+}
+
+/// Another subject's log that can't be read could say an earlier time. That holds every marked
+/// session here, and the subject's own log still gets the time that's known, for the Python.
+#[test]
+fn commands_say_if_another_log_leaves_since_when_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    let run = |mut command: Command| {
+        command.env("SUPERCOMPACTOR_ENFORCE_FLAGS_FROM", "2026-12-01");
+        commit_log(directory, &marked_log());
+
+        succeed(command).1
+    };
+
+    make_store(directory);
+    write_stops(directory, &["m1"]);
+
+    let assert_says = |command: Command| {
+        let called = format!("{command:?}");
+        let error = run(command);
+
+        assert!(
+            error.contains("every mark holds its session: line 1 of beta/log.jsonl"),
+            "{called}: {error}"
+        );
+    };
+
+    for commit_unreadable in [
+        (|directory| commit_log_of(directory, "beta", "{\n")) as fn(&Path),
+        |directory| commit_switch_on(directory, "soon"),
+    ] {
+        commit_unreadable(directory);
+
+        for command in [
+            program(directory, &["contamination", "list", "--subject=alpha"]),
+            program(directory, &["snapshot", "--subject=alpha"]),
+        ] {
+            assert_says(command);
+        }
+
+        for command in [
+            scan(directory, TELL),
+            decide(directory, "hold", &[]),
+            decide(directory, "clear", &[]),
+        ] {
+            assert_says(command);
+
+            let log = read_log(directory);
+
+            assert!(
+                log.contains(r#""enforce_from":"2026-12-01T00:00:00Z""#),
+                "{log}"
+            );
+        }
+    }
+
+    // A broken line could be a mark on this session, so then `turns` only says that.
+    assert_says(read_turns(directory));
+}
+
+/// Programs from before marks had reasons take every mark for a stopped reply's.
 #[test]
 fn flag_list_has_only_stopped_replies_by_the_early_names() {
     let directory = tempfile::tempdir().unwrap();

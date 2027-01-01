@@ -475,7 +475,7 @@ pub struct Marks<'a> {
     /// Why the log may have more marks than these, if so.
     unreadable: Option<&'a UnreadableLog>,
 
-    /// Since when they're held, as the log has it.
+    /// Since when they're held, as the log has it in a way that can be read.
     recorded: Option<DateTime<Utc>>,
 
     /// Since when they're held, as the whole store and the machine have it.
@@ -623,7 +623,7 @@ impl<'a> Marks<'a> {
             Verdict::Held { doubt }
         } else if is_held(self.switched_on()) {
             Verdict::Held {
-                doubt: self.holding.doubt().map(Doubt::Holding),
+                doubt: self.holding.doubt().map(|doubt| Doubt::Holding(doubt)),
             }
         } else {
             Verdict::Free {
@@ -1155,26 +1155,16 @@ mod tests {
     #[test]
     fn judge_goes_by_the_first_switch_on_in_the_log() {
         let marked = mark(20, "contaminated", &[&stop("m-1", &at(12))], "");
-        let ancient = mark(
-            20,
-            "contaminated",
-            &[&stop("m-1", "0001-01-01T00:00:00Z")],
-            "",
-        );
 
-        let verdict = |times: &[&str], marked: &String| {
-            let switches = times.iter().map(|time| switch_on(time));
+        let verdict = |hours: &[u32]| {
+            let switches = hours.iter().map(|hour| switch_on(&at(*hour)));
             let lines: Vec<String> = switches.chain([marked.clone()]).collect();
 
             verdict(&marks_with(&lines, &NEVER), "local_1")
         };
 
-        assert_eq!(verdict(&[&at(13), &at(12), &at(14)], &marked), "held");
-        assert_eq!(verdict(&[&at(13), &at(14)], &marked), "free");
-
-        // One that can't be read could be from before every stop.
-        assert_eq!(verdict(&[&at(13), "soon"], &ancient), "held");
-        assert_eq!(verdict(&[&at(13)], &ancient), "free");
+        assert_eq!(verdict(&[13, 12, 14]), "held");
+        assert_eq!(verdict(&[13, 14]), "free");
     }
 
     #[test]

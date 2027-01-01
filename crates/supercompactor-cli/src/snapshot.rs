@@ -48,9 +48,8 @@ fn read_views(
     subjects: Vec<Subject>,
     environment: &Environment,
 ) -> anyhow::Result<Vec<View>> {
-    let all = store.subjects()?;
-    let logs = store.logs(&all)?;
-    let holding = usage::read_holding(environment, logs.values());
+    let logs = store.all_logs()?;
+    let holding = usage::read_holding(environment, &logs);
     let sessions = Records::of(environment)?;
 
     subjects

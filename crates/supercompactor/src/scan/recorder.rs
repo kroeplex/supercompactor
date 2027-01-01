@@ -7,6 +7,7 @@ use crate::history::History;
 use crate::holding;
 use crate::holding::Holding;
 use crate::holding::Setting;
+use crate::holding::Unsure;
 use crate::id::Id;
 use crate::log::Log;
 use crate::log::UnreadableLog;
@@ -51,6 +52,10 @@ pub struct Recorded {
     /// The store's cursor after that, or `None` if there was nothing new.
     pub cursor: Option<String>,
 
+    /// Why there's no telling since when marked sessions are held, if there isn't. Then every mark
+    /// holds, but another machine may know nothing of that.
+    pub doubt: Option<Arc<Unsure>>,
+
     pub problems: Vec<Problem>,
 }
 
@@ -61,6 +66,9 @@ struct News {
 
     /// The messages of the stops that nobody was told of.
     stops: Vec<Text>,
+
+    /// Why there's no telling since when marked sessions are held, if there isn't.
+    doubt: Option<Arc<Unsure>>,
 }
 
 /// Records what's new of the mark on one session of a subject.
@@ -99,11 +107,10 @@ impl<'a> Recorder<'a> {
 
     /// The subject's log, if all of it can be read, and since when marked sessions are held.
     fn read_log(&self) -> Result<(Log, Holding), RecordError> {
-        let subjects = self.store.subjects()?;
-        let mut logs = self.store.logs(&subjects)?;
-        let holding = Holding::in_store(self.setting, logs.values());
+        let logs = self.store.all_logs()?;
+        let holding = Holding::in_store(self.setting, &logs);
 
-        let log = logs.remove(self.subject).unwrap_or_default();
+        let log = logs.into_log(self.subject);
         log.whole()?;
 
         Ok((log, holding))
@@ -131,6 +138,7 @@ impl<'a> Recorder<'a> {
         Ok(News {
             records: switch_on.into_iter().chain(mark).collect(),
             stops: change.map_or_else(Vec::new, |change| change.new_stops),
+            doubt: holding.doubt().cloned(),
         })
     }
 
@@ -142,10 +150,15 @@ impl<'a> Recorder<'a> {
         history: &History<'_>,
         call: Option<&Evidence>,
     ) -> Result<Recorded, RecordError> {
-        let mut recorded = Recorded::default();
-
         // There's rarely anything new, and it takes no lock to see that.
-        if !self.find_news(history, call)?.records.is_empty() {
+        let news = self.find_news(history, call)?;
+
+        let mut recorded = Recorded {
+            doubt: news.doubt,
+            ..Recorded::default()
+        };
+
+        if !news.records.is_empty() {
             let store = self.store.lock()?;
 
             // Somebody can have recorded the same meanwhile, or have cleared the mark.

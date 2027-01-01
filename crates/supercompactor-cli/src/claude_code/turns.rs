@@ -1,6 +1,5 @@
 //! `claude-code turns`: what was said in a session, for a model that summarizes it.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
@@ -70,15 +69,14 @@ impl TurnsArguments {
         let session = &self.session.id;
 
         let readable = if let Some(store) = self.store.open_any(environment)? {
-            let subjects = store.subjects()?;
-            let logs = store.logs(&subjects)?;
-            let holding = usage::read_holding(environment, logs.values());
+            let logs = store.all_logs()?;
+            let holding = usage::read_holding(environment, &logs);
 
-            readable::readable(&logs, &holding, session, history)
+            readable::readable(Some(&logs), &holding, session, history)
         } else {
             let holding = Holding::without_store(&usage::read_setting(environment));
 
-            readable::readable(&BTreeMap::new(), &holding, session, history)
+            readable::readable(None, &holding, session, history)
         };
 
         Ok(readable?)

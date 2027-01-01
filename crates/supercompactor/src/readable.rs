@@ -1,19 +1,17 @@
 //! What may be read of a session: nothing while a mark holds it, and once a person cleared
 //! that, only what came since.
 
-use std::collections::BTreeMap;
-
 use chrono::DateTime;
 use chrono::Utc;
 
 use crate::history::History;
 use crate::holding::Holding;
 use crate::id::Id;
+use crate::log::AllLogs;
 use crate::log::Log;
 use crate::marks::Doubt;
 use crate::marks::Marks;
 use crate::marks::Verdict;
-use crate::name::Subject;
 use crate::record::Text;
 use crate::scan;
 use crate::time::Moment;
@@ -66,11 +64,11 @@ fn concerns(log: &Log, session: &Text) -> bool {
     unreadable.is_some() || Marks::new(log, &Holding::NEVER).is_marked(session)
 }
 
-/// What may be read of a session, by these logs of all subjects of a store, or none without one. It
-/// goes by each log with a mark on it, whatever the subject, and by each that can't be read in full.
-/// A stop in its transcripts counts also if nothing has recorded it.
+/// What may be read of a session, by the logs of a store, if there's one. It goes by each log with a
+/// mark on it, whatever the subject, and by each that can't be read in full. A stop in its
+/// transcripts counts also if nothing has recorded it.
 pub fn readable<'a>(
-    logs: &BTreeMap<&Subject, Log>,
+    logs: Option<&AllLogs>,
     holding: &Holding,
     session: &Id,
     history: &'a History<'a>,
@@ -78,7 +76,11 @@ pub fn readable<'a>(
     let name = scan::name(session);
     let nothing_known = Log::default();
 
-    let mut judging: Vec<&Log> = logs.values().filter(|log| concerns(log, &name)).collect();
+    let mut judging: Vec<&Log> = logs
+        .iter()
+        .flat_map(|logs| logs.iter())
+        .filter(|log| concerns(log, &name))
+        .collect();
 
     if judging.is_empty() {
         judging.push(&nothing_known);
@@ -118,28 +120,22 @@ mod tests {
     use super::*;
 
     use std::sync::Arc;
-    use std::sync::LazyLock;
 
     use crate::environment::NoHome;
     use crate::holding::Setting;
     use crate::log::OfBranch;
     use crate::log::UnreadableLog;
+    use crate::name::Subject;
     use crate::testing;
     use crate::testing::Session;
     use crate::time;
-
-    /// The subjects that a store has logs of.
-    static SUBJECTS: LazyLock<[Subject; 3]> =
-        LazyLock::new(|| ["alpha", "beta", "gamma"].map(|name| Subject::parse(name).unwrap()));
-
-    type Store = BTreeMap<&'static Subject, Log>;
 
     /// From when on a session may be read, or if it's held, when it was first stopped.
     type Read = Result<Option<DateTime<Utc>>, Option<DateTime<Utc>>>;
 
     /// A store with these logs, of `alpha`, `beta` and `gamma`. Each is its lines, or `None` if it
     /// can't be read.
-    fn store(logs: &[Option<&[String]>]) -> Store {
+    fn store(logs: &[Option<&[String]>]) -> AllLogs {
         let log = |lines: &Option<&[String]>| {
             Log::new(vec![OfBranch {
                 name: "main".into(),
@@ -149,7 +145,9 @@ mod tests {
             }])
         };
 
-        SUBJECTS.iter().zip(logs.iter().map(log)).collect()
+        let subjects = ["alpha", "beta", "gamma"].map(|name| Subject::parse(name).unwrap());
+
+        AllLogs::new(subjects.into_iter().zip(logs.iter().map(log)).collect())
     }
 
     fn day(day: u32) -> DateTime<Utc> {
@@ -200,14 +198,16 @@ mod tests {
     }
 
     /// What may be read of `local_1`, by these logs of a store, on a machine with this setting.
-    fn read(store: &Store, setting: &Setting, session: &Session) -> Result<Read, Untold> {
+    fn read(store: &AllLogs, setting: &Setting, session: &Session) -> Result<Read, Untold> {
         let id = Id::parse("local_1").unwrap();
-        let holding = Holding::in_store(setting, store.values());
+        let holding = Holding::in_store(setting, store);
 
-        Ok(match readable(store, &holding, &id, &session.history())? {
-            Readable::Free(permit) => Ok(permit.cleared()),
-            Readable::Nothing(stopped) => Err(stopped),
-        })
+        Ok(
+            match readable(Some(store), &holding, &id, &session.history())? {
+                Readable::Free(permit) => Ok(permit.cleared()),
+                Readable::Nothing(stopped) => Err(stopped),
+            },
+        )
     }
 
     /// What may be read of it without a store.
@@ -215,7 +215,7 @@ mod tests {
         let id = Id::parse("local_1").unwrap();
         let holding = Holding::without_store(setting);
 
-        match readable(&Store::new(), &holding, &id, &session.history()).unwrap() {
+        match readable(None, &holding, &id, &session.history()).unwrap() {
             Readable::Free(permit) => Ok(permit.cleared()),
             Readable::Nothing(stopped) => Err(stopped),
         }
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn readable_goes_by_the_log_of_a_store() {
-        let read = |store: &Store, setting, days: &[u32]| {
+        let read = |store: &AllLogs, setting, days: &[u32]| {
             read(store, &setting, &stopped_on(days)).unwrap()
         };
         let held = store(&[Some(&[switch_on(1), mark(2, "contaminated")])]);

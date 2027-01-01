@@ -181,7 +181,8 @@ impl ListedMark {
     }
 }
 
-/// The marks in `log` on a machine with these sessions, the one with the latest record first. If the log can't be read in full, each holds its session.
+/// The marks in `log` on a machine with these sessions, the one with the latest record first. If
+/// the log can't be read in full, each holds its session.
 pub fn list(
     log: &Log,
     holding: &Holding,

@@ -9,6 +9,8 @@ use crate::environment::Environment;
 use crate::environment::NoHome;
 use crate::files::Place;
 use crate::files::Unreadable;
+use crate::log::AllLogs;
+use crate::log::LinePlace;
 use crate::log::Log;
 use crate::log::UnreadableLog;
 use crate::name::Slug;
@@ -42,6 +44,19 @@ pub enum Unsure {
     /// What can't be read of a log could say an earlier time.
     #[error(transparent)]
     Log(#[from] Arc<UnreadableLog>),
+
+    /// A record of it can't be read, such as a newer version's.
+    #[error("{0} says since when, but not in a way that can be read")]
+    Record(LinePlace),
+}
+
+impl Unsure {
+    /// Why this log could say an earlier time than what can be read of it, if it could.
+    fn of(log: &Log) -> Option<Self> {
+        let of_record = || log.unknown_switch_on().cloned().map(Self::Record);
+
+        log.whole().err().map(Self::Log).or_else(of_record)
+    }
 }
 
 /// Since when marked sessions are held, as it's set on this machine, or `None` if it isn't.
@@ -67,19 +82,14 @@ impl Holding {
     /// Since when they are in a store with these logs, on a machine with this setting. That's the
     /// earliest time that any of them says, whatever its subject. Otherwise, a new subject's
     /// stopped session wouldn't be held on a machine without the setting.
-    pub fn in_store<'a>(setting: &Setting, logs: impl IntoIterator<Item = &'a Log>) -> Self {
-        let logs: Vec<&Log> = logs.into_iter().collect();
+    pub fn in_store(setting: &Setting, logs: &AllLogs) -> Self {
         let set = setting.as_ref().ok().copied().flatten();
-        let recorded = logs.iter().filter_map(|log| log.switched_on());
-        let unreadable = logs.iter().find_map(|log| log.whole().err());
+        let recorded = logs.iter().filter_map(Log::switched_on);
+        let of_logs = || logs.iter().find_map(Unsure::of).map(Arc::new);
 
         Self {
             since: recorded.chain(set).min(),
-            doubt: setting
-                .as_ref()
-                .err()
-                .cloned()
-                .or_else(|| Some(Arc::new(Unsure::Log(unreadable?)))),
+            doubt: setting.as_ref().err().cloned().or_else(of_logs),
         }
     }
 
@@ -101,8 +111,8 @@ impl Holding {
     }
 
     /// Why they could be held from an earlier time on, if they could. Every mark holds then.
-    pub fn doubt(&self) -> Option<&Unsure> {
-        self.doubt.as_deref()
+    pub fn doubt(&self) -> Option<&Arc<Unsure>> {
+        self.doubt.as_ref()
     }
 }
 
@@ -259,6 +269,18 @@ mod tests {
         }
     }
 
+    /// The logs of a store, whatever their subjects are called.
+    fn all(logs: Vec<Log>) -> AllLogs {
+        let subject = |index: usize| Subject::parse(&format!("s{index}")).unwrap();
+
+        AllLogs::new(
+            logs.into_iter()
+                .enumerate()
+                .map(|(index, log)| (subject(index), log))
+                .collect(),
+        )
+    }
+
     /// The log with these lines, or one that can't be read in full.
     fn log(lines: Option<&[String]>) -> Log {
         Log::new(vec![OfBranch {
@@ -299,6 +321,7 @@ mod tests {
             (Some(2), vec![log(&[3]), log(&[5])], Some(2)),
         ] {
             let parse = |day: Option<u32>| day.and_then(|day| time::parse(&time(day)));
+            let logs = all(logs);
             let holding = Holding::in_store(&Ok(parse(set)), &logs);
 
             assert_eq!(holding.since(), parse(expected), "{set:?}, {logs:?}");
@@ -311,20 +334,23 @@ mod tests {
         let day = "2026-12-03T12:00:00Z";
         let known = || log(Some(&[switch_on(day)]));
 
-        for (setting, logs) in [
-            (Ok(None), vec![known(), log(None)]),
-            (Err(Arc::new(NoHome.into())), vec![known()]),
+        for (setting, logs, why) in [
+            (Ok(None), vec![known(), log(None)], "gone"),
+            (Err(Arc::new(NoHome.into())), vec![known()], "home"),
+            // A newer version's record.
+            (
+                Ok(None),
+                vec![known(), log(Some(&[switch_on("soon")]))],
+                "line 1 of alpha/log.jsonl on main",
+            ),
         ] {
-            let holding = Holding::in_store(&setting, &logs);
+            let holding = Holding::in_store(&setting, &all(logs));
+            let doubt = holding.doubt().unwrap().to_string();
 
+            // What's known still has to be recorded.
             assert_eq!(holding.since(), time::parse(day));
-            assert!(holding.doubt().is_some());
+            assert!(doubt.contains(why), "{doubt}");
         }
-
-        // A record of it that can't be read, such as a newer version's.
-        let holding = Holding::in_store(&Ok(None), &[log(Some(&[switch_on("soon")]))]);
-
-        assert_eq!(holding.since(), Some(DateTime::<Utc>::MIN_UTC));
     }
 
     #[test]

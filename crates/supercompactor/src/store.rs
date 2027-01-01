@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::git::Git;
 use crate::git::GitError;
 use crate::git::Refs;
+use crate::log::AllLogs;
 use crate::log::Log;
 use crate::log::OfBranch;
 use crate::log::UnreadableLog;
@@ -427,7 +428,7 @@ impl Store {
     }
 
     /// The log of each of `subjects`, from every branch. One without a log has an empty one.
-    pub fn logs<'a>(
+    pub(crate) fn logs<'a>(
         &self,
         subjects: &'a BTreeSet<Subject>,
     ) -> Result<BTreeMap<&'a Subject, Log>, StoreError> {
@@ -459,6 +460,18 @@ impl Store {
             .into_iter()
             .map(|(subject, of_branches)| (subject, Log::new(of_branches)))
             .collect())
+    }
+
+    /// The logs of all subjects with one on any branch.
+    pub fn all_logs(&self) -> Result<AllLogs, StoreError> {
+        let subjects = self.subjects()?;
+        let logs = self.logs(&subjects)?;
+
+        Ok(AllLogs::new(
+            logs.into_iter()
+                .map(|(subject, log)| (subject.clone(), log))
+                .collect(),
+        ))
     }
 }
 

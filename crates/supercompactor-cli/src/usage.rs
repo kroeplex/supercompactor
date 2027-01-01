@@ -8,7 +8,7 @@ use supercompactor::holding;
 use supercompactor::holding::Holding;
 use supercompactor::holding::Setting;
 use supercompactor::holding::Unsure;
-use supercompactor::log::Log;
+use supercompactor::log::AllLogs;
 use supercompactor::name::Subject;
 use supercompactor::store::Store;
 
@@ -25,7 +25,7 @@ pub fn parse_subject(text: &str) -> Result<Subject, &'static str> {
 }
 
 /// Says on stderr what it means that there's no telling since when marked sessions are held.
-fn warn(doubt: &Unsure) {
+pub fn warn(doubt: &Unsure) {
     eprintln!("supercompactor: every mark holds its session: {doubt}");
 }
 
@@ -40,12 +40,8 @@ pub fn read_setting(environment: &Environment) -> Setting {
     setting
 }
 
-/// Reads since when marked sessions are held in the store that has these logs, which are those of
-/// all its subjects.
-pub fn read_holding<'a>(
-    environment: &Environment,
-    logs: impl IntoIterator<Item = &'a Log>,
-) -> Holding {
+/// Reads since when marked sessions are held in the store that has these logs.
+pub fn read_holding(environment: &Environment, logs: &AllLogs) -> Holding {
     let holding = Holding::in_store(&holding::setting(environment), logs);
 
     if let Some(doubt) = holding.doubt() {

@@ -113,10 +113,9 @@ pub fn run(
     // Until the decision is in the store, nothing else can come in that it doesn't know of.
     let locked = store.lock()?;
 
-    let subjects = store.subjects()?;
-    let mut logs = store.logs(&subjects)?;
-    let holding = usage::read_holding(environment, logs.values());
-    let log = logs.remove(&target.subject).unwrap_or_default();
+    let logs = store.all_logs()?;
+    let holding = usage::read_holding(environment, &logs);
+    let log = logs.into_log(&target.subject);
 
     // What's missing could be a mark.
     log.whole()?;

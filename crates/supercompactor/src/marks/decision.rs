@@ -240,9 +240,8 @@ impl<'a> Marks<'a> {
 mod tests {
     use super::*;
 
-    use std::sync::LazyLock;
-
     use std::slice;
+    use std::sync::LazyLock;
 
     use chrono::DateTime;
 
