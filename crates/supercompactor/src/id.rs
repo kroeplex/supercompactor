@@ -60,7 +60,7 @@ mod tests {
     }
 
     #[test]
-    fn not_an_id_shows_the_text() {
+    fn parse_shows_the_text_that_it_refuses() {
         assert_eq!(
             NotAnId("../a\n".to_owned()).to_string(),
             r"not a session ID: '../a\n'"

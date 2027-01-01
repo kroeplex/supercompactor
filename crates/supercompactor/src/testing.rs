@@ -32,6 +32,7 @@ impl Locked {
         use std::os::unix::fs::PermissionsExt as _;
 
         let permissions = std::fs::Permissions::from_mode(mode);
+
         std::fs::set_permissions(&self.0, permissions).unwrap();
     }
 }
