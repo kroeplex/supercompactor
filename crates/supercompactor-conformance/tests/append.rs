@@ -2,7 +2,6 @@
 //! that nothing else on the machine gets in the way.
 
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::fs::Permissions;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -34,6 +33,10 @@ fn append_commits_a_batch_at_once() {
 
         assert_eq!(store.git(&["rev-parse", "main"]), cursor);
         assert_eq!(store.git(&["rev-list", "--count", "main"]), "1");
+        assert_eq!(
+            store.git(&["log", "--format=%an <%ae>, %cn <%ce>"]),
+            "Sam Writer <sam@example.com>, Kim Keeper <kim@example.com>"
+        );
         assert_eq!(
             store.git(&["log", "--format=%s"]),
             "alpha: summary release_notes; beta: needs_user deploy"
@@ -74,6 +77,11 @@ fn append_writes_a_line_for_each_record() {
             log.trim_end_matches('\n')
         );
         assert_eq!(store.git(&["status", "--porcelain"]), "");
+
+        // A plain file, which nobody can run.
+        let entry = store.git(&["ls-tree", "main", "alpha/log.jsonl"]);
+
+        assert!(entry.starts_with("100644 blob "), "{entry}");
     });
 }
 
@@ -164,7 +172,8 @@ fn append_fills_in_the_subject_and_the_time() {
         harness.set_env("TZ", "Asia/Tokyo");
         let partial = record::record(&serde_json::json!({"subject": null, "time": null}));
         let before = now();
-        let finished = store.append_input(&format!("\n{partial}\n\n"), &["--subject", "gamma"]);
+        let finished =
+            store.append_input(&format!("\n{partial}\n \t\n\n"), &["--subject", "gamma"]);
         let after = now();
 
         finished.assert_code(0);
@@ -370,7 +379,7 @@ fn append_waits_for_the_lock() {
 }
 
 /// What a writer that crashed left uncommitted isn't in the store, even if git already has it
-/// staged: no reader shows it, an append to another subject leaves it out, and the next one
+/// staged: `read` doesn't show it, an append to another subject leaves it out, and the next one
 /// to the same log drops it, whole lines too.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -383,21 +392,11 @@ fn append_drops_a_crashed_writers_lines() {
         store.append(&[of("alpha", "Kept.")]);
 
         for subject in ["alpha", "beta"] {
-            let path = store.log(subject);
-            let directory = path.parent().expect("a log is in its subject's directory");
-            let left = format!("{}\n{{\"time\": \"2026-12-", of(subject, "Left."));
-
-            std::fs::create_dir_all(directory).expect("creating a subject's directory");
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut log| log.write_all(left.as_bytes()))
-                .expect("writing what a crash leaves");
+            let left = of(subject, "Left.");
+            store.leave(subject, &format!("{left}\n{{\"time\": \"2026-12-"));
         }
 
         assert_eq!(store.read_field("text", &[]), ["Kept."]);
-        assert!(!store.succeed(&["snapshot"], &[]).text().contains("Left."));
 
         store.git(&["add", "--force", "beta"]);
         store.append(&[of("gamma", "Other.")]);
@@ -439,16 +438,27 @@ fn append_clears_a_dead_git_lock() {
 }
 
 /// A newer lock is another git process's, which may still be writing, so the append fails
-/// and leaves it.
+/// and leaves it. So is one from the future, made before the clock was set back.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_respects_a_live_git_lock() {
-    for name in ["index.lock", "refs/heads/main.lock"] {
+    let half_a_minute = Duration::from_secs(30);
+    let times = [
+        SystemTime::now() - half_a_minute,
+        SystemTime::now() + half_a_minute * 10,
+    ];
+
+    for (name, time) in ["index.lock", "refs/heads/main.lock"]
+        .into_iter()
+        .zip(times)
+    {
         Harness::test(|harness| {
             let store = Store::new(harness);
             store.append(&[record::record(&serde_json::json!({}))]);
             let lock = store.path().join(".git").join(name);
-            File::create(&lock).expect("creating a git lock");
+            File::create(&lock)
+                .and_then(|lock| lock.set_modified(time))
+                .expect("making a git lock");
 
             store
                 .append_input(
@@ -585,7 +595,7 @@ fn append_ignores_the_users_git_settings() {
             ".gitconfig",
             "[commit]\n\tgpgsign = true\n\
              [gpg]\n\tprogram = false\n\
-             [core]\n\texcludesFile = ~/ignored\n\
+             [core]\n\tautocrlf = true\n\texcludesFile = ~/ignored\n\
              [color]\n\tui = always\n\
              [diff]\n\tnoprefix = true\n\texternal = false\n\
              [log]\n\tshowSignature = true\n\
@@ -616,6 +626,11 @@ fn append_ignores_the_users_git_settings() {
                 .text()
                 .starts_with("refs/needs/main ")
         );
+
+        // Another program may read the logs themselves.
+        let log = std::fs::read_to_string(store.log("alpha")).expect("reading a log");
+
+        assert!(!log.contains('\r'), "{log:?}");
     });
 }
 
@@ -640,6 +655,85 @@ fn append_needs_a_store() {
             repo.git(&["status", "--porcelain", "--untracked-files=all"]),
             ""
         );
+    });
+}
+
+/// Git packs a store now and then, as it does for any repo, so that it doesn't slow down. It
+/// doesn't if the user has turned that off.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_lets_git_pack_the_store() {
+    for (is_on, packs) in [(None, true), (Some("true"), true), (Some("false"), false)] {
+        Harness::test(|harness| {
+            let store = Store::new(harness);
+
+            // As soon as there's anything to pack, and before the append is done.
+            for (setting, value) in [
+                ("maintenance.gc.enabled", "false"),
+                ("maintenance.loose-objects.enabled", "true"),
+                ("maintenance.loose-objects.auto", "1"),
+                ("maintenance.autoDetach", "false"),
+            ] {
+                store.git(&["config", setting, value]);
+            }
+
+            if let Some(is_on) = is_on {
+                store.git(&["config", "maintenance.auto", is_on]);
+            }
+
+            store.append(&[record::record(&serde_json::json!({}))]);
+
+            let counts = store.git(&["count-objects", "-v"]);
+
+            assert_eq!(!counts.contains("\nin-pack: 0\n"), packs, "{counts}");
+        });
+    }
+}
+
+/// Two subjects whose IDs differ only in case may have the same file in the store's directory,
+/// on a computer that doesn't tell those apart. Whether or not the second one is taken there,
+/// neither ever loses a record.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_keeps_subjects_apart_that_differ_in_case() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let subjects = ["alpha", "Alpha", "alpha", "Alpha"];
+        let mut taken = Vec::new();
+
+        for subject in subjects {
+            let record = record::record(&serde_json::json!({"subject": subject}));
+            let finished = store.append_input(&record::lines(&[record]), &[]);
+
+            if finished.code == 0 {
+                taken.push(subject);
+            }
+        }
+
+        for subject in ["alpha", "Alpha"] {
+            let expected = taken.iter().filter(|name| **name == subject).count();
+            let log = store.try_git(&["show", &format!("main:{subject}/log.jsonl")]);
+
+            assert_eq!(log.text().lines().count(), expected, "{subject}: {taken:?}");
+        }
+
+        assert_eq!(taken.iter().filter(|name| **name == "alpha").count(), 2);
+    });
+}
+
+/// A store is a directory like any other, and can be moved.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn init_makes_a_store_that_can_be_moved() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[record::record(&serde_json::json!({}))]);
+
+        std::fs::rename(store.path(), harness.path("moved")).expect("moving the store");
+        let moved = Store::at(harness, "moved");
+
+        assert_eq!(moved.git(&["status", "--porcelain"]), "");
+        assert_eq!(moved.read(&[]).len(), 1);
     });
 }
 

@@ -1,6 +1,8 @@
 //! The store: a git repo with a log of records for each subject. Each branch is one writer's,
 //! such as one computer's, and is only added to.
 
+mod append;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
@@ -19,8 +21,14 @@ use crate::stream;
 use crate::stream::Entry;
 use crate::stream::UnreadableStream;
 
+pub use append::Appended;
+pub use append::Problem;
+
 /// Where git has the writers' branches: every branch here is one.
 const BRANCHES: &str = "refs/heads";
+
+/// The branch that a store writes unless it's told another.
+const MAIN: &str = "main";
 
 /// Where git has the refs of each branch's asks.
 const ASKS: &str = "refs/needs";
@@ -95,8 +103,46 @@ pub enum StoreError {
     #[error(transparent)]
     Stream(#[from] UnreadableStream),
 
-    #[error("finding the store: {0}")]
-    Path(#[from] io::Error),
+    #[error(
+        "{} writes {current}, not {branch}: rename the branch and its asks with every writer \
+         stopped",
+        .path.display(),
+    )]
+    OtherBranch {
+        path: PathBuf,
+        current: String,
+        branch: String,
+    },
+
+    #[error("locking the store with {}: {error}", .path.display())]
+    Lock { path: PathBuf, error: io::Error },
+
+    #[error("another git process is at work in the store: it has the lock {}", .0.display())]
+    Busy(PathBuf),
+
+    #[error("there are no records to add")]
+    NoRecords,
+
+    #[error("{0} doesn't end in a newline, so it can't be added to")]
+    HalfALine(Arc<str>),
+
+    #[error("the store has a file where the directory of {0}'s log has to be")]
+    InTheWay(Subject),
+
+    #[error("{} is in the way of a subject's log, and would have to be replaced", .0.display())]
+    Occupied(PathBuf),
+
+    #[error(
+        "the store already has {other}, and its files can't be told from those of {subject} on \
+         this computer"
+    )]
+    SameFiles { subject: Subject, other: Subject },
+
+    #[error(transparent)]
+    Log(#[from] UnreadableLog),
+
+    #[error("finding the store at {}: {error}", .path.display())]
+    Path { path: PathBuf, error: io::Error },
 
     #[error(transparent)]
     Git(#[from] GitError),
@@ -115,6 +161,30 @@ pub struct Query<'a> {
     pub subjects: Option<&'a BTreeSet<Subject>>,
 }
 
+/// The subjects whose logs are among the files at `paths`.
+fn subjects(paths: &[Vec<u8>]) -> BTreeSet<Subject> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let mut parts = str::from_utf8(path).ok()?.split('/');
+            let subject = parts.next()?;
+
+            // A directory in a log's place counts too, and can't be read as one.
+            (parts.next() == Some(LOG))
+                .then(|| Subject::parse(subject))
+                .flatten()
+        })
+        .collect()
+}
+
+/// The whole path of a store at `path`.
+fn absolute(path: &Path) -> Result<PathBuf, StoreError> {
+    std::path::absolute(path).map_err(|error| StoreError::Path {
+        path: path.to_path_buf(),
+        error,
+    })
+}
+
 /// A store on this computer.
 pub struct Store {
     git: Git,
@@ -123,7 +193,7 @@ pub struct Store {
 impl Store {
     /// The store at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let path = std::path::absolute(path)?;
+        let path = absolute(path)?;
         let in_git = path.join(".git");
 
         if !in_git.is_dir() {
@@ -138,6 +208,35 @@ impl Store {
         }
     }
 
+    /// Makes a store at `path` that adds to `branch`, or else to `main`. One that's already there
+    /// is opened, unless it adds to another branch than `branch`.
+    pub fn init(path: &Path, branch: Option<&str>) -> Result<Self, StoreError> {
+        let path = absolute(path)?;
+
+        std::fs::create_dir_all(&path).map_err(|error| StoreError::Path {
+            path: path.clone(),
+            error,
+        })?;
+
+        Git::init(&path, branch.unwrap_or(MAIN))?;
+
+        let store = Self::open(&path)?;
+
+        if let Some(branch) = branch {
+            let (current, _) = store.find_branch(None)?;
+
+            if current != branch {
+                Err(StoreError::OtherBranch {
+                    path,
+                    current,
+                    branch: branch.to_owned(),
+                })?;
+            }
+        }
+
+        Ok(store)
+    }
+
     /// The ref of each branch's asks, and what of them git can't read. What reads every
     /// writer's asks waits on each of these refs.
     pub fn asks(&self) -> Result<Refs, StoreError> {
@@ -146,20 +245,7 @@ impl Store {
 
     /// The subjects with a log in `commit`.
     fn subjects_in(&self, commit: &str) -> Result<BTreeSet<Subject>, GitError> {
-        let files = self.git.files(commit)?;
-
-        Ok(files
-            .iter()
-            .filter_map(|path| {
-                let mut parts = str::from_utf8(path).ok()?.split('/');
-                let subject = parts.next()?;
-
-                // A directory in a log's place counts too, and can't be read as one.
-                (parts.next() == Some(LOG))
-                    .then(|| Subject::parse(subject))
-                    .flatten()
-            })
-            .collect())
+        Ok(subjects(&self.git.files(commit)?))
     }
 
     /// Each branch that can be read, and what's wrong with the others.
@@ -412,6 +498,31 @@ mod tests {
         repo.git(&["refs", "migrate", "--ref-format=files"]);
 
         assert_eq!(open(&repo).subjects().unwrap(), subjects(&["alpha"]));
+    }
+
+    #[test]
+    fn init_makes_a_store_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stores/mine");
+        let branch = |store: Store| store.find_branch(None).unwrap().0;
+
+        assert_eq!(
+            branch(Store::init(&path, Some("studio")).unwrap()),
+            "studio"
+        );
+        assert_eq!(branch(Store::init(&path, None).unwrap()), "studio");
+        assert_eq!(
+            branch(Store::init(&path, Some("studio")).unwrap()),
+            "studio"
+        );
+        assert!(matches!(
+            Store::init(&path, Some("laptop")),
+            Err(StoreError::OtherBranch { current, .. }) if current == "studio"
+        ));
+
+        let other = directory.path().join("other");
+
+        assert_eq!(branch(Store::init(&other, None).unwrap()), "main");
     }
 
     #[test]

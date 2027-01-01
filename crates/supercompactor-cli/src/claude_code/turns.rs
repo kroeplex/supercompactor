@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::DateTime;
@@ -16,7 +15,6 @@ use supercompactor::name::Subject;
 use supercompactor::readable;
 use supercompactor::readable::Logs;
 use supercompactor::readable::Readable;
-use supercompactor::store::Store;
 use supercompactor::time;
 use supercompactor::turns;
 use supercompactor::turns::Request;
@@ -24,16 +22,11 @@ use supercompactor::turns::Turns;
 
 use crate::claude_code::session::SessionArguments;
 use crate::output;
-
-/// The variable that says where the store is.
-const STORE: &str = "SUPERCOMPACTOR_STORE";
+use crate::usage;
+use crate::usage::StoreArguments;
 
 fn parse_time(text: &str) -> Result<DateTime<Utc>, &'static str> {
     time::parse(text).ok_or("not a time with a timezone, such as 2026-12-01T00:00:00Z")
-}
-
-fn parse_subject(text: &str) -> Result<Subject, &'static str> {
-    Subject::parse(text).ok_or("not a subject's ID")
 }
 
 #[derive(Args, Debug)]
@@ -59,13 +52,12 @@ pub struct TurnsArguments {
     #[arg(long, value_name = "N")]
     max_chars: Option<NonZeroUsize>,
 
-    /// The store's directory [default: $SUPERCOMPACTOR_STORE].
-    #[arg(long, value_name = "DIR")]
-    store: Option<PathBuf>,
+    #[command(flatten)]
+    store: StoreArguments,
 
     /// The session's subject. Its log in the store says since when marked sessions are held, and
     /// whether this one is, if no log has a mark on it. Without it, all logs do.
-    #[arg(long, value_parser = parse_subject)]
+    #[arg(long, value_parser = usage::parse_subject)]
     subject: Option<Subject>,
 }
 
@@ -77,15 +69,13 @@ impl TurnsArguments {
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
         let setting = holding::setting(environment);
-        let store = self.store.clone().or_else(|| environment.path(STORE));
         let session = &self.session.id;
 
         if let Err(error) = &setting {
             eprintln!("supercompactor: every mark holds its session: {error}");
         }
 
-        let readable = if let Some(store) = store {
-            let store = Store::open(&store)?;
+        let readable = if let Some(store) = self.store.open_any(environment)? {
             let subjects = store.subjects()?;
             let logs = store.logs(&subjects)?;
             let logs = Logs::of(session, &logs, self.subject.as_ref());
