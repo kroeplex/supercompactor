@@ -512,6 +512,30 @@ def test_read_turns__a_timestamp_without_an_offset_is_utc(tmp_path: Path) -> Non
     assert turns.cursor == 'u1'
 
 
+@pytest.mark.parametrize('time', [None, 'soon'])
+def test_read_turns__a_stopped_reply_without_a_time(
+    tmp_path: Path, time: str | None
+) -> None:
+    """It could be from before the start, which is when a person cleared it."""
+    transcript = write_transcript(
+        tmp_path,
+        'a',
+        [
+            _timed(prompt('u1', 'Before'), '2026-12-01T08:00:00Z'),
+            {**refusal('r1'), 'timestamp': time},
+            {**prompt('u2', 'Untimed'), 'timestamp': time},
+            _timed(prompt('u3', 'After'), '2026-12-01T10:00:00Z'),
+        ],
+    )
+    since = claude_code.read_turns(
+        [transcript], since=datetime(2026, 12, 1, 9, tzinfo=UTC)
+    )
+    printed = '\n'.join(since.lines)
+    assert 'After' in printed and 'Untimed' in printed
+    assert 'Before' not in printed and 'API Error' not in printed
+    assert 'API Error' in '\n'.join(claude_code.read_turns([transcript]).lines)
+
+
 def test_read_turns__stamps_the_printed_messages(tmp_path: Path) -> None:
     entries = []
     for i in range(3):

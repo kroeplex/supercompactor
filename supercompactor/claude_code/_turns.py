@@ -299,10 +299,15 @@ def _is_in_range(
     since: datetime | None,
     until: datetime | None,
 ) -> bool:
-    """Whether a message's time is in the range, or it has none."""
+    """Whether a message's time is in the range, or it has none. A stopped reply
+    without one is in no range with a start, as that's the time of a clear, which
+    could be the stop's own. A stop that no clear covers holds its session."""
     timestamp = _parse_timestamp(entry.get('timestamp'))
-    return timestamp is None or (
-        (since is None or timestamp >= since) and (until is None or timestamp < until)
+    return (
+        since is None or not is_refusal(entry)
+        if timestamp is None
+        else (since is None or timestamp >= since)
+        and (until is None or timestamp < until)
     )
 
 

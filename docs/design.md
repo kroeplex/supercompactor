@@ -26,7 +26,7 @@ A record (`supercompactor.Record`) is one JSON object:
 | `blocking` | Optional, on a `needs_*` record only: `false` when the ask blocks nothing; absent when unknown. |
 | `refused` | Optional, on a `needs_*` record only: one non-empty line, the tool call a permission check refused, which waits on the user's approval. |
 | `session`, `reason`, `state` | On a `contaminated` record, and only there: the session it's about, the reason it's for, such as `refusal`, and `contaminated`, `looks_clean` or `cleared`. |
-| `evidence` | Optional, on a `contaminated` record only: where its reason noticed what contaminates the session, never what, each a `message` ID, its `time` as the transcript holds it, its `transcript`, and its `kind`, the reason's word: for `refusal`, `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
+| `evidence` | Optional, on a `contaminated` record only: where its reason noticed what contaminates the session, never what, each a `message` ID, its `time` as the transcript holds it or `unknown` if it has none, its `transcript`, and its `kind`, the reason's word: for `refusal`, `reply` for a reply stopped in the session, `call` for a summary call stopped on it. |
 | `by` | Optional, on a `contaminated` record only: the person whose decision it records, a clear or a hold. |
 | `enforce_from` | On a `holding` record, and only there: when holding flagged sessions was switched on. |
 
@@ -227,7 +227,8 @@ are listed last, apart, with their type, since they may be stale.
   is the earliest its `holding` records and this machine's setting name, and a
   setting earlier than every recorded one is recorded too. A record or a
   setting that can't be read holds every flag, as does a setting whose file could
-  be in a directory that can't be read. Such a setting is never recorded.
+  be in a directory that can't be read. Such a setting is never recorded, and
+  `drive` retries until its file can be read, without moving past what it holds.
   `snapshot` and prompts leave `holding` records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from

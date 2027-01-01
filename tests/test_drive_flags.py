@@ -9,6 +9,7 @@ from supercompactor import _flagging
 from supercompactor import _record
 from supercompactor import claude_code
 from tests._claude_code import refusal
+from tests._claude_code import unreadable
 from tests._claude_code import write_session
 from tests._claude_code import write_transcript
 from tests._drive import TURNS
@@ -316,3 +317,50 @@ async def test_Driver__wake__makes_no_call_on_a_stop_written_as_it_reads(
     monkeypatch.setattr(claude_code, 'read_flags', read_flags_then_stop)
     await fixture.driver.wake(fixture.state)
     assert not fixture.read_prompts()
+
+
+@pytest.mark.usefixtures('enforced')
+async def test_Driver__wake__sends_nothing_of_a_cleared_stop_without_a_time(
+    tmp_path: Path,
+) -> None:
+    """Nor of one that the driver reads for the first time after the clear."""
+    stop = refusal('r4')
+    del stop['timestamp']
+    fixture = await make_fixture(tmp_path, [*TURNS, stop, *make_turn(5)])
+    await fixture.driver.wake(fixture.state)
+    (flag,) = await _read_flagged(fixture)
+    await fixture.store.append(
+        [make_clear(flag, datetime(2026, 12, 1, 12, 5, 30, tzinfo=UTC))]
+    )
+    (fixture.state / 'cursor').unlink()
+    write_transcript(tmp_path / 'projects', 'b', [*TURNS, stop, *make_turn(6)])
+    fixture.reply({'output': {'records': [make_model_record(at(6, 1))]}})
+    await fixture.driver.wake(fixture.state)
+    (sent,) = fixture.read_prompts()
+    assert 'Step 6' in sent
+    assert 'API Error' not in sent
+
+
+async def test_Driver__wake__loses_no_turns_to_a_setting_that_cant_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flag is from before the switch-on, so it holds nothing once the setting
+    can be read."""
+    monkeypatch.delenv(_flagging.ENFORCE_VARIABLE, raising=False)
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    path = _flagging.find_enforce_file()
+    path.parent.mkdir(parents=True)
+    path.write_text('2026-12-01T13:00:00Z')
+    fixture = await make_fixture(tmp_path, FLAGGED)
+    with unreadable(path.parent), pytest.raises(PermissionError):
+        await fixture.driver.wake(fixture.state)
+    assert _list_flags(await fixture.store.records('alpha')) == [
+        ('contaminated', ['r4'])
+    ]
+    assert not fixture.read_prompts()
+    assert fixture.read_cursor() == 'a1'
+    fixture.reply({'output': {'records': [make_model_record(at(5, 1))]}})
+    await fixture.driver.wake(fixture.state)
+    (sent,) = fixture.read_prompts()
+    assert 'Step 2' in sent
+    assert fixture.read_cursor() == 'a5'
