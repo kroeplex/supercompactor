@@ -19,6 +19,7 @@ from ._flags import read_stops
 from ._sessions import SessionRecord
 from ._sessions import SpawnedFrom
 from ._sessions import check_id
+from ._sessions import find_current_transcript
 from ._sessions import find_projects_dir
 from ._sessions import find_session
 from ._sessions import find_sessions_pattern
@@ -56,6 +57,7 @@ __all__ = [
     'Work',
     'check_id',
     'find_config_dir',
+    'find_current_transcript',
     'find_projects_dir',
     'find_routine_end',
     'find_session',

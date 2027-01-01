@@ -760,11 +760,7 @@ class Driver:
                 await self._call(
                     state,
                     config,
-                    judgement.show(
-                        raw_records,
-                        self.options.sessions_dir,
-                        self.options.projects_dir,
-                    ),
+                    judgement.show(raw_records, self.options.sessions_dir),
                     window,
                 )
                 if window.turns.lines and not judgement.held

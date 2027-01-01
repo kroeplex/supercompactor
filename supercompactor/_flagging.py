@@ -524,13 +524,10 @@ class Judgement:
         self,
         raw_records: Sequence[dict[str, object]],
         sessions_dir: Path | None,
-        projects_dir: Path | None,
     ) -> list[dict[str, object]]:
         """The records a summary call's prompt may show: none held, and no
         ``contaminated`` record."""
-        shown = leave_out_held(
-            raw_records, self.enforce_from, sessions_dir, projects_dir
-        )
+        shown = leave_out_held(raw_records, self.enforce_from, sessions_dir)
         return [
             raw
             for raw in shown
@@ -629,32 +626,28 @@ def find_holds(
     return [*holds, *([Hold(start, None)] if start is not None else [])]
 
 
-def list_local_transcripts(
-    session: str,
-    sessions_dir: Path | None = None,
-    projects_dir: Path | None = None,
-) -> list[Path]:
-    """A session's transcripts on this machine, or none if it isn't here."""
+def _list_named_transcripts(session: str, sessions_dir: Path | None) -> list[str]:
+    """A session's transcripts' IDs, as its record on this machine names them, or
+    none if it isn't here. They hold even if their files can't be found."""
     try:
         found = claude_code.find_session(session, sessions_dir)
-        paths = claude_code.list_transcripts(found, projects_dir)
-    except LookupError, ValueError, OSError:
-        paths = []
-    return paths
+        current = [found.cli_session_id] if found.cli_session_id else []
+        transcripts = [*(found.prior_cli_session_ids or ()), *current]
+    except LookupError, ValueError:
+        transcripts = []
+    return transcripts
 
 
 def list_transcript_ids(
     session: str,
     raw_records: Sequence[dict[str, object]],
     sessions_dir: Path | None = None,
-    projects_dir: Path | None = None,
 ) -> list[str]:
-    """A session's transcripts' IDs, as its files on this machine, its flag's
+    """A session's transcripts' IDs, as its record on this machine, its flag's
     stops and the records drive read from it name them, sorted."""
-    paths = list_local_transcripts(session, sessions_dir, projects_dir)
     return sorted(
         {
-            *(path.stem for path in paths),
+            *_list_named_transcripts(session, sessions_dir),
             *(
                 refused.transcript
                 for flag in read_history(raw_records, session)
@@ -706,7 +699,6 @@ def leave_out_held(
     raw_records: Sequence[dict[str, object]],
     enforce_from: datetime | None,
     sessions_dir: Path | None = None,
-    projects_dir: Path | None = None,
 ) -> list[dict[str, object]]:
     """The records that may be shown: all but those read from a session's
     transcripts, as :func:`list_transcript_ids` names them, written during one
@@ -715,7 +707,7 @@ def leave_out_held(
     for flag in list_flags(raw_records):
         holds = find_holds(read_history(raw_records, str(flag.session)), enforce_from)
         for transcript in list_transcript_ids(
-            str(flag.session), raw_records, sessions_dir, projects_dir
+            str(flag.session), raw_records, sessions_dir
         ):
             held[transcript].extend(holds)
     return [

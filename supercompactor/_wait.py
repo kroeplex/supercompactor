@@ -130,7 +130,7 @@ def _find_transcript(options: Options) -> Path | None:
         session = claude_code.find_session(
             _read_session_id(options), options.sessions_dir
         )
-        transcript = claude_code.list_transcripts(session, options.projects_dir)[-1]
+        transcript = claude_code.find_current_transcript(session, options.projects_dir)
     except LookupError, OSError:
         transcript = None
     return transcript

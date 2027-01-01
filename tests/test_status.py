@@ -615,6 +615,21 @@ async def test_check_subject__roll(
     assert status.note is None
 
 
+async def test_check_subject__a_summarizer_with_a_lost_transcript(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    """Its context needs only its current one."""
+    assert options.projects_dir is not None
+    _write_subject(options, 'local_9', [], [metered_reply('s1', _CONTEXT)])
+    write_transcript(options.projects_dir, 'local_9-0', []).unlink()
+    (options.projects_dir / 'elsewhere').symlink_to(tmp_path / 'unmounted')
+    store = await GitStore.init(tmp_path / 'store')
+    files = {'session': 'local_1', 'summarizer': 'local_9', 'cursor': 'a2'}
+    state_dir = _write_state(tmp_path / 'states', 'alpha', watching=True, **files)
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert (status.context, status.roll) == (_CONTEXT, True)
+
+
 async def test_check_subject__a_busy_subject_with_a_stuck_cursor_is_behind(
     tmp_path: Path,
     options: _status.Options,
