@@ -16,12 +16,9 @@ use crate::record::Text;
 use crate::time::Moment;
 use crate::view::View;
 
-/// Whether the record is a mark, and whether that stands.
-fn is_standing(record: &Record) -> Option<bool> {
-    match &record.kind {
-        Kind::Contaminated(mark) => Some(mark.state != State::Cleared),
-        _ => None,
-    }
+/// Whether the record is a mark that a person cleared.
+fn is_cleared(record: &Record) -> bool {
+    matches!(&record.kind, Kind::Contaminated(mark) if mark.state == State::Cleared)
 }
 
 /// The latest record on each topic, the latest first. That goes by when what they're about
@@ -34,7 +31,7 @@ fn latest(records: &[Record]) -> Vec<&Record> {
 
     for (index, record) in records.iter().enumerate() {
         let happened = record.happened();
-        let is_mark = is_standing(record).is_some();
+        let is_mark = matches!(record.kind, Kind::Contaminated(_));
         let place = (&record.topic, is_mark);
 
         let is_latest = by_topic
@@ -49,7 +46,7 @@ fn latest(records: &[Record]) -> Vec<&Record> {
     let mut latest: Vec<(Moment, usize, &Record)> = by_topic
         .iter()
         .filter(|((topic, _), (.., record))| {
-            is_standing(record) != Some(false) || !by_topic.contains_key(&(*topic, false))
+            !is_cleared(record) || !by_topic.contains_key(&(*topic, false))
         })
         .map(|(_, latest)| *latest)
         .collect();
@@ -159,7 +156,7 @@ impl TopicState {
     }
 }
 
-/// A topic, by the latest record on it.
+/// A topic, by the latest record on it, or by the latest mark if that stands.
 #[derive(Clone, Copy, Debug)]
 pub struct Topic<'a> {
     pub state: TopicState,
@@ -247,7 +244,8 @@ pub struct Snapshot<'a> {
     /// When the latest thing that its topics are about happened.
     pub updated: Moment,
 
-    /// The latest first.
+    /// The latest first. A topic with a standing mark can be there twice: for the mark, and for
+    /// its latest other record.
     pub topics: Vec<Topic<'a>>,
 
     /// How many records can't be read.
@@ -255,9 +253,10 @@ pub struct Snapshot<'a> {
 }
 
 impl<'a> Snapshot<'a> {
-    /// The snapshot of a subject, or `None` if it has no topic to show. With `audiences`, a topic
-    /// is only shown while its latest record is for one of them, so that neither that record nor
-    /// what it changed gets to anyone else.
+    /// The snapshot of a subject, or `None` if it has no topic to show. With `audiences`, a record
+    /// is only shown if it's for one of them, and an earlier one isn't shown in its place, so that
+    /// neither the record nor what it changed gets to anyone else. A standing mark and the other
+    /// record on its topic each go by their own audience.
     pub fn new(view: &'a View, audiences: Option<&BTreeSet<Text>>) -> Option<Self> {
         let topics: Vec<Topic<'a>> = latest(&view.records)
             .into_iter()
