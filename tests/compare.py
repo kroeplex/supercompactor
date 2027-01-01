@@ -2,16 +2,16 @@
 
     python -m tests.compare OLD NEW --store STORE --states STATES [--subject S]...
 
-``OLD`` and ``NEW`` are the commands to run, each split as a shell would. Every
+``OLD`` and ``NEW`` are the commands to run, each split as a shell would. A script that
+wraps one has to ``exec`` it, or its exit status and memory are the script's. Every
 command that a consumer depends on runs with both, side by side, and what they print,
 how they exit and what they write has to match.
 
 **Nothing real changes.** Everything runs on a copy of the store, the state
 directories and the sessions' transcripts, which also keeps a live session from growing
 between the two. A command that writes gets a copy for each version. ``drive`` calls no
-model: this file stands in for one, as ``python compare.py answer DIR``, and answers
-each window with a record that holds a digest of its prompt. So the two stores match
-only if all the prompts did.
+model: ``_digesting_model.py`` stands in for one, and answers each window with a record
+that holds a digest of its prompt. So the two stores match only if all the prompts did.
 
 **The report is safe to share.** It says which command, subject and place differ, such
 as ``$[0].topics[2].state`` or ``line 14``, and quotes nothing unless asked to with
@@ -21,9 +21,9 @@ It exits 0 if everything matched, and 1 if anything didn't.
 """
 
 import argparse
+import collections
 import contextlib
 import functools
-import hashlib
 import json
 import os
 import re
@@ -45,21 +45,21 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from tests._differences import Json
+from tests._differences import find_differences
+from tests._differences import parse
 from typing import IO
 
 _TIME = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)'
 
-_PLAIN_KEY = re.compile(r'[a-z_]{1,32}')
-"""A JSON key that can only be a field's name, so that a report can show it."""
+_STAND_IN = Path(__file__).with_name('_digesting_model.py')
+"""What answers ``drive``'s calls."""
 
 _PUBLIC_OUTPUTS = frozenset({'exit status', 'caught up in time'})
 """Outputs that hold nothing private, so a report can always quote them."""
 
 _MAX_PLACES = 5
 """How many places a report names for each output that differs."""
-
-_SHOWN_CHARS = 200
-"""How much of a value ``--show`` shows."""
 
 _MAX_CHARS = 100_000
 """The most a window holds, as ``drive`` reads one by default."""
@@ -73,15 +73,15 @@ _DRIVEN_MESSAGES = 300
 _IDLE_SECONDS = 3.0
 """How long ``drive`` has to be idle before it counts as waiting."""
 
+_IDLE_CHECK_SECONDS = 0.5
+
 _IDLE_SHARE = 0.1
-"""The most of a processor that an idle process uses, as to poll."""
+"""The most of a processor that idle processes use, as to poll."""
 
 _STOP_SECONDS = 30
 """How long ``drive`` can take to stop."""
 
 _COPY_TRIES = 10
-
-type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
 
 @dataclass(frozen=True)
@@ -132,6 +132,17 @@ class Outcome:
     memory: int = 0
     """The most it held, in bytes."""
 
+    notes: list[str] = field(default_factory=list)
+    """What to say of it even if nothing differs."""
+
+    def list_failures(self) -> list[str]:
+        """Each exit status other than 0, by its name."""
+        return [
+            f'{name}: {status.decode()}'
+            for name, status in self.outputs.items()
+            if name.endswith('exit status') and status != b'0'
+        ]
+
 
 @dataclass(frozen=True)
 class Case:
@@ -143,75 +154,6 @@ class Case:
 
 
 # ------------------------------------------------------------------ Differences
-
-
-def _show_key(key: str) -> str:
-    return f'.{key}' if _PLAIN_KEY.fullmatch(key) else '.[a key]'
-
-
-def _describe(old: object, new: object, show: bool) -> str:
-    return f': {repr(old)[:_SHOWN_CHARS]} -> {repr(new)[:_SHOWN_CHARS]}' if show else ''
-
-
-def _walk(old: Json, new: Json, place: str, show: bool) -> Iterator[str]:
-    """Each place where two JSON values part."""
-    if isinstance(old, dict) and isinstance(new, dict):
-        for key in {**old, **new}:
-            inner = f'{place}{_show_key(key)}'
-            if key not in new:
-                yield f'{inner} is missing{_describe(old[key], None, show)}'
-            elif key not in old:
-                yield f'{inner} is new{_describe(None, new[key], show)}'
-            else:
-                yield from _walk(old[key], new[key], inner, show)
-    elif isinstance(old, list) and isinstance(new, list):
-        if len(old) != len(new):
-            yield f'{place} has {len(new)} items, not {len(old)}'
-        for i, (old_item, new_item) in enumerate(zip(old, new)):
-            yield from _walk(old_item, new_item, f'{place}[{i}]', show)
-    elif old != new or isinstance(old, bool) != isinstance(new, bool):
-        yield f'{place}{_describe(old, new, show)}'
-
-
-def _parse(text: str) -> Json | ValueError:
-    try:
-        value: Json | ValueError = json.loads(text)
-    except ValueError as error:
-        value = error
-    return value
-
-
-def _compare_lines(old: str, new: str, show: bool) -> Iterator[str]:
-    """Each line where two texts part, by its fields if both are JSON there."""
-    old_lines, new_lines = old.splitlines(), new.splitlines()
-    if len(old_lines) != len(new_lines):
-        yield f'{len(new_lines)} lines, not {len(old_lines)}'
-    for i, (old_line, new_line) in enumerate(zip(old_lines, new_lines), start=1):
-        if old_line != new_line:
-            old_value, new_value = _parse(old_line), _parse(new_line)
-            if isinstance(old_value, dict) and isinstance(new_value, dict):
-                yield from _walk(old_value, new_value, f'line {i}: $', show)
-            else:
-                yield f'line {i}{_describe(old_line, new_line, show)}'
-
-
-def find_differences(old: bytes, new: bytes, show: bool = False) -> list[str]:
-    """Where two outputs part, quoting neither unless ``show``."""
-    places: list[str] = []
-    if old != new:
-        old_text, new_text = (text.decode('utf-8', 'replace') for text in (old, new))
-        old_value, new_value = _parse(old_text), _parse(new_text)
-        if isinstance(old_value, ValueError) or isinstance(new_value, ValueError):
-            places = list(_compare_lines(old_text, new_text, show))
-            if not places and not _is_json_lines(old_text):
-                places = ['the line endings']
-        else:
-            places = list(_walk(old_value, new_value, '$', show))
-    return places
-
-
-def _is_json_lines(text: str) -> bool:
-    return all(isinstance(_parse(line), dict) for line in text.splitlines())
 
 
 def _compare(old: Outcome, new: Outcome, show: bool) -> list[str]:
@@ -248,14 +190,32 @@ def _run_git(repo: Path, *args: str) -> str:
 
 def _copy(source: Path, target: Path) -> None:
     """Copy a file or directory with its times, sharing its blocks with the original
-    where the file system can, so that gigabytes of transcripts cost nothing."""
+    where the file system can, so that gigabytes of transcripts cost nothing.
+
+    Links are followed, so that nothing in the copy leads back to the original.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     command = (
-        ['/bin/cp', '-cRp']
+        ['/bin/cp', '-cRLp']
         if sys.platform == 'darwin'
-        else ['cp', '-a', '--reflink=auto']
+        else ['cp', '-RLp', '--reflink=auto']
     )
     subprocess.run([*command, str(source), str(target)], check=True)
+
+
+def _check_apart(store: Path) -> None:
+    """Check that git, run in a copied store, would write only inside it, which isn't
+    so for a worktree of another repo."""
+    places = _run_git(
+        store,
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-dir',
+        '--git-common-dir',
+        '--show-toplevel',
+    ).splitlines()
+    if not all(Path(place).resolve().is_relative_to(store) for place in places):
+        raise SystemExit('compare: the store shares its git directory with another')
 
 
 def _copy_store(source: Path, target: Path) -> None:
@@ -264,6 +224,7 @@ def _copy_store(source: Path, target: Path) -> None:
         refs = _run_git(source, 'for-each-ref')
         with contextlib.suppress(subprocess.CalledProcessError):
             _copy(source, target)
+            _check_apart(target)
             if (
                 _run_git(target, 'for-each-ref') == refs
                 and not _run_git(target, 'status', '--porcelain')
@@ -388,7 +349,7 @@ def find_message(transcript: Path, back: float | int) -> Message | None:
     skipped = int(len(lines) * back) if isinstance(back, float) else back
     found = None
     for line in reversed(lines[: max(1, len(lines) - skipped)]):
-        entry = _parse(line.decode('utf-8', 'replace'))
+        entry = parse(line.decode('utf-8', 'replace'))
         if (
             isinstance(entry, dict)
             and entry.get('type') in ('user', 'assistant')
@@ -421,38 +382,22 @@ def _to_bytes(memory: int) -> int:
     return memory if sys.platform == 'darwin' else memory * 1024
 
 
-def _read_processor_time(pid: int) -> float | None:
-    """The processor time a process has used, in seconds, or None once it has ended."""
-    output = subprocess.run(
-        ['ps', '-o', 'stat=,cputime=', '-p', str(pid)],
+def _read_group(group: int) -> dict[int, float]:
+    """The processor time, in seconds, of each process that's running in a group."""
+    times = {}
+    for line in subprocess.run(
+        ['ps', '-A', '-o', 'pid=,pgid=,stat=,cputime='],
         capture_output=True,
-        check=False,
+        check=True,
         encoding='utf-8',
-    ).stdout.split()
-    seconds = None
-    if output and not output[0].startswith('Z'):
-        seconds = 0.0
-        for part in output[1].replace('-', ':').split(':'):
-            seconds = seconds * 60 + float(part)
-    return seconds
-
-
-def _start(
-    command: Sequence[str],
-    stdin: IO[bytes] | int = subprocess.DEVNULL,
-    stdout: IO[bytes] | int = subprocess.DEVNULL,
-    stderr: IO[bytes] | int = subprocess.DEVNULL,
-) -> subprocess.Popen[bytes]:
-    """Start a process in a group of its own, for ``Bench`` to wait for with
-    ``os.wait4``, which says what it used."""
-    return subprocess.Popen(
-        command,
-        stdin=stdin,
-        stdout=stdout,
-        stderr=stderr,
-        env=_make_environment(),
-        start_new_session=True,
-    )
+    ).stdout.splitlines():
+        pid, pgid, state, used = line.split()
+        if int(pgid) == group and not state.startswith('Z'):
+            seconds = 0.0
+            for part in used.replace('-', ':').split(':'):
+                seconds = seconds * 60 + float(part)
+            times[int(pid)] = seconds
+    return times
 
 
 @dataclass
@@ -464,6 +409,33 @@ class Bench:
     timeout: float
     botwatch: str | None = None
     started: datetime = field(default_factory=lambda: datetime.now(UTC))
+    running: set[int] = field(default_factory=set)
+    """The process groups it has started that haven't ended."""
+
+    def stop(self) -> None:
+        """End whatever is running."""
+        for group in tuple(self.running):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGKILL)
+
+    def start(
+        self,
+        command: Sequence[str],
+        stdin: IO[bytes] | int = subprocess.DEVNULL,
+        stdout: IO[bytes] | int = subprocess.DEVNULL,
+        stderr: IO[bytes] | int = subprocess.DEVNULL,
+    ) -> subprocess.Popen[bytes]:
+        """Start a process in a group of its own, for ``finish`` to wait for."""
+        process = subprocess.Popen(  # pylint: disable=consider-using-with
+            command,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=_make_environment(),
+            start_new_session=True,
+        )
+        self.running.add(process.pid)
+        return process
 
     def make_home(self, version: Version) -> Path:
         """A directory of a version's own, for what it writes."""
@@ -471,26 +443,29 @@ class Bench:
 
     def _hide_now(self, match: re.Match[str]) -> str:
         is_new = datetime.fromisoformat(match[0]) >= self.started.replace(microsecond=0)
-        return '$NOW' if is_new else match[0]
+        return re.sub(r'\d', '0', match[0]) if is_new else match[0]
 
     def normalize(self, output: bytes, home: Path | None = None) -> bytes:
-        """An output without what has to differ: a version's own directory, and times
-        since this began."""
+        """An output without what has to differ: a version's own directory, and the
+        digits of any time since this began. A time's format stays."""
         if home is not None:
             output = output.replace(os.fsencode(home), b'$HOME')
         text = output.decode('utf-8', 'surrogateescape')
         return re.sub(_TIME, self._hide_now, text).encode('utf-8', 'surrogateescape')
 
-    def _finish(
+    def finish(
         self, outcome: Outcome, process: subprocess.Popen[bytes], timeout: float
     ) -> int:
-        """Wait for a process, ending it after a time, and count what it used. Returns
-        its exit status."""
+        """Wait for a process, ending it after a time, and count what it used, which
+        ``os.wait4`` says. Returns its exit status. Any child it left is ended too."""
         timer = threading.Timer(timeout, process.kill)
         timer.start()
         _, status, usage = os.wait4(process.pid, 0)
         timer.cancel()
         process.returncode = os.waitstatus_to_exitcode(status)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        self.running.discard(process.pid)
         outcome.seconds += usage.ru_utime + usage.ru_stime
         outcome.memory = max(outcome.memory, _to_bytes(usage.ru_maxrss))
         return process.returncode
@@ -512,8 +487,8 @@ class Bench:
         ):
             source.write(stdin)
             source.seek(0)
-            process = _start([*version.command, *args], source, stdout, stderr)
-            status = self._finish(outcome, process, self.timeout)
+            process = self.start([*version.command, *args], source, stdout, stderr)
+            status = self.finish(outcome, process, self.timeout)
             outcome.outputs[f'{prefix}exit status'] = str(status).encode()
             for name, file in (('stdout', stdout), ('stderr', stderr)):
                 file.seek(0)
@@ -566,8 +541,9 @@ class Bench:
             named = sorted(filter(None, titles.split('; ')))
             outcome.outputs[f'{prefix}{name}'] = '\n'.join(named).encode()
 
-    def scan(self, version: Version) -> Outcome:
-        """Record every subject's mark."""
+    def scan(self, name: str, version: Version) -> Outcome:
+        """Record every subject's mark, by the command's current name or its earlier
+        one."""
         outcome = Outcome()
         home = self.make_home(version)
         store = home / 'store'
@@ -578,7 +554,7 @@ class Bench:
             self.run(
                 outcome,
                 version,
-                *('contamination', 'scan', f'--store={store}'),
+                *(name, 'scan', f'--store={store}'),
                 f'--subject={subject.name}',
                 f'--session={subject.session}',
                 *self.inputs.where,
@@ -586,8 +562,8 @@ class Bench:
                 home=home,
             )
             head = _run_git(store, 'rev-parse', 'HEAD').strip().encode()
-            name = f'{prefix}stdout'
-            outcome.outputs[name] = outcome.outputs[name].replace(head, b'$HEAD')
+            printed = f'{prefix}stdout'
+            outcome.outputs[printed] = outcome.outputs[printed].replace(head, b'$HEAD')
             self._add_appended(outcome, store, base, prefix)
         return outcome
 
@@ -609,18 +585,24 @@ class Bench:
             )
         return logged
 
-    def _wait_until_idle(self, process: subprocess.Popen[bytes]) -> bool:
-        """Wait for a process to end, or to stop using the processor. Returns whether
-        it did in time."""
+    def _wait_until_idle(self, process: subprocess.Popen[bytes], answers: Path) -> bool:
+        """Wait for a process to end, or for it and its children to do nothing: start
+        no process, get no answer, and hardly use the processor. Returns whether that
+        came in time."""
         now = time.monotonic()
-        deadline, idle_since, used = now + self.timeout, now, 0.0
+        deadline, idle_since = now + self.timeout, now
+        seen: tuple[set[int], int] = (set(), 0)
+        used = 0.0
         while now < deadline and now - idle_since < _IDLE_SECONDS:
-            time.sleep(0.5)
-            now, now_used = time.monotonic(), _read_processor_time(process.pid)
-            if now_used is None:
+            time.sleep(_IDLE_CHECK_SECONDS)
+            now, times = time.monotonic(), _read_group(process.pid)
+            if process.pid not in times:
                 break
-            if now_used - used > _IDLE_SHARE * 0.5:
-                used, idle_since = now_used, now
+            now_seen = (set(times), len(list_files(answers)))
+            now_used = sum(times.values())
+            if now_seen != seen or now_used - used > _IDLE_SHARE * _IDLE_CHECK_SECONDS:
+                idle_since = now
+            seen, used = now_seen, now_used
         return now < deadline
 
     def drive(self, version: Version) -> Outcome:
@@ -632,8 +614,8 @@ class Bench:
         _copy(self.inputs.states, states)
         logged = self._rewind(states)
         base = _run_git(store, 'rev-parse', 'HEAD').strip()
-        stand_in = [sys.executable, '-I', __file__, 'answer', str(answers)]
-        process = _start(
+        stand_in = [sys.executable, '-I', str(_STAND_IN), str(answers)]
+        process = self.start(
             [
                 *version.command,
                 *('claude-code', 'drive', f'--store={store}', f'--states={states}'),
@@ -642,17 +624,16 @@ class Bench:
                 *self.inputs.where,
             ]
         )
-        finished = self._wait_until_idle(process)
+        finished = self._wait_until_idle(process, answers)
         with contextlib.suppress(ProcessLookupError):
             process.send_signal(signal.SIGTERM)
-        status = self._finish(outcome, process, _STOP_SECONDS)
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+        status = self.finish(outcome, process, _STOP_SECONDS)
         outcome.outputs['exit status'] = str(status).encode()
         outcome.outputs['caught up in time'] = str(finished).encode()
         for subject in self.inputs.subjects:
             self._add_state(outcome, states / subject.name, logged[subject.name], home)
         self._add_answers(outcome, answers, home)
+        _add_notes(outcome)
         self._add_appended(outcome, store, base)
         return outcome
 
@@ -675,13 +656,24 @@ class Bench:
                 )
         usage = state / 'usage.jsonl'
         if usage.exists():
-            lines = [
-                {**json.loads(line), 'seconds': 0}
-                for line in usage.read_bytes().splitlines()[logged:]
-            ]
+            lines = []
+            for line in usage.read_bytes().splitlines()[logged:]:
+                entry = json.loads(line)
+                if isinstance(entry.get('seconds'), int | float):
+                    entry['seconds'] = 0
+                lines.append(json.dumps(entry))
             outcome.outputs[f'{state.name}: usage.jsonl'] = self.normalize(
-                '\n'.join(map(json.dumps, lines)).encode()
+                '\n'.join(lines).encode()
             )
+
+
+def _add_notes(outcome: Outcome) -> None:
+    """Say how much ``drive`` did."""
+    errors = sum(name.endswith(': driver-error') for name in outcome.outputs)
+    windows = sum('/prompt ' in name for name in outcome.outputs)
+    outcome.notes.append(f'{windows} windows answered')
+    if errors:
+        outcome.notes.append(f'{errors} subjects ended with a driver-error')
 
 
 # ------------------------------------------------------------------------ Cases
@@ -750,7 +742,8 @@ def list_cases(bench: Bench) -> Iterator[Case]:
     for subject in bench.inputs.subjects:
         yield from _list_subject_cases(bench, subject)
     yield Case('init', bench.init)
-    yield Case('contamination scan', bench.scan)
+    for name in ('contamination', 'flag'):
+        yield Case(f'{name} scan', functools.partial(bench.scan, name))
     yield Case('claude-code drive', bench.drive)
 
 
@@ -761,34 +754,57 @@ def list_cases(bench: Bench) -> Iterator[Case]:
 class Report:
     """Prints each case as it ends, and the totals."""
 
-    show: bool
     costs: dict[str, tuple[Outcome, Outcome]] = field(default_factory=dict)
-    compared: int = 0
-    differing: int = 0
+    counts: collections.Counter[str] = field(default_factory=collections.Counter)
 
-    def add(self, case: Case, old: Outcome, new: Outcome, lines: Sequence[str]) -> None:
-        self.compared += 1
-        self.differing += bool(lines)
+    def add(
+        self, case: Case, old: Outcome, new: Outcome, tries: Sequence[Sequence[str]]
+    ) -> None:
+        """Print what one or two tries of a case found to differ."""
         totals = self.costs.setdefault(case.command, (Outcome(), Outcome()))
         for total, outcome in zip(totals, (old, new)):
             total.seconds += outcome.seconds
             total.memory = max(total.memory, outcome.memory)
+        failures = [] if tries[-1] else old.list_failures()
+        verdict = 'DIFFERS' if tries[-1] else 'same   '
+        self.counts[verdict] += 1
+        self.counts['failed'] += bool(failures)
+        self.counts['second'] += len(tries) > 1 and not tries[-1]
         where = f' ({case.subject})' if case.subject else ''
         size = sum(map(len, old.outputs.values()))
-        verdict = 'DIFFERS' if lines else 'same   '
-        print(f'{verdict} {case.command}{where}: {size:,} bytes', flush=True)
-        for line in lines:
-            print(f'          {line}', flush=True)
+        notes = [f'{size:,} bytes', *old.notes]
+        if len(tries) > 1 and not tries[-1]:
+            notes.append('same on the second try')
+        print(f'{verdict} {case.command}{where}: {', '.join(notes)}')
+        for line in [*(tries[-1] or tries[0]), *failures]:
+            print(f'          {line}')
+        sys.stdout.flush()
 
     def print_totals(self) -> None:
-        print(f'\n{'':34}{'processor time':>20}{'most memory':>20}')
+        print(f'\n{'':38}{'processor time':>16}{'most memory':>20}')
         for command, (old, new) in self.costs.items():
             print(
-                f'{command:34}'
-                f'{old.seconds:>9.1f} -> {new.seconds:<5.1f}s'
+                f'{command:38}'
+                f'{old.seconds:>7.1f} -> {new.seconds:<5.1f}s'
                 f'{old.memory / 1e6:>10.0f} -> {new.memory / 1e6:<4.0f}MB'
             )
-        print(f'\n{self.compared - self.differing} of {self.compared} the same.')
+        same, differing = self.counts['same   '], self.counts['DIFFERS']
+        print(f'\n{same} of {same + differing} the same.')
+        for count, what in (
+            (self.counts['failed'], 'failed the same way in both versions'),
+            (self.counts['second'], 'matched only on the second try'),
+        ):
+            if count:
+                print(f'Of those, {count} {what}.')
+
+
+@contextlib.contextmanager
+def _stopping(bench: Bench) -> Iterator[None]:
+    """End whatever is running on the way out, such as after an interrupt."""
+    try:
+        yield
+    finally:
+        bench.stop()
 
 
 def compare(
@@ -800,59 +816,21 @@ def compare(
     What differs is tried again, since a time limit such as ``status``'s can pass between
     the two.
     """
-    report = Report(show)
+    report = Report()
     before = list_files(bench.inputs.store, bench.inputs.states)
-    with ThreadPoolExecutor(len(versions)) as pool:
+    with ThreadPoolExecutor(len(versions)) as pool, _stopping(bench):
         for case in list_cases(bench):
             if only.search(case.command):
-                lines = ['']
-                for _ in range(2):
-                    if lines:
-                        old, new = pool.map(case.perform, versions)
-                        lines = _compare(old, new, show)
-                report.add(case, old, new, lines)
+                tries: list[list[str]] = []
+                while len(tries) < 2 and (not tries or tries[-1]):
+                    old, new = pool.map(case.perform, versions)
+                    tries.append(_compare(old, new, show))
+                report.add(case, old, new, tries)
     changed = before ^ list_files(bench.inputs.store, bench.inputs.states)
     if changed:
         print(f'DIFFERS a command that only reads changed {len(changed)} files')
     report.print_totals()
-    return not report.differing and not changed
-
-
-# ------------------------------------------------------------ Stand-in for a model
-
-
-def answer(prompt: str) -> dict[str, Json]:
-    """A reply to a window's prompt: a record on its last message that holds the
-    prompt's digest, one in four of them an ask."""
-    digest = hashlib.sha256(prompt.encode()).hexdigest()
-    window = _parse(prompt.splitlines()[-1])
-    times = re.findall(rf'^\[({_TIME})\] ', str(window), re.MULTILINE)
-    audience = re.search(r'^- `([^`]+)`: ', prompt, re.MULTILINE)
-    record: dict[str, Json] = {
-        'type': 'needs_user' if digest[0] in '0123' else 'summary',
-        'topic': f'topic_{digest[1]}',
-        'title': f'Title {digest[:8]}',
-        'text': digest,
-        'audience': audience[1] if audience else '',
-        'last': times[-1] if times else '',
-    }
-    if record['type'] == 'needs_user':
-        record['action'] = f'Decide {digest[:8]}'
-    return {'records': [record] if times else []}
-
-
-def _answer_call(directory: Path, files: Sequence[str]) -> None:
-    """Answer the prompt on stdin, and keep it with the files that came along, for the
-    two versions' to be compared."""
-    prompt = sys.stdin.read()
-    lines = prompt.splitlines()
-    subject = lines[2].strip('`') if len(lines) > 2 else ''
-    calls = directory / (subject if re.fullmatch(r'[\w-]+', subject) else 'unknown')
-    calls.mkdir(parents=True, exist_ok=True)
-    (calls / f'prompt {len(list(calls.iterdir())) + 1}').write_text(prompt)
-    for path in map(Path, files):
-        shutil.copyfile(path, directory / path.name)
-    print(json.dumps(answer(prompt)))
+    return not report.counts['DIFFERS'] and not changed
 
 
 # ------------------------------------------------------------------ Command line
@@ -915,7 +893,6 @@ def main(argv: Sequence[str], environment: Mapping[str, str] = os.environ) -> in
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['answer']:
-        _answer_call(Path(sys.argv[2]), sys.argv[3:])
-    else:
-        raise SystemExit(main(sys.argv[1:]))
+    # So that the copies are removed, which hold the transcripts.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    raise SystemExit(main(sys.argv[1:]))
