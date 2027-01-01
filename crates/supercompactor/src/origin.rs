@@ -111,21 +111,31 @@ fn unclaimed(origins: &[Origin], holds: &[Hold]) -> BTreeSet<Text> {
 
 /// The IDs of the transcripts that are a session's, or could be. If the app has no record of it,
 /// as on a computer that it never ran on, that goes for any that something was read from while it
-/// was held, unless a line says whose it is.
+/// was held, unless a line says whose it is. If the app's records can't be read, any could be, and
+/// the error comes with them.
 pub fn possible(
     session: &Text,
     origins: &[Origin],
     marks: &Marks<'_>,
     sessions: &Records,
-) -> Result<BTreeSet<Text>, SessionError> {
-    let recorded = recorded(sessions, session)?;
+) -> (BTreeSet<Text>, Option<SessionError>) {
+    let (recorded, error) = match recorded(sessions, session) {
+        Ok(recorded) => (recorded, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+
+    let holds = match error {
+        Some(_) => vec![Hold::WHOLE],
+        None => marks.holds(session),
+    };
+
     let mut transcripts = named(session, origins, marks);
 
     if recorded.is_empty() {
-        transcripts.extend(unclaimed(origins, &marks.holds(session)));
+        transcripts.extend(unclaimed(origins, &holds));
     }
 
     transcripts.extend(recorded);
 
-    Ok(transcripts)
+    (transcripts, error)
 }

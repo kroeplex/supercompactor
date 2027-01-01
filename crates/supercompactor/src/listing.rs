@@ -88,8 +88,8 @@ pub struct ListedMark {
 }
 
 impl ListedMark {
-    /// The mark as JSON, which says that it's `subject`'s if there is one.
-    pub fn to_json(&self, subject: Option<&Subject>, names: Names) -> Json {
+    /// Adds the mark's fields to `json`.
+    pub fn add_to(&self, json: &mut Builder, names: Names) {
         let Overview {
             session,
             reason,
@@ -107,12 +107,6 @@ impl ListedMark {
         let time =
             |time: Option<&&Text>| time.map_or_else(Json::null, |time| Json::text(time.as_str()));
         let transcripts = self.transcripts.iter().map(|id| Json::text(id.as_str()));
-
-        let mut json = Builder::default();
-
-        if let Some(subject) = subject {
-            json.text("subject", subject.as_str());
-        }
 
         json.text("state", names.state(*state));
         json.text("session", session.as_str());
@@ -143,6 +137,17 @@ impl ListedMark {
                     .map_or_else(Json::null, |digest| Json::text(digest.as_str())),
             );
         }
+    }
+
+    /// The mark as JSON, which says that it's `subject`'s if there is one.
+    pub fn to_json(&self, subject: Option<&Subject>, names: Names) -> Json {
+        let mut json = Builder::default();
+
+        if let Some(subject) = subject {
+            json.text("subject", subject.as_str());
+        }
+
+        self.add_to(&mut json, names);
 
         json.finish()
     }
@@ -181,6 +186,39 @@ impl ListedMark {
     }
 }
 
+/// Each of `marks`, which are those of `log`, on a computer with these sessions, the one with the
+/// latest record first. If there's a `session`, only those on it are listed. Beside one of which
+/// not all transcripts may be known is why.
+pub fn list_each(
+    log: &Log,
+    marks: &Marks<'_>,
+    sessions: &Records,
+    session: Option<&Text>,
+) -> Vec<(ListedMark, Option<SessionError>)> {
+    let (lines, _) = log.legible();
+    let origins = Origin::of(lines);
+
+    marks
+        .overviews()
+        .into_iter()
+        .filter(|overview| session.is_none_or(|session| overview.session == *session))
+        .map(|overview| {
+            let (mut transcripts, error) =
+                origin::possible(&overview.session, &origins, marks, sessions);
+
+            transcripts.retain(|id| !id.is_unknown());
+
+            (
+                ListedMark {
+                    overview,
+                    transcripts,
+                },
+                error,
+            )
+        })
+        .collect()
+}
+
 /// The marks in `log` on a machine with these sessions, the one with the latest record first. If
 /// the log can't be read in full, each holds its session.
 pub fn list(
@@ -188,22 +226,9 @@ pub fn list(
     holding: &Holding,
     sessions: &Records,
 ) -> Result<Vec<ListedMark>, SessionError> {
-    let (lines, _) = log.legible();
-    let origins = Origin::of(lines);
-    let marks = Marks::new(log, holding);
-
-    marks
-        .overviews()
+    list_each(log, &Marks::new(log, holding), sessions, None)
         .into_iter()
-        .map(|overview| {
-            let mut transcripts = origin::possible(&overview.session, &origins, &marks, sessions)?;
-            transcripts.retain(|id| !id.is_unknown());
-
-            Ok(ListedMark {
-                overview,
-                transcripts,
-            })
-        })
+        .map(|(mark, error)| error.map_or(Ok(mark), Err))
         .collect()
 }
 

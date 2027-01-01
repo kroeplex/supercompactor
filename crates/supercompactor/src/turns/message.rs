@@ -23,21 +23,11 @@ pub fn size(texts: &[String]) -> usize {
     texts.iter().map(|text| text.chars().count() + 1).sum()
 }
 
-/// `text` with its keys and tokens blanked, cut to this many characters. The cut says by how
-/// much.
+/// `text` with its keys and tokens blanked, cut to this many characters after that.
 fn shorten(text: &str, limit: usize) -> String {
     let blanked = secrets::blank(text);
-    let trimmed = text::trim(&blanked);
-    let cut = trimmed.char_indices().nth(limit);
 
-    cut.map_or_else(
-        || trimmed.to_owned(),
-        |(end, _)| {
-            let more = trimmed[end..].chars().count();
-
-            format!("{}… [{more} more]", &trimmed[..end])
-        },
-    )
+    text::cut(text::trim(&blanked), limit)
 }
 
 /// What's printed in place of a compaction's summary, once a person cleared its session.

@@ -33,6 +33,7 @@ pub mod turns;
 pub mod scan;
 pub mod readable;
 pub mod drive;
+pub mod status;
 
 #[cfg(test)]
 mod testing;

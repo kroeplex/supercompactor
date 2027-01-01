@@ -421,6 +421,44 @@ fn status_holds_a_session_if_the_log_cant_be_read() {
     });
 }
 
+/// The same goes for a store that isn't there, and for one with a branch that git can't read, as
+/// that may have a mark. Only what `--all` would add can't be told then, so that fails.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_holds_every_session_if_the_store_cant_be_read() {
+    for is_lost in [true, false] {
+        Harness::test(|harness| {
+            let store = Store::new(harness);
+            store.append(&[marks::summary("work", "12:30")]);
+            let states = States::new(harness);
+            states.add_driven("alpha", "local_1");
+            states.add_driven("beta", "local_2");
+
+            if is_lost {
+                std::fs::rename(store.path(), harness.path("elsewhere"))
+                    .expect("moving the store away");
+            } else {
+                std::fs::write(store.path().join(".git/refs/heads/studio"), "0123\n")
+                    .expect("breaking a branch");
+            }
+
+            for (subject, session) in [("alpha", "local_1"), ("beta", "local_2")] {
+                let status = &states.status(&store, &["--subject", subject])[0];
+                let note = status["note"].as_str().expect("there's a note");
+
+                assert_eq!(status["flags"][0]["session"], session, "{status}");
+                assert_eq!(status["flags"][0]["held"], true, "{status}");
+                assert!(note.contains("records can't be read"), "{note}");
+            }
+
+            let directory = harness.path("states");
+            let states = ["--states", directory.to_str().expect("UTF-8"), "--all"];
+
+            store.run(&["status"], &states).assert_code(1);
+        });
+    }
+}
+
 /// Every text that it prints has its keys blanked: here the open step, and the error.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]

@@ -462,16 +462,34 @@ impl Store {
             .collect())
     }
 
-    /// The logs of all subjects with one on any branch.
-    pub fn all_logs(&self) -> Result<AllLogs, StoreError> {
-        let subjects = self.subjects()?;
-        let logs = self.logs(&subjects)?;
+    /// The logs of `subjects`, which are all that the store is known to have.
+    fn collect_logs(&self, subjects: &BTreeSet<Subject>) -> Result<AllLogs, StoreError> {
+        let logs = self.logs(subjects)?;
 
         Ok(AllLogs::new(
             logs.into_iter()
                 .map(|(subject, log)| (subject.clone(), log))
                 .collect(),
         ))
+    }
+
+    /// The logs of all subjects with one on any branch.
+    pub fn all_logs(&self) -> Result<AllLogs, StoreError> {
+        self.collect_logs(&self.subjects()?)
+    }
+
+    /// The logs of all subjects with one on a branch that can be read, and those of `named`. Each
+    /// says if there's a branch that can't be.
+    pub fn legible_logs(&self, named: &BTreeSet<Subject>) -> Result<AllLogs, StoreError> {
+        let (branches, _) = self.branches()?;
+
+        let mut subjects: BTreeSet<Subject> = branches
+            .into_iter()
+            .flat_map(|branch| branch.subjects)
+            .collect();
+        subjects.extend(named.iter().cloned());
+
+        self.collect_logs(&subjects)
     }
 }
 
@@ -626,6 +644,37 @@ mod tests {
         testing::write(&repo.path().join(".git/refs/heads/laptop"), "?");
 
         assert!(fails(), "a ref that isn't a commit");
+    }
+
+    #[test]
+    fn legible_logs_gives_those_that_are_there_and_says_if_there_could_be_more() {
+        let repo = Repo::new();
+
+        repo.commit("alpha/log.jsonl", "{}\n");
+        repo.git(&["checkout", "-q", "-b", "laptop"]);
+        repo.commit("gamma/log.jsonl", "{}\n");
+        repo.git(&["checkout", "-q", "main"]);
+
+        let logs = || {
+            let logs = open(&repo).legible_logs(&subjects(&["alpha", "beta"]));
+
+            logs.unwrap()
+                .by_subject()
+                .map(|(subject, log)| (subject.as_str().to_owned(), log.whole().is_ok()))
+                .collect::<Vec<_>>()
+        };
+        let named = |names: &[&str], is_whole: bool| -> Vec<(String, bool)> {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), is_whole))
+                .collect()
+        };
+
+        assert_eq!(logs(), named(&["alpha", "beta", "gamma"], true));
+
+        repo.lose("laptop");
+
+        assert_eq!(logs(), named(&["alpha", "beta"], false));
     }
 
     /// The cursor and the text of each line that's read.

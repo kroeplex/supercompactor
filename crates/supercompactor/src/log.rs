@@ -236,7 +236,7 @@ impl Log {
 
 /// The logs of all subjects in a store. Only a store gives them, so that nothing goes by some of
 /// them where the others count too.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct AllLogs(BTreeMap<Subject, Log>);
 
 impl AllLogs {
@@ -246,6 +246,11 @@ impl AllLogs {
 
     pub fn iter(&self) -> impl Iterator<Item = &Log> {
         self.0.values()
+    }
+
+    /// Each log, with its subject.
+    pub fn by_subject(&self) -> impl Iterator<Item = (&Subject, &Log)> {
+        self.0.iter()
     }
 
     /// The log of this subject, if it has one.

@@ -86,8 +86,55 @@ impl Overview {
         })
     }
 
-    /// The same mark, if its log may have more records of it than could be read.
-    pub(super) fn in_doubt(self) -> Self {
+    /// How a mark has to be taken of which nothing is known, not even whether there is one.
+    pub fn unknown(session: Text) -> Self {
+        Self {
+            session,
+            reason: Slug::REFUSAL,
+            state: State::Contaminated,
+            is_held: true,
+            is_unreadable: true,
+            evidence: Vec::new(),
+            since: DateTime::UNIX_EPOCH,
+            digest: None,
+            holds: vec![Hold::WHOLE],
+            history: Vec::new(),
+        }
+    }
+
+    /// The same mark, of which nothing is recorded yet.
+    pub fn unrecorded(self) -> Self {
+        Self {
+            since: DateTime::UNIX_EPOCH,
+            digest: None,
+            history: Vec::new(),
+            ..self
+        }
+    }
+
+    /// The same mark, which holds its session if `stopped` does. That's the mark as it will be once
+    /// all stops are recorded.
+    pub fn held_by(self, stopped: &Self) -> Self {
+        let is_cleared = self.state == State::Cleared;
+
+        if stopped.is_held {
+            Self {
+                state: if is_cleared {
+                    stopped.state
+                } else {
+                    self.state
+                },
+                is_held: true,
+                holds: stopped.holds.clone(),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// The same mark, if there may be more to it than could be read.
+    pub fn in_doubt(self) -> Self {
         Self {
             state: match self.state {
                 State::Cleared => State::Contaminated,

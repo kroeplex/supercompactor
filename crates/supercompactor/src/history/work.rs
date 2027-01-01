@@ -27,6 +27,15 @@ use crate::line::plan::Status;
 use crate::line::plan::Step;
 use crate::secrets::Raw;
 
+/// Words of the session's own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Words {
+    pub text: Raw,
+
+    /// When they were written, if that's known.
+    pub written: Option<DateTime<Utc>>,
+}
+
 /// Something that the session waits on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Awaited {
@@ -34,7 +43,7 @@ pub struct Awaited {
     pub tool: String,
 
     /// What it is, on one line: a command, what it's for, or a schedule.
-    pub detail: Raw,
+    pub detail: Words,
 }
 
 /// What a session's latest turn left open.
@@ -42,10 +51,19 @@ pub struct Awaited {
 pub struct Work {
     /// The step in progress when the latest turn ended. `None` if there was none, if the
     /// session wrapped up, or while a turn is under way.
-    pub step: Option<Raw>,
+    pub step: Option<Words>,
 
     /// What the session waits on: background tasks, then scheduled prompts.
     pub waits_on: Vec<Awaited>,
+}
+
+impl Work {
+    /// All of it that's in the session's own words.
+    pub fn words_mut(&mut self) -> impl Iterator<Item = &mut Words> {
+        let details = self.waits_on.iter_mut().map(|awaited| &mut awaited.detail);
+
+        self.step.iter_mut().chain(details)
+    }
 }
 
 /// A tool call in one of the session's transcripts.
@@ -53,6 +71,13 @@ pub struct Work {
 struct Source<'a> {
     index: &'a Index,
     call: CallPlace,
+}
+
+impl Source<'_> {
+    /// When the call was made, if that's known.
+    fn written(self) -> Option<DateTime<Utc>> {
+        self.index.contents().message_at(self.call.line)?.time
+    }
 }
 
 impl<'a> Files<'a> {
@@ -71,7 +96,10 @@ impl<'a> Files<'a> {
 
         Ok(Awaited {
             tool,
-            detail: Raw::new(detail),
+            detail: Words {
+                text: Raw::new(detail),
+                written: source.written(),
+            },
         })
     }
 }
@@ -252,7 +280,7 @@ impl<'a> Open<'a> {
     }
 
     /// The step in progress.
-    fn step(&mut self) -> Result<Option<Raw>, Unreadable> {
+    fn step(&mut self) -> Result<Option<Words>, Unreadable> {
         let mut steps: Vec<Step> = Vec::new();
 
         for change in &self.plan {
@@ -265,7 +293,13 @@ impl<'a> Open<'a> {
             .into_iter()
             .rfind(|step| step.status == Status::InProgress);
 
-        Ok(current.map(|step| Raw::new(step.text)))
+        // The list as it was last given whole has the words of every step.
+        let whole = self.plan.first().copied();
+
+        Ok(current.map(|step| Words {
+            text: Raw::new(step.text),
+            written: whole.and_then(Source::written),
+        }))
     }
 }
 
@@ -325,6 +359,7 @@ mod tests {
 
     use crate::testing;
     use crate::testing::Session;
+    use crate::time;
 
     const PLAN: &str = "mcp__ccd_turn__update_plan";
 
@@ -334,7 +369,7 @@ mod tests {
 
         work.waits_on
             .iter()
-            .map(|awaited| format!("{}: {}", awaited.tool, awaited.detail.blank()))
+            .map(|awaited| format!("{}: {}", awaited.tool, awaited.detail.text.blank()))
             .collect()
     }
 
@@ -376,12 +411,40 @@ mod tests {
     fn step_of(transcripts: &[&[String]]) -> Option<String> {
         let work = Session::new(transcripts).history().work().unwrap();
 
-        work.step.map(|step| step.blank())
+        work.step.map(|step| step.text.blank())
     }
 
     /// The open step of a session with one transcript, which has all these lines.
     fn step(lines: &[&[String]]) -> Option<String> {
         step_of(&[&lines.concat()])
+    }
+
+    #[test]
+    fn work_says_when_its_words_were_written() {
+        let plan = plan().map(|line| {
+            line.replace(
+                "\"uuid\"",
+                "\"timestamp\": \"2026-12-02T12:00:00Z\", \"uuid\"",
+            )
+        });
+        let advance = [
+            testing::call("m2", "2", PLAN, r#""advance": true"#).replace(
+                "\"uuid\"",
+                "\"timestamp\": \"2026-12-04T12:00:00Z\", \"uuid\"",
+            ),
+            testing::result("m3", "2", 4, "ok"),
+        ];
+        let end = [testing::last_reply("m4", 5)];
+        let lines = [&plan[..], &advance, &command("b1"), &end].concat();
+
+        let session = Session::new(&[&lines]);
+        let work = session.history().work().unwrap();
+        let step = work.step.unwrap();
+
+        // The list had the second step's words from the start. The command has no time.
+        assert_eq!(step.text.blank(), "Ship");
+        assert_eq!(step.written, time::parse("2026-12-02T12:00:00Z"));
+        assert_eq!(work.waits_on[0].detail.written, None);
     }
 
     #[test]
