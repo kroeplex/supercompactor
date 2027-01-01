@@ -208,26 +208,38 @@ impl Hold {
 
 /// When `clear` came into effect. That was after each stop that it lists, and after that was first
 /// `recorded`, whatever the clocks say.
-fn cleared_at(clear: &Entry, recorded: &Known<'_>) -> DateTime<Utc> {
+fn cleared_at(
+    clear: &Entry,
+    recorded: impl Fn(&Stop<'_>) -> Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
     clear
         .stops()
         .iter()
-        .flat_map(|stop| [stop.time.map(|time| time + MOMENT), recorded.recorded(stop)])
+        .flat_map(|stop| [stop.time.map(|time| time + MOMENT), recorded(stop)])
         .flatten()
         .fold(clear.time, DateTime::max)
 }
 
 /// For each of these records of a mark, when it came into effect if it's a clear.
 fn clears(entries: &[Entry]) -> Vec<Option<DateTime<Utc>>> {
-    let mut recorded = Known::default();
+    let mut noticed = Known::default();
+    let mut repeated = Known::default();
 
     for entry in entries.iter().filter(|entry| !entry.is_clear()) {
-        recorded.add(&entry.stops(), entry.time);
+        // A person's record repeats the stops of another one, even if the log has it first.
+        let known = match entry.mark.by {
+            Some(_) => &mut repeated,
+            None => &mut noticed,
+        };
+
+        known.add(&entry.stops(), entry.time);
     }
+
+    let recorded = |stop: &Stop<'_>| noticed.recorded(stop).or_else(|| repeated.recorded(stop));
 
     entries
         .iter()
-        .map(|entry| entry.is_clear().then(|| cleared_at(entry, &recorded)))
+        .map(|entry| entry.is_clear().then(|| cleared_at(entry, recorded)))
         .collect()
 }
 
@@ -237,7 +249,11 @@ fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
     let mut holds: Vec<Hold> = Vec::new();
     let mut standing = Standing::default();
 
-    for (entry, cleared) in entries.iter().zip(clears(entries)) {
+    // When every clear so far had taken effect.
+    let mut cleared = None;
+
+    for (entry, clear) in entries.iter().zip(clears(entries)) {
+        cleared = cleared.max(clear);
         standing.notice(entry);
 
         if standing.is_held(switched_on) {
@@ -1171,6 +1187,89 @@ mod tests {
 
             assert_eq!(readable_from(&marks, "local_1"), Some(moment(16)));
         }
+    }
+
+    /// Whatever there is to tell the stop by.
+    #[test]
+    fn holds_end_at_the_first_record_of_a_stop_rather_than_the_last() {
+        let whole = stop("m-1", &at(13));
+        let nameless = stop("unknown", &at(13));
+        let neither = stop("unknown", "unknown");
+
+        for (listed, recorded) in [
+            (&whole, &whole),
+            (&whole, &nameless),
+            (&nameless, &whole),
+            (&neither, &neither),
+        ] {
+            let lines = [
+                mark(13, "cleared", &[listed], ""),
+                mark(14, "contaminated", &[recorded], ""),
+                mark(18, "looks_clean", &[recorded], ""),
+            ];
+
+            assert_eq!(
+                holds(&lines)[0].end,
+                Some(moment(14)),
+                "{listed}, {recorded}"
+            );
+        }
+    }
+
+    /// As when a person holds a session before clearing it, both on a machine whose clock is
+    /// behind.
+    #[test]
+    fn holds_end_after_the_mark_that_a_persons_record_repeats() {
+        let whole = stop("m-1", &at(13));
+        let nameless = stop("unknown", &at(13));
+
+        for noticed in [&whole, &nameless] {
+            let lines = [
+                mark(12, "contaminated", &[&whole], r#","by":"Ada""#),
+                mark(13, "cleared", &[&whole], r#","by":"Ada""#),
+                mark(15, "contaminated", &[noticed], ""),
+            ];
+
+            assert_eq!(holds(&lines), [hold(11, Some(15))], "{noticed}");
+            assert_eq!(
+                readable_from(&marks_from(0, &lines), "local_1"),
+                Some(moment(15)),
+                "{noticed}"
+            );
+        }
+    }
+
+    /// As when a person held a session of which nothing else was recorded.
+    #[test]
+    fn holds_end_after_a_persons_own_record_if_there_is_no_other() {
+        let one = stop("m-1", &at(13));
+
+        let lines = [
+            mark(13, "cleared", &[&one], r#","by":"Ada""#),
+            mark(15, "contaminated", &[&one], r#","by":"Ada""#),
+        ];
+
+        assert_eq!(holds(&lines)[0], hold(12, Some(15)));
+    }
+
+    /// As when that clear missed a stop, so that it took a second one to end the hold.
+    #[test]
+    fn holds_end_after_every_clear_has_taken_effect() {
+        let one = stop("m-1", &at(15));
+        let two = stop("m-2", &at(11));
+
+        let lines = [
+            mark(12, "contaminated", &[&two], ""),
+            mark(13, "cleared", &[&one], ""),
+            mark(14, "cleared", &[&two], ""),
+            mark(16, "contaminated", &[&one], ""),
+        ];
+
+        assert_eq!(holds(&lines), [hold(10, Some(16))]);
+        assert_eq!(
+            readable_from(&marks_from(0, &lines), "local_1"),
+            Some(moment(16))
+        );
     }
 
     /// As when the clock of the machine that wrote the mark was ahead, so that the log has it
