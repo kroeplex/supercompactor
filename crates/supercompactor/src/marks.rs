@@ -1239,6 +1239,33 @@ mod tests {
         }
     }
 
+    /// As when that record is a newer version's.
+    #[test]
+    fn holds_end_after_the_mark_that_a_persons_broken_record_repeats() {
+        let one = stop("m-1", &at(13));
+
+        let lines = [
+            mark(12, "newer", &[&one], r#","by":"Ada""#),
+            mark(13, "cleared", &[&one], r#","by":"Ada""#),
+            mark(15, "contaminated", &[&one], ""),
+        ];
+
+        assert_eq!(holds(&lines), [hold(11, Some(15))]);
+    }
+
+    #[test]
+    fn holds_end_at_the_clear_though_a_person_holds_the_session_again() {
+        let one = stop("m-1", &at(13));
+
+        let lines = [
+            mark(14, "contaminated", &[&one], ""),
+            mark(15, "cleared", &[&one], ""),
+            mark(18, "contaminated", &[&one], r#","by":"Ada""#),
+        ];
+
+        assert_eq!(holds(&lines), [hold(12, Some(15)), hold(17, None)]);
+    }
+
     /// As when a person held a session of which nothing else was recorded.
     #[test]
     fn holds_end_after_a_persons_own_record_if_there_is_no_other() {
