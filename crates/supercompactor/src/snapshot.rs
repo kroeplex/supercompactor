@@ -18,7 +18,8 @@ use crate::view::View;
 
 /// The latest record on each topic, the latest first. That goes by when what they're about
 /// happened, and of two at once, by which was written later. Marks go by their order in the log,
-/// whatever the clocks say.
+/// whatever the clocks say, and only another mark follows one: a model can write a record on any
+/// topic, and that mustn't hide that a session is marked.
 fn latest(records: &[Record]) -> Vec<&Record> {
     let mut by_topic: BTreeMap<&Slug, (Moment, usize, &Record)> = BTreeMap::new();
 
@@ -26,9 +27,9 @@ fn latest(records: &[Record]) -> Vec<&Record> {
         let happened = record.happened();
         let is_mark = matches!(record.kind, Kind::Contaminated(_));
 
-        let is_latest = by_topic
-            .get(&record.topic)
-            .is_none_or(|(latest, ..)| is_mark || happened >= *latest);
+        let is_latest = by_topic.get(&record.topic).is_none_or(|(latest, _, last)| {
+            is_mark || !matches!(last.kind, Kind::Contaminated(_)) && happened >= *latest
+        });
 
         if is_latest {
             by_topic.insert(&record.topic, (happened, index, record));
@@ -411,6 +412,27 @@ mod tests {
             ]);
 
             assert_eq!(states(&view), [("mark", state)]);
+        }
+    }
+
+    #[test]
+    fn new_lets_no_other_record_take_a_marks_place() {
+        let mark =
+            r#","session":"local_1","reason":"refusal","state":"contaminated","evidence":[]"#;
+
+        for other in ["topic_dormant", "summary", "needs_user"] {
+            let view = view(&[
+                ("mark", other, 10, ""),
+                ("mark", "contaminated", 20, mark),
+                ("mark", other, 30, ""),
+            ]);
+            let snapshot = Snapshot::new(&view, None).unwrap();
+
+            assert_eq!(snapshot.topics.len(), 1);
+            assert!(
+                matches!(snapshot.topics[0].latest.kind, Kind::Contaminated(_)),
+                "{other}"
+            );
         }
     }
 

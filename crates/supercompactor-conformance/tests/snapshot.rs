@@ -1,6 +1,7 @@
 //! `snapshot`: each subject's topics as they stand, as Markdown and as JSON.
 
 use supercompactor_conformance::harness::Harness;
+use supercompactor_conformance::marks;
 use supercompactor_conformance::record;
 use supercompactor_conformance::secrets;
 use supercompactor_conformance::store::Store;
@@ -413,6 +414,30 @@ fn snapshot_counts_a_shared_record_once() {
         assert_eq!(
             store.succeed(&["snapshot"], &["--json"]).json()[0]["skipped"],
             2
+        );
+    });
+}
+
+/// If there's no telling since when marked sessions are held, all of them are. A reader who misses
+/// something has to learn why.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn snapshot_says_that_every_mark_holds() {
+    Harness::test(|harness| {
+        let stopped = marks::mark("11:00", &serde_json::json!({}));
+        let read = marks::summary("during_it", "11:30");
+        harness.set_env(marks::HOLDING, "soon");
+
+        let store = Store::new(harness);
+        store.commit_log("alpha", &record::lines(&[stopped, read]));
+
+        let snapshot = store.succeed(&["snapshot"], &[]);
+
+        assert!(!snapshot.text().contains("during_it"));
+        assert!(
+            snapshot.stderr.contains(marks::HOLDING),
+            "{}",
+            snapshot.stderr
         );
     });
 }
