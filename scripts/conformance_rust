@@ -9,7 +9,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/base.sh"
 
 ## Each is a file of tests, under `crates/supercompactor-conformance/tests/`.
-_TESTS=(blank)
+_TESTS=(append asks blank read stops)
 
 _main() {
   cd "${BASE__ROOT_DIR}"

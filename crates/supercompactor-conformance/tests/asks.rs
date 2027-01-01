@@ -124,6 +124,44 @@ fn append_adds_nothing_for_a_backfilled_ask() {
     });
 }
 
+/// Whether a topic waits goes by its latest record, by when what it's about happened, and not
+/// by what was written last.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_goes_by_the_latest_event_on_a_topic() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let at = |r#type: &str, hour: &str, as_of: Option<&str>| {
+            let mut fields = serde_json::json!({
+                "topic": "deploy",
+                "type": r#type,
+                "time": format!("2026-12-01T{hour}:00:00Z"),
+            });
+
+            if let Some(as_of) = as_of {
+                fields["as_of"] = format!("2026-12-01T{as_of}:00:00Z").into();
+                fields["backfill"] = true.into();
+            }
+
+            record::record(&fields)
+        };
+
+        // The summary is about a time before the ask, so the topic is still waiting.
+        store.append(&[at("needs_user", "12", None)]);
+        store.append(&[at("summary", "13", Some("11"))]);
+        store.append(&[at("needs_user", "14", None)]);
+
+        assert_eq!(store.asks("main").len(), 1);
+
+        // The ask was made before the summary, so the topic no longer is.
+        store.append(&[at("summary", "16", None)]);
+        store.append(&[at("needs_user", "15", None)]);
+        store.append(&[at("needs_user", "17", None)]);
+
+        assert_eq!(store.asks("main").len(), 3);
+    });
+}
+
 /// Each branch has its own chain, and an ask that was answered on another machine is new
 /// when it's asked again here.
 #[test]
@@ -205,8 +243,36 @@ fn append_extends_an_older_chain() {
                 store.git(&["log", "--format=%s", "refs/needs/main"]),
                 "alpha: needs_user name\nalpha: needs_user handoff\nalpha: needs_user deploy"
             );
+            assert_eq!(store.git(&["ls-tree", "refs/needs/main"]), "");
         });
     }
+}
+
+/// A subject can have the name of the field that names an ask's commit.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_isnt_misled_by_a_subjects_name() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+
+        for topic in ["deploy", "handoff", "name"] {
+            store.append(&[record::record(&serde_json::json!({
+                "subject": "Commit",
+                "topic": topic,
+                "type": "needs_user",
+            }))]);
+            store.append(&[on("notes", "summary")]);
+        }
+
+        assert_eq!(
+            messages(&store, "main"),
+            [
+                "Commit: needs_user name",
+                "Commit: needs_user handoff",
+                "Commit: needs_user deploy",
+            ]
+        );
+    });
 }
 
 /// A chain that was deleted starts again from the latest ask, without replaying older ones.

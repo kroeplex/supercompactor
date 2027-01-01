@@ -529,6 +529,8 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "supercompactor",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

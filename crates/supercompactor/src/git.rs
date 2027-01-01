@@ -1,8 +1,11 @@
 //! Runs the `git` command on one repo, whatever repo the environment points it at.
 
+mod write;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
@@ -19,6 +22,9 @@ use sha2::Sha256;
 use crate::files::Place;
 use crate::files::Unreadable;
 use crate::process;
+
+pub use write::Files;
+pub use write::NewCommit;
 
 /// The variables that would point git at another repo or index, or change which files a path
 /// stands for.
@@ -37,6 +43,20 @@ pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
     "GIT_WORK_TREE",
 ];
 
+/// Settings that take the place of the user's and the repo's. None of them may run a hook, whether
+/// it's in a directory or in git's config, as nobody is there to answer one, and a file is written
+/// just as a commit has it. The events are those that the commands here have.
+const SETTINGS: [&str; 8] = [
+    "core.hooksPath=/dev/null",
+    "hook.post-checkout.enabled=false",
+    "hook.post-index-change.enabled=false",
+    "hook.pre-auto-gc.enabled=false",
+    "hook.reference-transaction.enabled=false",
+    "core.autocrlf=false",
+    "core.attributesFile=/dev/null",
+    "core.fsmonitor=false",
+];
+
 /// Git's file for the refs that have no file of their own.
 const PACKED: &str = "packed-refs";
 
@@ -47,7 +67,7 @@ const NO_FILE: char = '0';
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("running git: {0}")]
-    Unstarted(#[from] io::Error),
+    Unstarted(io::Error),
 
     /// It failed, for this reason.
     #[error("git failed: {0}")]
@@ -160,6 +180,15 @@ fn why(output: &Output) -> GitError {
     })
 }
 
+/// What a git command that was to work printed.
+fn printed(output: Output) -> Result<Vec<u8>, GitError> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(why(&output))
+    }
+}
+
 /// What a git command that was asked something printed, or `None` if it said no.
 fn answer(output: &Output) -> Result<Option<String>, GitError> {
     match output.status.code() {
@@ -230,7 +259,8 @@ impl Git {
         }
     }
 
-    /// A command that runs git on this repo and no other.
+    /// A command that runs git on this repo and no other, such as one that it's inside of, or that
+    /// a setting of the environment leads to.
     fn command(&self) -> Command {
         let option = |name: &str, path: &Path| {
             let mut option = OsString::from(name);
@@ -242,10 +272,13 @@ impl Git {
         let mut command = Command::new("git");
         command
             .env("LC_ALL", "C")
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .arg("-C")
-            .arg(&self.repo)
-            .arg(option("--git-dir=", &self.repo.join(".git")))
-            .arg(option("--work-tree=", &self.repo));
+            .arg(&self.repo);
+
+        for setting in SETTINGS {
+            command.args(["-c", setting]);
+        }
 
         // That's only a cache of the commits, and git doesn't notice if it's damaged.
         command.args(["-c", "core.commitGraph=false"]);
@@ -255,42 +288,43 @@ impl Git {
         }
 
         command
-    }
-
-    /// What becomes of git with these arguments and `stdin`.
-    fn output(&self, arguments: &[&str], stdin: &[u8]) -> Result<Output, GitError> {
-        let mut command = self.command();
+            .arg(option("--git-dir=", &self.directory()))
+            .arg(option("--work-tree=", &self.repo));
 
         command
-            .args(arguments)
+    }
+
+    /// What becomes of `command` with this `stdin`.
+    fn output(command: &mut Command, stdin: &[u8]) -> Result<Output, GitError> {
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = process::start(&mut command)?;
+        let mut child = process::start(command).map_err(GitError::Unstarted)?;
 
         let pipe = child.stdin.take();
 
         // Written beside the read, as git prints before it has read everything.
-        Ok(std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope.spawn(move || {
                 // It fails if git stops reading, and then git says why.
                 pipe.map(|mut pipe| pipe.write_all(stdin))
             });
 
             child.wait_with_output()
-        })?)
+        })
+        .map_err(GitError::Unstarted)
+    }
+
+    /// What `command` prints for this `stdin`.
+    fn finish(command: &mut Command, stdin: &[u8]) -> Result<Vec<u8>, GitError> {
+        printed(Self::output(command, stdin)?)
     }
 
     /// What git prints for these arguments and `stdin`.
     fn run(&self, arguments: &[&str], stdin: &[u8]) -> Result<Vec<u8>, GitError> {
-        let output = self.output(arguments, stdin)?;
-
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(why(&output))
-        }
+        Self::finish(self.command().args(arguments), stdin)
     }
 
     /// What git prints for these arguments when it's told each of `names`, on a line of its own.
@@ -305,15 +339,45 @@ impl Git {
         }
     }
 
+    /// Runs git with these arguments, and with `lock` open. What that locks stays locked for as long
+    /// as git runs, even if this process dies first.
+    fn run_locked(&self, arguments: &[&str], lock: &File) -> Result<(), GitError> {
+        let run = || {
+            // A lock is the open file's, and not the process's.
+            let lock = lock.try_clone()?;
+
+            let mut command = self.command();
+            command
+                .args(arguments)
+                .stdin(lock)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            process::start(&mut command)?.wait_with_output()
+        };
+
+        printed(run().map_err(GitError::Unstarted)?)?;
+
+        Ok(())
+    }
+
+    /// Whether the setting `name`, which is `default` if nobody set it, is on.
+    pub fn is_set(&self, name: &str, default: bool) -> Result<bool, GitError> {
+        let default = format!("--default={default}");
+        let printed = self.run(&["config", "--type=bool", &default, "--get", name], b"")?;
+
+        Ok(printed.trim_ascii() == b"true")
+    }
+
     /// What git prints for these arguments, or `None` if it says no.
     fn ask(&self, arguments: &[&str]) -> Result<Option<String>, GitError> {
-        answer(&self.output(arguments, b"")?)
+        answer(&Self::output(self.command().args(arguments), b"")?)
     }
 
     /// The names of the refs in `directory` that git's own files have, and what of those files
     /// can't be read.
     fn named(&self, directory: &str) -> Result<(BTreeSet<String>, Vec<String>), Unreadable> {
-        let in_git = Place::new(&self.repo.join(".git"));
+        let in_git = Place::new(&self.directory());
         let with_file = with_file(&in_git.join(directory), directory)?;
 
         let (packed, broken) = in_git
@@ -398,6 +462,47 @@ impl Git {
         }
 
         Ok((since.is_none() || since == before).then_some(commits))
+    }
+
+    /// The message of `commit`.
+    pub fn message(&self, commit: &str) -> Result<String, GitError> {
+        let printed = self.run(&["cat-file", "commit", commit], b"")?;
+        let printed = String::from_utf8_lossy(&printed);
+
+        // After what git has to say of it.
+        Ok(printed
+            .split_once("\n\n")
+            .map_or_else(String::new, |(_, message)| message.to_owned()))
+    }
+
+    /// The commits after `since`, or else only the latest one, whose message has `text` in it, with
+    /// `tip` last. Each comes with the first line of its message.
+    pub fn find(
+        &self,
+        since: Option<&str>,
+        tip: &str,
+        text: &str,
+    ) -> Result<Vec<(String, String)>, GitError> {
+        let (limit, range) = match since {
+            Some(since) => ("--reverse", format!("{since}..{tip}")),
+            None => ("--max-count=1", tip.to_owned()),
+        };
+
+        let grep = format!("--grep={text}");
+        let list = ["rev-list", "--fixed-strings", &grep, "--format=%s"];
+        let printed = self.run(&[&list[..], &[limit, &range]].concat(), b"")?;
+        let printed = String::from_utf8_lossy(&printed);
+        let mut lines = printed.lines();
+        let mut found = Vec::new();
+
+        // Such as `commit ID`, and then the message's first line.
+        while let (Some(commit), Some(subject)) = (lines.next(), lines.next()) {
+            let commit = commit.strip_prefix("commit ").unwrap_or(commit);
+
+            found.push((commit.to_owned(), subject.to_owned()));
+        }
+
+        Ok(found)
     }
 
     /// What each of `commits` did to the files that `paths` match, compared with its first

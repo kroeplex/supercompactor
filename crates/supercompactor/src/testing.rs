@@ -426,16 +426,24 @@ pub fn write(path: &Path, text: &str) -> PathBuf {
 /// another program has open for writing, and one that starts has all that this process has open.
 #[cfg(unix)]
 pub fn write_program(path: &Path, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let _starting = process::STARTING
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
 
     let path = write(path, &format!("#!/bin/sh\n{script}"));
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&path, 0o755);
 
     path
+}
+
+/// Sets what may be done with the file or directory at `path`.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let permissions = std::fs::Permissions::from_mode(mode);
+
+    std::fs::set_permissions(path, permissions).unwrap();
 }
 
 /// A file or a directory that can't be read until this is dropped.
@@ -448,26 +456,18 @@ impl Locked {
     /// can read it all the same.
     pub fn new(path: &Path) -> Option<Self> {
         let locked = Self(path.to_path_buf());
-        locked.set_mode(0);
+        set_mode(path, 0);
 
         let is_read = path.read_dir().is_ok() || std::fs::read(path).is_ok();
 
         (!is_read).then_some(locked)
-    }
-
-    fn set_mode(&self, mode: u32) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let permissions = std::fs::Permissions::from_mode(mode);
-
-        std::fs::set_permissions(&self.0, permissions).unwrap();
     }
 }
 
 #[cfg(unix)]
 impl Drop for Locked {
     fn drop(&mut self) {
-        self.set_mode(0o700);
+        set_mode(&self.0, 0o700);
     }
 }
 
