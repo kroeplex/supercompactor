@@ -50,8 +50,9 @@ fn transcripts_below(directory: &Place) -> Result<Vec<PathBuf>, Unreadable> {
 }
 
 /// What all projects held when they were listed, by name, which answers for any number of
-/// transcripts.
-#[derive(Clone, Debug, Default)]
+/// transcripts. It doesn't know of what came later, so read the sessions' records first, and
+/// make a new one for each look.
+#[derive(Clone, Debug)]
 pub struct Listing(BTreeMap<OsString, Vec<Place>>);
 
 impl Listing {
@@ -107,7 +108,7 @@ impl Projects {
     /// Lists every project. One that can't be read could hold any transcript, or those of its
     /// subagents, so it's an error for all of them.
     pub fn list(&self) -> Result<Listing, Unreadable> {
-        let mut listing = Listing::default();
+        let mut listing = Listing(BTreeMap::new());
 
         for project in Place::new(&self.0).inside()? {
             for place in project.inside()? {

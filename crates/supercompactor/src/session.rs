@@ -103,6 +103,10 @@ pub enum SessionError {
     #[error("session {0} has no transcript yet")]
     NoTranscriptYet(Id),
 
+    /// Its record names earlier transcripts, but not the one that it's writing.
+    #[error("session {0} has no current transcript, only earlier ones")]
+    NoCurrentTranscript(Id),
+
     /// The transcript that it's writing, by this ID, is nowhere.
     #[error("no transcript {0}")]
     NoTranscript(Id),
@@ -175,10 +179,13 @@ impl Session {
     /// Its transcripts, oldest first, the one that it's writing last. An earlier one that's gone
     /// is left out, unless transcripts of its subagents are still there.
     pub fn transcripts(&self, projects: &Listing) -> Result<Vec<Transcript>, SessionError> {
-        let current = self
-            .current
-            .as_ref()
-            .ok_or_else(|| SessionError::NoTranscriptYet(self.id.clone()))?;
+        let current = self.current.as_ref().ok_or_else(|| {
+            if self.prior.is_empty() {
+                SessionError::NoTranscriptYet(self.id.clone())
+            } else {
+                SessionError::NoCurrentTranscript(self.id.clone())
+            }
+        })?;
 
         let found: Result<Vec<Transcript>, Unreadable> = self
             .transcript_ids()
@@ -546,9 +553,9 @@ mod tests {
         let listing = Projects(tree.path().to_path_buf()).list().unwrap();
 
         let gone = session("c3", &["a1"]);
-        let fresh = Session {
+        let without_current = |prior| Session {
             current: None,
-            ..session("c3", &["a1"])
+            ..session("c3", prior)
         };
 
         assert_eq!(
@@ -556,8 +563,18 @@ mod tests {
             "no transcript c3"
         );
         assert_eq!(
-            fresh.transcripts(&listing).unwrap_err().to_string(),
+            without_current(&[])
+                .transcripts(&listing)
+                .unwrap_err()
+                .to_string(),
             "session local_1 has no transcript yet"
+        );
+        assert_eq!(
+            without_current(&["a1"])
+                .transcripts(&listing)
+                .unwrap_err()
+                .to_string(),
+            "session local_1 has no current transcript, only earlier ones"
         );
     }
 }
