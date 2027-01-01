@@ -1148,6 +1148,7 @@ fn turns_prints_nothing_whatever_holds_the_session() {
         "a person's decision",
         "a mark that can't be read",
         "a setting in the store",
+        "a setting that can't be read",
         "a new stop after a clear",
     ] {
         Harness::test(|harness| {
@@ -1185,6 +1186,11 @@ fn turns_prints_nothing_whatever_holds_the_session() {
                     harness.set_env(marks::HOLDING, "");
                     session.write(&[secret(), stop()]);
                     store.append(&[switch_on()]);
+                }
+                "a setting that can't be read" => {
+                    harness.set_env(marks::HOLDING, "");
+                    harness.write(".config/supercompactor/enforce-flags-from/inside", "");
+                    session.write(&[secret(), stop()]);
                 }
                 _ => {
                     session.write(&[secret(), stop()]);
@@ -1255,7 +1261,11 @@ fn turns_prints_nothing_of_a_held_session_from_anywhere() {
 
             turns(harness, &[&of_subject, range].concat())
         };
-        let ranges = [["--after", "p1"], ["--from", "2026-12-01T00:00:00Z"]];
+        let ranges = [
+            ["--after", "p1"],
+            ["--from", "2026-12-01T00:00:00Z"],
+            ["--until", "2100-01-02T00:00:00Z"],
+        ];
 
         for range in &ranges {
             let printed = read(range).join("\n");

@@ -164,6 +164,36 @@ fn status_judges_a_subject() {
     });
 }
 
+/// Unless it's told how long, a subject is behind once a turn has been unread for 15 minutes.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_allows_a_quarter_of_an_hour() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let states = States::new(harness);
+        states.add_driven("alpha", "local_1");
+        states.write("alpha", "cursor", "a1");
+        let _lock = states.lock("alpha");
+
+        // A record without a time is given the current one.
+        store.append(&[record::record(&serde_json::json!({"time": null}))]);
+        let now = store.read_field("time", &[]).remove(0);
+        let now = now.as_str().expect("a time is a string");
+
+        // The same clock time is that much earlier in a zone that's ahead.
+        for (zone, state) in [("+00:10", "ok"), ("+00:20", "behind")] {
+            let unread = session::reply("a2", "12:31", "Done too");
+            let entries = [
+                session::reply("a1", "12:01", "Done"),
+                session::written_at(unread, Some(&now.replace('Z', zone))),
+            ];
+            Session::new(harness, "local_1", &entries);
+
+            assert_eq!(status(&states, &store, &[])["state"], state, "{zone}");
+        }
+    });
+}
+
 /// A turn that's still running isn't unread, and neither is a turn end that a rewind undid
 /// or that the cursor has passed in an earlier copy.
 #[test]
@@ -340,9 +370,14 @@ fn status_tells_why_driving_stopped() {
 fn status_shows_a_marked_session() {
     Harness::test(|harness| {
         let store = Store::new(harness);
-        store.append(&[marks::mark("12:00", &serde_json::json!({}))]);
         let states = States::new(harness);
+        Session::new(harness, "local_1", &two_turns());
         states.add_driven("alpha", "local_1");
+
+        // Only its mark has the table name the session.
+        assert!(!print(harness, &store, &[]).contains("local_1"));
+
+        store.append(&[marks::mark("12:00", &serde_json::json!({}))]);
         let look = || {
             let flags = status(&states, &store, &[])["flags"].clone();
             let table = print(harness, &store, &[]);
