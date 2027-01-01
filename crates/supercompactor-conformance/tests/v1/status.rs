@@ -163,3 +163,62 @@ fn turns_hides_a_compactions_summary_after_a_clear() {
         assert!(!turns.text().contains(SECRET), "{}", turns.text());
     });
 }
+
+/// Programs take a mark by the same names as from `contamination list`, with the digest that shows
+/// what a person saw. Which subject to clear it for can be another one, or both.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_gives_marks_as_contamination_list_does() {
+    for subjects in [&["alpha"][..], &["beta"], &["alpha", "beta"]] {
+        Harness::test(|harness| {
+            let computer = Computer::new(harness);
+            let marks: Vec<serde_json::Value> = subjects
+                .iter()
+                .map(|subject| marks::mark("12:02", &serde_json::json!({"subject": subject})))
+                .collect();
+            computer.store.append(&marks);
+
+            let listed = computer
+                .store
+                .succeed(&["contamination", "list"], &["--json"])
+                .json();
+            let status = computer.status("alpha");
+
+            for (mark, subject) in listed.as_array().into_iter().flatten().zip(subjects) {
+                assert_eq!(mark["subject"], **subject);
+                assert!(mark["digest"].is_string(), "{listed}");
+            }
+
+            assert_eq!(status["marks"], listed);
+
+            // A person gets one line for the session, which has all of that.
+            assert_eq!(computer.table().matches("marked (").count(), 1);
+        });
+    }
+}
+
+/// `note` has them all in one text, for programs that know earlier versions.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_lists_what_there_is_to_note() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+
+        assert_eq!(computer.status("alpha")["notes"], serde_json::json!([]));
+
+        let mark = marks::mark("12:02", &serde_json::json!({"subject": "beta"}));
+        computer.store.append(&[mark]);
+        std::fs::remove_file(computer.states.path("alpha", "cursor")).expect("removing the cursor");
+
+        let status = computer.status("alpha");
+        let notes: Vec<&str> = status["notes"]
+            .as_array()
+            .expect("the notes are an array")
+            .iter()
+            .map(|note| note.as_str().expect("a note is text"))
+            .collect();
+
+        assert_eq!(notes.len(), 2, "{status}");
+        assert_eq!(status["note"], notes.join("; "));
+    });
+}

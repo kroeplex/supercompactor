@@ -88,7 +88,8 @@ fn at(times: [Option<&str>; 3]) -> [Option<String>; 3] {
     times.map(|time| time.map(str::to_owned))
 }
 
-/// A subject's line has every field, null or empty where there's nothing to say.
+/// A subject's line has every field, null or empty where there's nothing to say. Later versions can
+/// have more.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn status_prints_every_field() {
@@ -101,28 +102,33 @@ fn status_prints_every_field() {
         states.write("alpha", "cursor", "a1");
         let _lock = states.lock("alpha");
 
-        assert_eq!(
-            states.status(&store, &[]),
-            [serde_json::json!({
-                "subject": "alpha",
-                "state": "behind",
-                "watching": true,
-                "session": "local_1",
-                "summarizer": null,
-                "last_turn_end": "2026-12-01T12:31:00Z",
-                "cursor_at": "2026-12-01T12:01:00Z",
-                "oldest_unread": "2026-12-01T12:31:00Z",
-                "last_record": of("alpha")["time"],
-                "context": null,
-                "roll": false,
-                "note": null,
-                "driven": true,
-                "error": null,
-                "open_step": null,
-                "waits_on": [],
-                "flags": [],
-            })]
-        );
+        let expected = serde_json::json!({
+            "subject": "alpha",
+            "state": "behind",
+            "watching": true,
+            "session": "local_1",
+            "summarizer": null,
+            "last_turn_end": "2026-12-01T12:31:00Z",
+            "cursor_at": "2026-12-01T12:01:00Z",
+            "oldest_unread": "2026-12-01T12:31:00Z",
+            "last_record": of("alpha")["time"],
+            "context": null,
+            "roll": false,
+            "note": null,
+            "driven": true,
+            "error": null,
+            "open_step": null,
+            "waits_on": [],
+            "flags": [],
+        });
+
+        let statuses = states.status(&store, &[]);
+
+        assert_eq!(statuses.len(), 1);
+
+        for (field, value) in expected.as_object().expect("a status is an object") {
+            assert_eq!(statuses[0].get(field), Some(value), "{field}");
+        }
     });
 }
 

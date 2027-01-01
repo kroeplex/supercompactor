@@ -59,8 +59,7 @@ impl<'a> Case<'a> {
 /// What a subject's log says, and its sessions' transcripts.
 #[derive(Clone, Debug, Default)]
 pub struct Judged {
-    /// The marks on its sessions, one for each session and reason. What holds one of them in other
-    /// subjects' logs is part of it.
+    /// The marks on its sessions: the subject's own, and those of other subjects that hold one.
     pub marks: Vec<ListedMark>,
 
     /// What can't be read, and which other subject a mark is of.
@@ -82,22 +81,6 @@ impl Judged {
             .any(|mark| mark.overview.session == *session && mark.overview.is_held)
     }
 
-    /// Adds the mark of another subject, which holds its session. If there's one for the same
-    /// reason, that one holds it from then on, as a program may go by the first that it finds.
-    fn add_other(&mut self, other: ListedMark) {
-        let listed = self.marks.iter_mut().find(|mark| {
-            mark.overview.session == other.overview.session
-                && mark.overview.reason == other.overview.reason
-        });
-
-        if let Some(mark) = listed {
-            mark.overview = mark.overview.clone().joined_with(&other.overview);
-            mark.transcripts.extend(other.transcripts);
-        } else {
-            self.marks.push(other);
-        }
-    }
-
     /// Has `session` held, as it may have a mark that can't be read, or more to one.
     fn doubt(&mut self, session: &Text) {
         let mut is_marked = false;
@@ -113,6 +96,7 @@ impl Judged {
             self.marks.push(ListedMark {
                 overview: Overview::unknown(session.clone()),
                 transcripts: BTreeSet::new(),
+                other: None,
             });
         }
     }
@@ -254,7 +238,10 @@ impl Sources {
                 let note = format!("{} is held by a mark of {}", name.as_str(), other.as_str());
 
                 judged.notes.push(note);
-                judged.add_other(mark);
+                judged.marks.push(ListedMark {
+                    other: Some(other.clone()),
+                    ..mark
+                });
             }
         }
     }

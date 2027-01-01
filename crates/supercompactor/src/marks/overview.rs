@@ -142,6 +142,7 @@ impl Overview {
 
         let mut holds = [self.holds.as_slice(), &other.holds].concat();
         holds.sort_by_key(|hold| (hold.start, hold.end));
+        holds.dedup();
 
         Self {
             evidence,

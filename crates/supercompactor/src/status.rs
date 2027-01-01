@@ -107,7 +107,7 @@ pub struct Status {
     /// When its latest record was written.
     pub last_record: Option<Moment>,
 
-    /// The marks on its sessions.
+    /// The marks on its sessions: its own, and those of other subjects that hold one.
     pub marks: Vec<ListedMark>,
 
     /// What's missing, can't be read, or needs an explanation.
@@ -121,6 +121,31 @@ impl Status {
         self.driving
             .as_ref()
             .is_some_and(|driving| driving.current == Current::Unknown)
+    }
+
+    /// The marks with only one for each session and reason, which has what every subject's says.
+    /// Those that hold their session come first, as a program may go by the first that it finds for
+    /// a session.
+    fn joined_marks(&self) -> Vec<ListedMark> {
+        let mut joined: Vec<ListedMark> = Vec::new();
+
+        for mark in &self.marks {
+            let same = joined.iter_mut().find(|same| {
+                same.overview.session == mark.overview.session
+                    && same.overview.reason == mark.overview.reason
+            });
+
+            if let Some(same) = same {
+                same.overview = same.overview.clone().joined_with(&mark.overview);
+                same.transcripts.extend(mark.transcripts.iter().cloned());
+            } else {
+                joined.push(mark.clone());
+            }
+        }
+
+        joined.sort_by_key(|mark| !mark.overview.is_held);
+
+        joined
     }
 }
 
@@ -225,6 +250,7 @@ mod tests {
     use crate::holding::Setting;
     use crate::log::Log;
     use crate::log::OfBranch;
+    use crate::marks::Hold;
     use crate::projects::Projects;
     use crate::record::State;
     use crate::record::Text;
@@ -625,7 +651,13 @@ mod tests {
         let other = [mark(3, "local_2", "contaminated", "m2")];
         let status = computer(&stopped()).with_log("beta", &other).check();
 
-        assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
+        assert_eq!(
+            marks(&status),
+            [
+                ("local_2", State::Cleared, false, 1),
+                ("local_2", State::Contaminated, true, 1)
+            ]
+        );
         assert_eq!(
             status.notes,
             ["no cursor", "local_2 is held by a mark of beta"]
@@ -746,13 +778,16 @@ mod tests {
 
         assert_eq!(
             marks(&held.check()),
-            [("local_1", State::Contaminated, true, 1)]
+            [
+                ("local_1", State::Cleared, false, 1),
+                ("local_1", State::Contaminated, true, 1)
+            ]
         );
     }
 
     /// A program that looks for a session goes by the first entry that it finds.
     #[test]
-    fn check_lists_a_session_once_whoever_holds_it() {
+    fn joined_marks_has_a_session_once_whoever_holds_it() {
         let of_other = |day: u32, transcript: &str| {
             let evidence =
                 format!(r#""time":"2026-12-{day:02}T12:00:00Z","transcript":"{transcript}""#);
@@ -763,11 +798,20 @@ mod tests {
             )
         };
 
+        let check = |computer: &Computer| {
+            let status = computer.check();
+
+            Status {
+                marks: status.joined_marks(),
+                ..status
+            }
+        };
+
         let others = Computer::new(&finished())
             .with_log("beta", &[of_other(5, "t5")])
             .with_log("gamma", &[of_other(4, "t4")]);
 
-        let status = others.check();
+        let status = check(&others);
         let held = |status: &Status| {
             let mut marks = status.marks.iter();
 
@@ -796,7 +840,7 @@ mod tests {
 
         // What was recorded before the subject's own clear still isn't to be shown.
         let cleared = ["local_0", "local_1"].map(|session| mark(3, session, "cleared", "m2"));
-        let status = others.with_log("alpha", &cleared).check();
+        let status = check(&others.with_log("alpha", &cleared));
 
         assert_eq!(
             marks(&status),
@@ -817,18 +861,38 @@ mod tests {
             of_other(6, "t1"),
         ];
         let computer = Computer::new(&finished()).with_log("alpha", &of_subject);
-        let status = computer.with_log("beta", &[of_other(5, "t5")]).check();
+        let status = check(&computer.with_log("beta", &[of_other(5, "t5")]));
 
         assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 3)]);
         assert_eq!(holds(&status), [(2, Some(3)), (5, None), (6, None)]);
 
         // One of them may say more than can be read.
-        let status = Computer::new(&finished())
+        let unclear = Computer::new(&finished())
             .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
-            .with_log("beta", &[of_other(5, "t5").replace("refusal", "1 2")])
-            .check();
+            .with_log("beta", &[of_other(5, "t5").replace("refusal", "1 2")]);
 
-        assert!(held(&status).overview.is_unreadable);
+        assert!(held(&check(&unclear)).overview.is_unreadable);
+
+        // If there's no telling since when, that's so for both, and is said once.
+        let doubtful = Computer::new(&finished())
+            .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
+            .with_log("beta", &[of_other(5, "t5")]);
+        std::fs::remove_file(doubtful.path(TRANSCRIPT)).unwrap();
+        std::fs::create_dir(doubtful.path(TRANSCRIPT)).unwrap();
+
+        assert_eq!(held(&check(&doubtful)).overview.holds, [Hold::WHOLE]);
+
+        // Each reason has an entry of its own, and the one that holds the session comes first.
+        let of_two_reasons = Computer::new(&finished())
+            .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
+            .with_log("beta", &[of_other(5, "t5").replace("refusal", "leak")]);
+        let status = check(&of_two_reasons);
+        let reasons = status
+            .marks
+            .iter()
+            .map(|mark| mark.overview.reason.as_str());
+
+        assert_eq!(reasons.collect::<Vec<_>>(), ["leak", "refusal"]);
     }
 
     /// A reader leaves out what was recorded from them during the hold.
@@ -979,8 +1043,14 @@ mod tests {
         let computer = computer.with_log("beta", &[mark(3, "local_2", "contaminated", "m2")]);
         let status = computer.check();
 
-        assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
-        assert!(transcripts(&status.marks[0]).contains(&"t8"));
+        assert_eq!(
+            marks(&status),
+            [
+                ("local_2", State::Cleared, false, 1),
+                ("local_2", State::Contaminated, true, 1)
+            ]
+        );
+        assert!(transcripts(&status.marks[1]).contains(&"t8"));
 
         let computer = computer.with_log("beta", &[]);
         computer.write("sessions/a/b/local_2.json", "{}");

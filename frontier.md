@@ -22,6 +22,9 @@ subject, `pause` and `resume`, and `drive --check`.
 The suite covers every command, and the Rust has all of them. From here to 1.0:
 
 - **Tests for what only 1.0 promises of `drive`,** beside those of the other commands.
+- **What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable` and `log` are there,
+  and the current names in `status`. Any ID of a session, `since` in `status` and the settings
+  for every subject are next, then `pause` and `resume`.
 - **The first alpha.** Its versions are the first to write to
   a store that the Python reads too, so the Python is released as 0.1.0 before it.
 - **A beta,** once `drive` has run beside the Python on real sessions.

@@ -59,11 +59,11 @@ impl Status {
         })
     }
 
-    /// The JSON of the subject's status. Some fields are only there for programs that know
-    /// earlier versions.
+    /// The JSON of the subject's status. `flags`, `note`, `context` and `roll` are only there for
+    /// programs that know earlier versions.
     pub fn to_json(&self) -> Json {
         let driving = self.driving.as_ref();
-        let notes = self.notes.join("; ");
+        let note = self.notes.join("; ");
         let step = self.work.step.as_ref().map(|step| step.text.blank());
         let waits_on = self.work.waits_on.iter();
 
@@ -73,7 +73,13 @@ impl Status {
             optional(time.as_deref())
         });
 
-        let marks = self.marks.iter().map(|mark| {
+        let marks = self
+            .marks
+            .iter()
+            .map(|mark| mark.to_json(Some(&self.subject), Names::Current));
+
+        let joined = self.joined_marks();
+        let flags = joined.iter().map(|mark| {
             let mut json = Builder::default();
             mark.add_to(&mut json, Names::Early);
             json.add("unreadable", &Json::boolean(mark.overview.is_unreadable));
@@ -112,7 +118,11 @@ impl Status {
         json.add("roll", &Json::boolean(false));
         json.add(
             "note",
-            &optional(Some(notes.as_str()).filter(|notes| !notes.is_empty())),
+            &optional(Some(note.as_str()).filter(|note| !note.is_empty())),
+        );
+        json.add(
+            "notes",
+            &Json::array(self.notes.iter().map(|note| Json::text(note))),
         );
         json.add(
             "driven",
@@ -127,7 +137,8 @@ impl Status {
             "waits_on",
             &Json::array(waits_on.map(|awaited| Json::text(&describe(awaited)))),
         );
-        json.add("flags", &Json::array(marks));
+        json.add("marks", &Json::array(marks));
+        json.add("flags", &Json::array(flags));
 
         json.finish()
     }
@@ -162,15 +173,15 @@ impl Status {
 
     /// What a person has to know besides the subject's line, each on a line of its own.
     fn describe(&self) -> Vec<String> {
-        let standing = self
-            .marks
+        let joined = self.joined_marks();
+        let standing = joined
             .iter()
             .filter(|mark| mark.overview.state != State::Cleared);
 
         let marks = standing.map(|mark| {
             format!(
-                "flagged ({}): session {}, {}",
-                mark.describe(Names::Early),
+                "marked ({}): session {}, {}",
+                mark.describe(Names::Current),
                 mark.overview.session.as_str(),
                 mark.describe_evidence()
             )
