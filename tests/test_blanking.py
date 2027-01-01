@@ -63,6 +63,46 @@ def test_blank__a_key_right_after_a_token() -> None:
     assert 'MIIE' not in _blanking.blank(text)
 
 
+@pytest.mark.parametrize(
+    ('character', 'escape'), [('/', '\\/'), ('/', '\\u002f'), ('+', '\\u002B')]
+)
+def test_blank__a_labeled_value_with_escapes(character: str, escape: str) -> None:
+    secret = AWS_SECRET.replace('/', character)
+    for text in (secret, character + secret[:-1]):
+        shown = json.dumps({'SecretAccessKey': text, 'n': 1}).replace(character, escape)
+        blanked = json.loads(_blanking.blank(shown))
+        assert blanked == {'SecretAccessKey': '[redacted aws_secret]', 'n': 1}
+
+
+@pytest.mark.parametrize(('kind', 'token'), TOKENS.items())
+def test_blank__a_value_between_others(kind: str, token: str) -> None:
+    for other, near in TOKENS.items():
+        blanked = f'[redacted {other}] [redacted {kind}] [redacted {other}]'
+        assert _blanking.blank(f'{near} {token} {near}') == blanked
+
+
+def test_blank__a_value_inside_another() -> None:
+    key = TOKENS['aws_key']
+    text = f'https://sam:Xy7-{key}-Xy7@host'
+    assert _blanking.blank(text) == 'https://sam:[redacted url_password]@host'
+
+
+def test_blank__a_jwt_whole() -> None:
+    token = 'ey' + 'JhbGciOi-_' * 9 + '.ey' + 'JzdWIi-_' * 9 + '.' + 'a1-B2_c3' * 9
+    assert _blanking.blank(f'Used {token}.') == 'Used [redacted jwt].'
+
+
+def test_blank__a_key_in_escapes() -> None:
+    shown = f'"{BEGIN}' + r'\u000aMIIE\u002bvQIB\u002fADAN\u003d"'
+    assert _blanking.blank(shown) == '"[redacted private_key]"'
+
+
+def test_blank__a_pgp_line_ends_with_its_json_string() -> None:
+    shown = json.dumps({'a': f'{BEGIN}\nVersion: 1\nComment: 2.x', 'b': 'kept'})
+    blanked = {'a': '[redacted private_key]', 'b': 'kept'}
+    assert json.loads(_blanking.blank(shown)) == blanked
+
+
 def test_blank__a_pgp_key_with_its_version() -> None:
     begin, end = (line.replace('KEY', 'KEY BLOCK') for line in (BEGIN, END))
     begin, end = (line.replace(' PRIVATE', ' PGP PRIVATE') for line in (begin, end))

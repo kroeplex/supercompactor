@@ -54,7 +54,7 @@ _FORMATS: dict[str, str] = {
         r'(?P<aws_secret_label>'
         r'(?i:aws_secret_access_key|aws_session_token|SecretAccessKey|SessionToken)'
         r'(?:\\*["\'])?' + _SPACE + r'[=:]' + _SPACE + r'(?:\\*["\'])?)'
-        r'[A-Za-z0-9/+=]{40,}'
+        r'(?:[A-Za-z0-9/+=]|\\+(?:/|u00(?:2[BbFf]|3[Dd]))){40,}'
     ),
     'google_api_key': _START + r'AIza[0-9A-Za-z_-]{35}',
     'anthropic_key': _START + r'sk-ant-[A-Za-z0-9_-]{20,}',
