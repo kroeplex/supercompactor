@@ -64,3 +64,5 @@ to 1.0:
 - It reads a subject's log from every branch of a store, and says what of it can't be read.
 - It indexes a transcript, with its subagents', and keeps that in a cache, so that only
   what was added is read.
+- From the indexes of a session's transcripts, it tells when its turns ended, what the
+  safeguards stopped, and what its latest turn left open.
