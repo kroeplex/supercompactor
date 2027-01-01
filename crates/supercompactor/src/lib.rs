@@ -2,3 +2,4 @@
 //! to read. It reads the transcripts that Claude Code appends to, and doesn't touch them.
 
 pub mod json;
+pub mod time;
