@@ -17,6 +17,7 @@ use crate::log::Log;
 use crate::log::OfBranch;
 use crate::log::UnreadableLog;
 use crate::name::Subject;
+use crate::record::Record;
 use crate::stream;
 use crate::stream::Entry;
 use crate::stream::UnreadableStream;
@@ -397,6 +398,27 @@ impl Store {
                     .collect()
             }
         }
+    }
+
+    /// The latest record that a window of `subject`'s session gave, on the branch that this store
+    /// adds to. Anything can have been added after it, such as a mark.
+    pub fn latest_of_window(&self, subject: &Subject) -> Result<Option<Record>, StoreError> {
+        let (name, tip) = self.find_branch(None)?;
+        let subjects = BTreeSet::from([subject]);
+        let own = self.own_branch(&name, tip.as_deref(), &subjects)?;
+        let logs = self.own_logs(&own, subjects)?;
+
+        let has_end = |record: &Record| {
+            let source = record.source.as_ref();
+
+            source.is_some_and(|source| source.end.is_some())
+        };
+
+        Ok(logs
+            .values()
+            .flat_map(|log| log.rsplit(|&byte| byte == b'\n'))
+            .filter_map(|line| Record::read_stored(line).ok())
+            .find(has_end))
     }
 
     /// The log of each of `subjects`, from every branch. One without a log has an empty one.
@@ -785,6 +807,46 @@ mod tests {
         }
 
         assert!(store.read(Query::default()).is_err());
+    }
+
+    #[test]
+    fn latest_of_window_is_the_last_one_of_the_branch_thats_checked_out() {
+        let repo = Repo::new();
+        let line = |topic: &str, more: &str| {
+            format!(
+                concat!(
+                    r#"{{"time":"2026-12-01T12:00:00Z","subject":"alpha","type":"summary""#,
+                    r#","topic":"{}","title":"T","text":"T","audience":"team"{}}}"#
+                ),
+                topic, more
+            ) + "\n"
+        };
+        let of_window = |topic| line(topic, r#","source":{"transcript":"t1","end":"m1"}"#);
+        let latest = |subject: &str| {
+            let latest = open(&repo).latest_of_window(&Subject::parse(subject).unwrap());
+
+            latest.map(|record| record.map(|record| record.topic.to_string()))
+        };
+
+        assert_eq!(latest("alpha").unwrap(), None);
+
+        // What came after it is no window's: one that a person added, and one that can't be read.
+        let log = of_window("one")
+            + &of_window("two")
+            + &line("three", r#","source":{"transcript":"t1"}"#)
+            + "{}\n";
+        repo.commit("alpha/log.jsonl", &log);
+        repo.git(&["checkout", "-q", "-b", "laptop"]);
+        repo.commit("alpha/log.jsonl", &(log.clone() + &of_window("four")));
+        repo.git(&["checkout", "-q", "main"]);
+
+        assert_eq!(latest("alpha").unwrap().as_deref(), Some("two"));
+        assert_eq!(latest("beta").unwrap(), None);
+
+        // Nothing can be added to this one, so there's no use in going on.
+        repo.commit("alpha/log.jsonl", log.trim_end());
+
+        assert!(matches!(latest("alpha"), Err(StoreError::HalfALine(_))));
     }
 
     #[test]

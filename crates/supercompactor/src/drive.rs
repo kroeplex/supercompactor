@@ -5,3 +5,5 @@ pub mod prompt;
 pub mod answer;
 pub mod call;
 pub mod state;
+pub mod config;
+pub mod pace;

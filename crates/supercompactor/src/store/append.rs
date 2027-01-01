@@ -248,7 +248,7 @@ impl Store {
 
     /// What the branch `name` has, which is at `tip`, if it's there yet. None of it may be in the
     /// way of a log of `subjects`.
-    fn own_branch(
+    pub(super) fn own_branch(
         &self,
         name: &str,
         tip: Option<&str>,
@@ -310,7 +310,7 @@ impl Store {
     }
 
     /// What `branch` has of the log of each of `subjects`. One without a log has an empty one.
-    fn own_logs<'a>(
+    pub(super) fn own_logs<'a>(
         &self,
         branch: &Branch,
         subjects: BTreeSet<&'a Subject>,
