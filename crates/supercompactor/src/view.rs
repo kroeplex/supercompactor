@@ -34,18 +34,6 @@ use crate::time::Moment;
 const UNREADABLE: &str = "This mark can't be read. It may be from a newer version of \
                           supercompactor. It stands until a person clears it.";
 
-/// Why there's no telling what may be shown.
-#[derive(Debug, thiserror::Error)]
-pub enum UnreadableView {
-    /// What's missing could be a mark.
-    #[error(transparent)]
-    Log(#[from] Arc<UnreadableLog>),
-
-    /// The app's record of a held session could name a transcript that something was read from.
-    #[error(transparent)]
-    Session(#[from] SessionError),
-}
-
 /// Where a line's record says that it was read from.
 struct Origin {
     /// The line's number among those of the log.
@@ -117,11 +105,30 @@ fn hidden(
     let mut transcripts: BTreeSet<Text> =
         marks.transcripts(session).chain(named).cloned().collect();
 
-    // If the app's records can't be read, that only matters where they could tell something.
     let is_known = |origin: &&Origin| transcripts.contains(&origin.transcript);
 
+    // If the app's records can't be read, that only matters where they could tell something.
     if !over_a_hold.iter().all(is_known) {
-        transcripts.extend(recorded(sessions, session)?);
+        let recorded = recorded(sessions, session)?;
+
+        // Without one, as on a computer that the session never ran on, any transcript could be its
+        // own that no line says is another session's.
+        if recorded.is_empty() {
+            let of_others: BTreeSet<&Text> = origins
+                .iter()
+                .filter(|origin| origin.session.is_some())
+                .map(|origin| &origin.transcript)
+                .collect();
+
+            let others = over_a_hold
+                .iter()
+                .map(|origin| &origin.transcript)
+                .filter(|transcript| !of_others.contains(transcript));
+
+            transcripts.extend(others.cloned());
+        }
+
+        transcripts.extend(recorded);
     }
 
     Ok(over_a_hold
@@ -137,6 +144,14 @@ fn written(line: &LogLine) -> Option<Moment> {
         Ok(record) => Some(record.time),
         Err(UnreadableRecord::Mark { legible, .. }) => legible.time.and_then(Moment::new),
         Err(_) => None,
+    }
+}
+
+/// Whether a line's record is a mark's, even one that can't be read.
+fn is_mark(line: &LogLine) -> bool {
+    match &line.record {
+        Ok(record) => matches!(record.kind, Kind::Contaminated(_)),
+        Err(error) => matches!(error, UnreadableRecord::Mark { .. }),
     }
 }
 
@@ -178,6 +193,18 @@ fn stand_in(subject: &Subject, line: &LogLine, legible: &LegibleMark, latest: Mo
     }
 }
 
+/// Why there's no telling what may be shown.
+#[derive(Debug, thiserror::Error)]
+pub enum UnreadableView {
+    /// What's missing could be a mark.
+    #[error(transparent)]
+    Log(#[from] Arc<UnreadableLog>),
+
+    /// The app's record of a held session could name a transcript that something was read from.
+    #[error(transparent)]
+    Session(#[from] SessionError),
+}
+
 /// What may be shown of a subject's log.
 #[derive(Debug)]
 pub struct View {
@@ -194,8 +221,9 @@ pub struct View {
 }
 
 impl View {
-    /// Takes in a line that may be shown. The one before it is from `latest`.
-    fn add(&mut self, line: &LogLine, marks: &Marks<'_>, latest: Moment) {
+    /// Takes in a line that may be shown, where these marks were cleared. The line before it is
+    /// from `latest`.
+    fn add(&mut self, line: &LogLine, cleared: &BTreeSet<&(Text, Slug)>, latest: Moment) {
         let record = match &line.record {
             Ok(record) => Some(record.clone()),
 
@@ -217,7 +245,9 @@ impl View {
         self.records
             .extend(record.filter(|record| match &record.kind {
                 Kind::Contaminated(mark) => {
-                    (mark.state == State::Cleared) == marks.is_cleared(&mark.session, &mark.reason)
+                    let is_cleared = cleared.contains(&(mark.session.clone(), mark.reason.clone()));
+
+                    is_cleared == (mark.state == State::Cleared)
                 }
 
                 Kind::Holding { .. } => false,
@@ -253,11 +283,13 @@ impl View {
             skipped: 0,
         };
 
+        let cleared = marks.cleared();
         let mut latest = Moment::EPOCH;
 
         for (index, line) in lines.iter().enumerate() {
-            if !hidden.contains(&index) {
-                view.add(line, &marks, latest);
+            // A mark says nothing of what was read, and its session has to show as held.
+            if is_mark(line) || !hidden.contains(&index) {
+                view.add(line, &cleared, latest);
             }
 
             latest = written(line).unwrap_or(latest);
@@ -367,7 +399,7 @@ mod tests {
             of("11:00", "an_hour_before_the_stop"),
             mark("12:01", "local_1", "contaminated", &["12:00"]),
             of("13:00", "during"),
-            summary("13:00", "elsewhere", "t-2", None),
+            summary("13:00", "elsewhere", "t-2", Some("local_2")),
             record("13:00", "decision", "not_read_from_any", ""),
             mark("14:00", "local_1", "cleared", &["12:00"]),
             of("14:00", "after"),
@@ -424,6 +456,86 @@ mod tests {
         );
     }
 
+    /// As when a clear, or a record from another machine, lacks a stop.
+    #[test]
+    fn new_hides_what_any_record_of_a_mark_names() {
+        let sessions = tempfile::tempdir().unwrap();
+        write_session(
+            &sessions,
+            "one",
+            r#"{"sessionId":"local_1","cliSessionId":"t-9"}"#,
+        );
+
+        let lines = [
+            mark("12:01", "local_1", "contaminated", &["12:00"]).replace("t-1", "t-2"),
+            mark("14:00", "local_1", "cleared", &["12:10"]).replace("t-1", "t-3"),
+            mark("14:10", "local_1", "contaminated", &["12:20"]),
+            summary("12:30", "of_the_first", "t-2", None),
+            summary("12:30", "of_the_clear", "t-3", None),
+            summary("12:30", "of_the_last", "t-1", None),
+            summary("12:30", "elsewhere", "t-4", None),
+        ];
+
+        let marked = "contaminated_refusal_local_1";
+
+        assert_eq!(
+            topics(&view(&lines, &sessions).unwrap()),
+            [marked, marked, "elsewhere"]
+        );
+    }
+
+    /// The app has no record of a session on a computer that it never ran on.
+    #[test]
+    fn new_hides_what_could_be_a_held_sessions_if_the_app_has_no_record_of_it() {
+        let lines = [
+            mark("12:01", "local_1", "contaminated", &["12:00"]),
+            summary("10:59", "before", "t-2", None),
+            summary("12:30", "of_any", "t-2", None),
+            summary("10:00", "named_earlier", "t-3", Some("local_2")),
+            summary("12:30", "of_another", "t-3", None),
+            record("12:30", "decision", "not_read_from_any", ""),
+        ];
+
+        assert_eq!(
+            shown(&lines),
+            [
+                "contaminated_refusal_local_1",
+                "before",
+                "named_earlier",
+                "of_another",
+                "not_read_from_any"
+            ]
+        );
+    }
+
+    #[test]
+    fn new_shows_a_mark_whatever_its_source() {
+        let source = r#""source":{"transcript":"t-1"},"reason""#;
+        let marked = mark("12:01", "local_1", "contaminated", &["12:00"]);
+        let marked = marked.replace(r#""reason""#, source);
+        let newer = marked.replace(r#""state":"contaminated""#, r#""state":"newer""#);
+
+        for line in [marked, newer] {
+            assert_eq!(shown(&[line]), ["contaminated_refusal_local_1"]);
+        }
+    }
+
+    #[test]
+    fn new_keeps_a_sessions_reasons_apart() {
+        let marked = mark("12:01", "local_1", "contaminated", &["12:00"]);
+
+        let lines = [
+            marked.clone(),
+            marked.replace("refusal", "leak"),
+            mark("14:00", "local_1", "cleared", &["12:00"]),
+        ];
+
+        assert_eq!(
+            shown(&lines),
+            ["contaminated_leak_local_1", "contaminated_refusal_local_1"]
+        );
+    }
+
     #[test]
     fn new_hides_what_was_read_from_every_held_session() {
         let sessions = ["local_1", "local_2"];
@@ -462,7 +574,7 @@ mod tests {
     fn new_takes_a_session_whose_name_isnt_an_id_for_none_of_this_machines() {
         let lines = [
             mark("12:01", "../1", "contaminated", &["12:00"]),
-            summary("12:30", "elsewhere", "t-2", None),
+            summary("12:30", "elsewhere", "t-2", Some("local_2")),
         ];
 
         assert_eq!(shown(&lines)[1..], ["elsewhere"]);
@@ -535,7 +647,14 @@ mod tests {
         let other = broken.replace("refusal", "leak").replace(r#""team""#, "7");
 
         let view = view(
-            &[timeless.clone(), broken.clone(), timeless, other],
+            &[
+                timeless.clone(),
+                broken,
+                timeless.clone(),
+                record("12:02", "summary", "notes", ""),
+                timeless,
+                other,
+            ],
             &tempfile::tempdir().unwrap(),
         )
         .unwrap();
@@ -543,8 +662,13 @@ mod tests {
         let shown: Vec<(String, &str, &str, String)> = view
             .records
             .iter()
+            .filter(|record| record.topic.to_string() != "notes")
             .map(|record| {
-                assert_eq!(record.text.as_str(), UNREADABLE);
+                assert_eq!(
+                    record.text.as_str(),
+                    "This mark can't be read. It may be from a newer version of supercompactor. \
+                     It stands until a person clears it."
+                );
 
                 (
                     record.topic.to_string(),
@@ -570,6 +694,7 @@ mod tests {
                 refusal("1970-01-01T00:00:00Z"),
                 refusal("2026-12-01T12:01:00Z"),
                 refusal("2026-12-01T12:01:00Z"),
+                refusal("2026-12-01T12:02:00Z"),
                 (
                     "contaminated_leak_local_1".to_owned(),
                     "leak",

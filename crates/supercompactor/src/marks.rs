@@ -3,6 +3,8 @@
 //!
 //! Whatever can't be read counts as what holds a session longer.
 
+mod stops;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -15,6 +17,8 @@ use crate::holding::Setting;
 use crate::holding::Unsure;
 use crate::log::Log;
 use crate::log::UnreadableLog;
+use crate::marks::stops::Known;
+use crate::marks::stops::Stop;
 use crate::name::Slug;
 use crate::record::Evidence;
 use crate::record::Kind;
@@ -23,56 +27,13 @@ use crate::record::Record;
 use crate::record::State;
 use crate::record::Text;
 use crate::record::UnreadableRecord;
-use crate::time;
 use crate::time::Moment;
 
 /// How long before its first stop a hold starts.
 const LEAD: TimeDelta = TimeDelta::hours(1);
 
-/// The least that one time can be after another in a transcript.
+/// The least that one time can be after another.
 const MOMENT: TimeDelta = TimeDelta::microseconds(1);
-
-/// When a stop was, if that can be read.
-fn stopped(stop: &Evidence) -> Option<DateTime<Utc>> {
-    time::parse_as_utc(stop.time.as_str())
-}
-
-/// Whether two stops are the same one. If a message can't be read, it takes the same time in
-/// the same transcript.
-fn is_same(one: &Evidence, other: &Evidence) -> bool {
-    if one.message.is_unknown() || other.message.is_unknown() {
-        one.transcript == other.transcript
-            && stopped(one).is_some_and(|time| Some(time) == stopped(other))
-    } else {
-        one.message == other.message
-    }
-}
-
-/// How many of `stops` are in the same transcript as `stop` and have neither a message nor a
-/// time that can be read, so that nothing but their number tells them apart.
-fn count_nameless(stops: &[Evidence], stop: &Evidence) -> usize {
-    stops
-        .iter()
-        .filter(|other| other.message.is_unknown() && stopped(other).is_none())
-        .filter(|other| other.transcript == stop.transcript)
-        .count()
-}
-
-/// Those of `stops` that `known` doesn't have.
-fn missing<'a>(stops: &'a [Evidence], known: &[Evidence]) -> Vec<&'a Evidence> {
-    stops
-        .iter()
-        .enumerate()
-        .filter(|(i, stop)| {
-            if stop.message.is_unknown() && stopped(stop).is_none() {
-                count_nameless(&stops[..=*i], stop) > count_nameless(known, stop)
-            } else {
-                !known.iter().any(|other| is_same(stop, other))
-            }
-        })
-        .map(|(_, stop)| stop)
-        .collect()
-}
 
 /// What a record of a mark says.
 #[derive(Clone, Debug)]
@@ -103,16 +64,8 @@ impl Entry {
         !self.is_clear() && (self.mark.by.is_some() || !self.is_readable)
     }
 
-    /// The same, or if it's a clear, a mark for the stops that it lists.
-    fn without_clear(&self) -> Self {
-        let mut entry = self.clone();
-
-        if entry.is_clear() {
-            entry.mark.state = State::Contaminated;
-            entry.mark.by = None;
-        }
-
-        entry
+    fn stops(&self) -> Vec<Stop<'_>> {
+        stops::read(&self.mark.evidence)
     }
 
     /// Whether this surely came after `other`, which is before it in the subject's log. Only
@@ -129,11 +82,11 @@ impl Entry {
 }
 
 /// Every stop that any of these records lists, the latest record's first.
-fn listed<'a>(entries: impl DoubleEndedIterator<Item = &'a Entry>) -> Vec<Evidence> {
+fn listed(entries: &[Entry]) -> Vec<Evidence> {
     let mut stops: Vec<Evidence> = Vec::new();
 
-    for entry in entries.rev() {
-        let more: Vec<Evidence> = missing(&entry.mark.evidence, &stops)
+    for entry in entries.iter().rev() {
+        let more: Vec<Evidence> = stops::missing(&entry.mark.evidence, &stops)
             .into_iter()
             .cloned()
             .collect();
@@ -144,69 +97,96 @@ fn listed<'a>(entries: impl DoubleEndedIterator<Item = &'a Entry>) -> Vec<Eviden
     stops
 }
 
-/// Every stop that a person cleared, by these records of a mark.
-fn cleared(entries: &[Entry]) -> Vec<Evidence> {
-    listed(entries.iter().filter(|entry| entry.is_clear()))
+/// What stands of a mark, by its records so far.
+#[derive(Debug, Default)]
+struct Standing<'a> {
+    /// The stops that nobody cleared. Writers can miss each other's records, so that a clear or a
+    /// later record lacks one. It stands all the same.
+    stops: BTreeSet<Stop<'a>>,
+
+    /// The records that hold the session whatever they list, and that no clear came after.
+    holding: Vec<&'a Entry>,
+
+    /// Every stop that a person cleared, and whether anyone cleared anything.
+    cleared: Known<'a>,
+    has_clear: bool,
+
+    /// When the latest record was written.
+    latest: Option<DateTime<Utc>>,
 }
 
-/// Those of these records of a mark that hold the session whatever they list, and that no clear
-/// came after.
-fn holding(entries: &[Entry]) -> impl Iterator<Item = &Entry> {
-    entries
-        .iter()
-        .enumerate()
-        .filter(|(i, entry)| {
-            let mut later = entries[i + 1..].iter();
+impl<'a> Standing<'a> {
+    /// Takes in the next record, but not that it's a clear if it is one.
+    fn notice(&mut self, entry: &'a Entry) {
+        let stops = entry.stops().into_iter();
 
-            entry.is_hold() && !later.any(|later| later.is_clear() && later.is_after(entry))
-        })
-        .map(|(_, entry)| entry)
-}
+        self.stops
+            .extend(stops.filter(|stop| !self.cleared.has(stop)));
+        self.holding
+            .extend(Some(entry).filter(|entry| entry.is_hold()));
+        self.latest = Some(entry.time);
+    }
 
-/// When each stop was that these records of a mark list and that nobody cleared, or `None` for
-/// one that doesn't say so. Writers can miss each other's records, so that a clear or a later
-/// record lacks a stop. It stands all the same.
-fn standing(entries: &[Entry]) -> Vec<Option<DateTime<Utc>>> {
-    let cleared = cleared(entries);
+    /// Takes in that the record is a clear that was noticed last, if it is one.
+    fn clear(&mut self, entry: &'a Entry) {
+        if entry.is_clear() {
+            self.cleared.add(&entry.stops(), entry.time);
+            self.stops.retain(|stop| !self.cleared.has(stop));
+            self.holding.retain(|earlier| !entry.is_after(earlier));
+            self.has_clear = true;
+        }
+    }
 
-    entries
-        .iter()
-        .flat_map(|entry| missing(&entry.mark.evidence, &cleared))
-        .map(stopped)
-        .collect()
-}
+    /// What stands by all of these records.
+    fn of(entries: &'a [Entry]) -> Self {
+        let mut standing = Self::default();
 
-/// Whether a mark with these records holds its session, if marked sessions are held since
-/// `switched_on`. A stop from before that doesn't hold one, unless a person said so.
-fn is_held(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> bool {
-    let is_after = |switched_on| {
-        standing(entries)
-            .into_iter()
-            .any(|stop| stop.is_none_or(|stop| stop >= switched_on))
-    };
+        for entry in entries {
+            standing.notice(entry);
+            standing.clear(entry);
+        }
 
-    switched_on
-        .is_some_and(|switched_on| holding(entries).next().is_some() || is_after(switched_on))
-}
+        standing
+    }
 
-/// When the hold starts that the latest of these records is part of: some time before its first
-/// stop, or before the record if that's earlier, as it is without a stop. If nothing says when
-/// its first stop was, that's the epoch.
-fn start(entries: &[Entry]) -> DateTime<Utc> {
-    let stops = standing(entries);
-    let cleared = cleared(entries);
+    /// Whether the mark holds its session, if marked sessions are held since `switched_on`. A stop
+    /// from before that doesn't hold one, unless a person said so.
+    fn is_held(&self, switched_on: Option<DateTime<Utc>>) -> bool {
+        let is_after = |switched_on| {
+            self.stops
+                .iter()
+                .any(|stop| stop.time.is_none_or(|time| time >= switched_on))
+        };
 
-    let is_unknown = stops.contains(&None)
-        || holding(entries)
-            .any(|entry| !entry.is_readable && missing(&entry.mark.evidence, &cleared).is_empty());
+        switched_on.is_some_and(|switched_on| !self.holding.is_empty() || is_after(switched_on))
+    }
 
-    stops
-        .into_iter()
-        .flatten()
-        .chain(entries.last().map(|latest| latest.time))
-        .min()
-        .filter(|_| !is_unknown)
-        .map_or(DateTime::UNIX_EPOCH, |first| first - LEAD)
+    /// When the hold starts that the latest record is part of: some time before its first stop, or
+    /// before the record if that's earlier, as it is without a stop. If nothing says when its first
+    /// stop was, that's the epoch.
+    fn start(&self) -> DateTime<Utc> {
+        let has_news = |entry: &Entry| entry.stops().iter().any(|stop| !self.cleared.has(stop));
+
+        let is_unknown = self.stops.iter().any(|stop| stop.time.is_none())
+            || self
+                .holding
+                .iter()
+                .any(|entry| !entry.is_readable && !has_news(entry));
+
+        self.stops
+            .iter()
+            .filter_map(|stop| stop.time)
+            .chain(self.latest)
+            .min()
+            .filter(|_| !is_unknown)
+            .map_or(DateTime::UNIX_EPOCH, |first| first - LEAD)
+    }
+
+    /// Whether a person cleared the mark, and nothing of it stands. One that missed a stop, or that
+    /// came before a hold, leaves it standing.
+    fn is_cleared(&self) -> bool {
+        self.has_clear && self.stops.is_empty() && self.holding.is_empty()
+    }
 }
 
 /// A time over which a session is held. What was recorded of it then stays out of view for
@@ -226,26 +206,42 @@ impl Hold {
     }
 }
 
-/// Whether a person cleared the mark that has these records, and nothing of it stands. One that
-/// missed a stop, or that came before a hold, leaves it standing.
-fn is_cleared(entries: &[Entry]) -> bool {
-    entries.iter().any(Entry::is_clear)
-        && standing(entries).is_empty()
-        && holding(entries).next().is_none()
+/// When `clear` came into effect. That was after each stop that it lists, and after that was first
+/// `recorded`, whatever the clocks say.
+fn cleared_at(clear: &Entry, recorded: &Known<'_>) -> DateTime<Utc> {
+    clear
+        .stops()
+        .iter()
+        .flat_map(|stop| [stop.time.map(|time| time + MOMENT), recorded.recorded(stop)])
+        .flatten()
+        .fold(clear.time, DateTime::max)
+}
+
+/// For each of these records of a mark, when it came into effect if it's a clear.
+fn clears(entries: &[Entry]) -> Vec<Option<DateTime<Utc>>> {
+    let mut recorded = Known::default();
+
+    for entry in entries.iter().filter(|entry| !entry.is_clear()) {
+        recorded.add(&entry.stops(), entry.time);
+    }
+
+    entries
+        .iter()
+        .map(|entry| entry.is_clear().then(|| cleared_at(entry, &recorded)))
+        .collect()
 }
 
 /// Each time over which a mark with these records held its session. A clear ends one for every
 /// stop that it lists, even one that no record before it has.
 fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
     let mut holds: Vec<Hold> = Vec::new();
+    let mut standing = Standing::default();
 
-    for (i, entry) in entries.iter().enumerate() {
-        let (so_far, _) = entries.split_at(i + 1);
-        let (before, _) = entries.split_at(i);
-        let until_then = [before, &[entry.without_clear()]].concat();
+    for (entry, cleared) in entries.iter().zip(clears(entries)) {
+        standing.notice(entry);
 
-        if is_held(&until_then, switched_on) {
-            let start = start(&until_then);
+        if standing.is_held(switched_on) {
+            let start = standing.start();
 
             match holds.last_mut().filter(|hold| hold.end.is_none()) {
                 Some(hold) => hold.start = hold.start.min(start),
@@ -253,10 +249,12 @@ fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
             }
         }
 
-        if !is_held(so_far, switched_on)
+        standing.clear(entry);
+
+        if !standing.is_held(switched_on)
             && let Some(hold) = holds.last_mut().filter(|hold| hold.end.is_none())
         {
-            hold.end = Some(entry.time);
+            hold.end = cleared;
         }
     }
 
@@ -266,16 +264,7 @@ fn holds(entries: &[Entry], switched_on: Option<DateTime<Utc>>) -> Vec<Hold> {
 /// From when on a session may be read that has a mark with these records but isn't held, or
 /// `None` if nobody cleared it, so that all of it may be. What came before a clear stays unread.
 fn readable_from(entries: &[Entry]) -> Option<DateTime<Utc>> {
-    entries
-        .iter()
-        .filter(|entry| entry.is_clear())
-        .flat_map(|entry| {
-            let stops = entry.mark.evidence.iter().filter_map(stopped);
-
-            // A stop came before its clear, whatever the clocks say.
-            stops.map(|stop| stop + MOMENT).chain([entry.time])
-        })
-        .max()
+    clears(entries).into_iter().flatten().max()
 }
 
 /// Why a session that's held may turn out not to be. Nothing that can't be made up for may come
@@ -420,11 +409,13 @@ impl<'a> Marks<'a> {
             .map(|stop| &stop.transcript)
     }
 
-    /// Whether `session`'s mark for `reason` was cleared, and nothing of it stands.
-    pub fn is_cleared(&self, session: &Text, reason: &Slug) -> bool {
+    /// The marks that a person cleared and that nothing stands of, by their session and reason.
+    pub fn cleared(&self) -> BTreeSet<&(Text, Slug)> {
         self.histories
-            .get(&(session.clone(), reason.clone()))
-            .is_some_and(|entries| is_cleared(entries))
+            .iter()
+            .filter(|(_, entries)| Standing::of(entries).is_cleared())
+            .map(|(mark, _)| mark)
+            .collect()
     }
 
     /// Since when marked sessions are held, by the setting alone. If nobody can tell, that's
@@ -445,7 +436,7 @@ impl<'a> Marks<'a> {
     pub fn judge(&self, session: &Text) -> Verdict<'a> {
         let is_held = |switched_on| {
             self.of(session)
-                .any(|entries| is_held(entries, switched_on))
+                .any(|entries| Standing::of(entries).is_held(switched_on))
         };
 
         let doubt = self.unreadable.map(Doubt::Log);
@@ -487,7 +478,10 @@ impl<'a> Marks<'a> {
 
     /// When the first stop on `session` was that nobody cleared, as far as that can be read.
     pub fn first_stop(&self, session: &Text) -> Option<DateTime<Utc>> {
-        self.of(session).flat_map(standing).flatten().min()
+        self.of(session)
+            .flat_map(|entries| Standing::of(entries).stops)
+            .filter_map(|stop| stop.time)
+            .min()
     }
 
     /// When this machine's setting has holding switched on, if the log has to be told so that
@@ -517,8 +511,8 @@ impl<'a> Marks<'a> {
             .get(&(session.clone(), Slug::REFUSAL))
             .map_or(&[][..], Vec::as_slice);
 
-        let known = listed(entries.iter());
-        let new = missing(found, &known);
+        let known = listed(entries);
+        let new = stops::missing(found, &known);
         let latest = entries.last().map(|entry| &entry.mark);
 
         // Nothing in the transcripts undoes the stop of a call, as it isn't in them.
@@ -535,8 +529,8 @@ impl<'a> Marks<'a> {
 
         // Older versions go by the latest record alone, so it has to have every stop.
         let is_behind = latest.is_some_and(|latest| match latest.state {
-            State::Cleared => !standing(entries).is_empty(),
-            _ => !missing(&known, &latest.evidence).is_empty(),
+            State::Cleared => !Standing::of(entries).stops.is_empty(),
+            _ => !stops::missing(&known, &latest.evidence).is_empty(),
         });
 
         let is_changed = latest.is_some_and(|latest| {
@@ -566,6 +560,7 @@ mod tests {
     use super::*;
 
     use crate::log::OfBranch;
+    use crate::time;
 
     /// The setting of a machine on which nothing is set.
     static UNSET: Setting = Ok(None);
@@ -999,7 +994,8 @@ mod tests {
         let old = stop("m-1", &at(13));
         let lines = [
             mark(14, "cleared", &[&old], ""),
-            mark(16, "cleared", &[&old], "").replace("refusal", "leak"),
+            mark(15, "cleared", &[&old], "").replace("refusal", "leak"),
+            mark(16, "cleared", &[&old], ""),
             mark(18, "contaminated", &[], "").replace("local_1", "local_2"),
         ];
 
@@ -1130,7 +1126,7 @@ mod tests {
         );
         assert_eq!(
             holds(&[cleared, mark(16, "newer", &[&one], "")]),
-            [since_ever(None), hold(12, Some(15))]
+            [since_ever(None), hold(12, Some(16))]
         );
     }
 
@@ -1144,7 +1140,37 @@ mod tests {
             mark(15, "cleared", &[&stopped], ""),
         ];
 
-        assert_eq!(holds(&lines), [hold(13, Some(15))]);
+        let expected = Hold {
+            start: moment(13),
+            end: Some(moment(18) + MOMENT),
+        };
+
+        assert_eq!(holds(&lines), [expected]);
+    }
+
+    /// As when the clock of the machine with the clear was behind, which then seems to be from
+    /// before the mark, or even before the stop.
+    #[test]
+    fn holds_end_after_the_first_record_of_each_stop() {
+        let one = stop("m-1", &at(13));
+        let two = stop("m-2", &at(13));
+        let cleared = |hour| mark(hour, "cleared", &[&one, &two], "");
+        let first = mark(14, "contaminated", &[&one], "");
+        let both = mark(16, "contaminated", &[&one, &two], "");
+        let nameless = stop("unknown", &at(13));
+        let again = mark(18, "looks_clean", &[&one, &two, &nameless], "");
+
+        let before_the_stop = [cleared(12), first.clone(), both.clone(), again.clone()];
+        let before_the_mark = [first, cleared(15), both, again];
+
+        assert_eq!(holds(&before_the_stop), [hold(11, Some(16))]);
+        assert_eq!(holds(&before_the_mark), [hold(12, Some(16))]);
+
+        for lines in [before_the_stop, before_the_mark] {
+            let marks = marks_from(0, &lines);
+
+            assert_eq!(readable_from(&marks, "local_1"), Some(moment(16)));
+        }
     }
 
     /// As when the clock of the machine that wrote the mark was ahead, so that the log has it
@@ -1159,10 +1185,8 @@ mod tests {
         let known = mark(14, "contaminated", &[&one], "");
         let again = mark(18, "cleared", &[&one, &two], "");
 
-        let expected = [hold(10, Some(16))];
-
-        assert_eq!(holds(&[cleared.clone(), marked]), expected);
-        assert_eq!(holds(&[known, cleared, again]), expected);
+        assert_eq!(holds(&[cleared.clone(), marked]), [hold(10, Some(17))]);
+        assert_eq!(holds(&[known, cleared, again]), [hold(10, Some(16))]);
         assert_eq!(holds(&[mark(16, "cleared", &[], r#","by":"Ada""#)]), []);
     }
 

@@ -16,61 +16,6 @@ use crate::record::Text;
 use crate::time::Moment;
 use crate::view::View;
 
-/// How a topic stands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TopicState {
-    NeedsUser,
-    NeedsOrchestrator,
-    Open,
-    Dormant,
-}
-
-impl TopicState {
-    /// In the order that they're shown in.
-    const ALL: [Self; 4] = [
-        Self::NeedsUser,
-        Self::NeedsOrchestrator,
-        Self::Open,
-        Self::Dormant,
-    ];
-
-    /// The state of a topic whose latest record this is.
-    fn of(record: &Record) -> Self {
-        match &record.kind {
-            Kind::NeedsUser(_) => Self::NeedsUser,
-            Kind::NeedsOrchestrator(_) => Self::NeedsOrchestrator,
-            Kind::TopicDormant => Self::Dormant,
-
-            Kind::Contaminated(mark) => match mark.state {
-                State::Contaminated | State::LooksClean => Self::NeedsUser,
-                State::Cleared => Self::Dormant,
-            },
-
-            Kind::Summary { .. } | Kind::Decision | Kind::Holding { .. } => Self::Open,
-        }
-    }
-
-    /// The state as the JSON names it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::NeedsUser => "needs_user",
-            Self::NeedsOrchestrator => "needs_orchestrator",
-            Self::Open => "open",
-            Self::Dormant => "dormant",
-        }
-    }
-
-    /// What the Markdown has above the topics in this state.
-    fn heading(self) -> &'static str {
-        match self {
-            Self::NeedsUser => "Needs the user",
-            Self::NeedsOrchestrator => "Needs the orchestrator",
-            Self::Open => "Open",
-            Self::Dormant => "Dormant",
-        }
-    }
-}
-
 /// The latest record on each topic, the latest first. That goes by when what they're about
 /// happened, and of two at once, by which was written later. Marks go by their order in the log,
 /// whatever the clocks say.
@@ -139,6 +84,61 @@ fn ask(ask: &Ask) -> Vec<String> {
         .into_iter()
         .chain(refused)
         .collect()
+}
+
+/// How a topic stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TopicState {
+    NeedsUser,
+    NeedsOrchestrator,
+    Open,
+    Dormant,
+}
+
+impl TopicState {
+    /// In the order that they're shown in.
+    const ALL: [Self; 4] = [
+        Self::NeedsUser,
+        Self::NeedsOrchestrator,
+        Self::Open,
+        Self::Dormant,
+    ];
+
+    /// The state of a topic whose latest record this is.
+    fn of(record: &Record) -> Self {
+        match &record.kind {
+            Kind::NeedsUser(_) => Self::NeedsUser,
+            Kind::NeedsOrchestrator(_) => Self::NeedsOrchestrator,
+            Kind::TopicDormant => Self::Dormant,
+
+            Kind::Contaminated(mark) => match mark.state {
+                State::Contaminated | State::LooksClean => Self::NeedsUser,
+                State::Cleared => Self::Dormant,
+            },
+
+            Kind::Summary { .. } | Kind::Decision | Kind::Holding { .. } => Self::Open,
+        }
+    }
+
+    /// The state as the JSON names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NeedsUser => "needs_user",
+            Self::NeedsOrchestrator => "needs_orchestrator",
+            Self::Open => "open",
+            Self::Dormant => "dormant",
+        }
+    }
+
+    /// What the Markdown has above the topics in this state.
+    fn heading(self) -> &'static str {
+        match self {
+            Self::NeedsUser => "Needs the user",
+            Self::NeedsOrchestrator => "Needs the orchestrator",
+            Self::Open => "Open",
+            Self::Dormant => "Dormant",
+        }
+    }
 }
 
 /// A topic, by the latest record on it.
@@ -453,7 +453,7 @@ mod tests {
         let mut view = view(&[
             (
                 "idea",
-                "summary",
+                "needs_user",
                 50,
                 r#","as_of":"2026-11-20T08:15:30Z","backfill":true"#,
             ),
@@ -473,8 +473,9 @@ mod tests {
                 "handoff",
                 "needs_orchestrator",
                 35,
-                r#","action":"Take it""#,
+                r#","action":"Take it","blocking":true"#,
             ),
+            ("review", "needs_orchestrator", 33, ""),
             (
                 "parser",
                 "decision",
@@ -524,6 +525,12 @@ Took notes.
 
 _needs_orchestrator, 2026-12-01 12:35Z, audience `team`_
 
+### review: The review
+
+Took notes.
+
+_needs_orchestrator, 2026-12-01 12:33Z, audience `team`_
+
 ## Open
 
 ### parser: The parser
@@ -539,7 +546,7 @@ _decision, 2026-12-01 12:45Z, audience `team`_
 
 ## Backfilled, not seen since
 
-- **idea:** The idea (summary, 2026-11-20 08:15Z)
+- **idea:** The idea (needs_user, 2026-11-20 08:15Z)
 
 _Skipped 2 unknown or invalid records._
 "

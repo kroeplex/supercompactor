@@ -5,6 +5,9 @@ const LINE_ENDS: [char; 10] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 
+/// What stands for a text that can't be read, or that there isn't.
+const UNKNOWN: &str = "unknown";
+
 /// A text that isn't empty, and has no space around it.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Text(String);
@@ -19,11 +22,11 @@ impl Text {
 
     /// What stands for a text that can't be read, or that there isn't.
     pub fn unknown() -> Self {
-        Self("unknown".to_owned())
+        Self(UNKNOWN.to_owned())
     }
 
     pub fn is_unknown(&self) -> bool {
-        *self == Self::unknown()
+        self.0 == UNKNOWN
     }
 
     pub fn as_str(&self) -> &str {
