@@ -23,6 +23,7 @@ pub mod snapshot;
 pub mod index;
 pub mod history;
 pub mod turns;
+pub mod scan;
 
 #[cfg(test)]
 mod testing;

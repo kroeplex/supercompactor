@@ -502,7 +502,10 @@ name = "supercompactor-cli"
 version = "1.0.0-alpha.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "serde",
+ "serde_json",
  "supercompactor",
 ]
 
