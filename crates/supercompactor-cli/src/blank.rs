@@ -3,6 +3,7 @@
 use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::process::ExitCode;
 
 use anyhow::Context as _;
 use supercompactor::secrets;
@@ -15,15 +16,17 @@ pub fn description() -> String {
     )
 }
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run() -> anyhow::Result<ExitCode> {
     let mut text = Vec::new();
     io::stdin()
         .read_to_end(&mut text)
-        .context("can't read stdin")?;
+        .context("reading stdin")?;
 
     let mut output = io::stdout().lock();
     output
         .write_all(&secrets::blank_bytes(&text))
         .and_then(|()| output.flush())
-        .context("can't write to stdout")
+        .context("writing to stdout")?;
+
+    Ok(ExitCode::SUCCESS)
 }

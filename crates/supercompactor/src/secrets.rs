@@ -42,7 +42,8 @@ static KINDS: LazyLock<[Kind; 17]> = LazyLock::new(|| {
         // A tool that shows a file can put a number, a file's name or a quote mark before each
         // of a key's lines. Such text is taken with the key if the rest of its line is part of
         // one, or if the key's last line follows soon. Otherwise, the key ends at the first
-        // character that it can't hold. It never reaches past the end of a JSON string.
+        // character that it can't hold. It never reaches past the end of a JSON string, but it
+        // can go on from one string in code to the next, if each holds a line with its break.
         kind(
             "private_key",
             false,
@@ -50,8 +51,10 @@ static KINDS: LazyLock<[Kind; 17]> = LazyLock::new(|| {
                 r"-----BEGIN[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----",
                 r#"(?:(?:\s|\\+[nr])+(?:Version|Comment|Hash|Charset|MessageID): [^\n"\\]*)*"#,
                 r"(?:-{0,4}(?:[A-Za-z0-9+/=\s:,→]|\\+(?:[nrt/]|u[0-9A-Fa-f]{4}))",
-                r#"|[^\n"\\]{1,200}?[A-Za-z0-9+/=]{48,})*"#,
-                r#"(?:[^"]{0,400}?-----END[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----)?"#,
+                r#"|[^\n"\\]{1,200}?[A-Za-z0-9+/=]{48,}"#,
+                r#"|\\*"(?:[\s,+]|\\+[nrt])*\\*"[A-Za-z0-9+/=]+(?:\\+[nr])+)*"#,
+                r#"(?:(?:\\*"(?:[\s,+]|\\+[nrt])*\\*")?[^"]{0,400}?"#,
+                "-----END[A-Z ]{0,40} PRIVATE KEY(?: BLOCK)?-----)?",
             ),
         ),
         kind("encoded_private_key", true, "LS0tLS1CRUdJTi[A-Za-z0-9+/=]+"),
@@ -135,19 +138,15 @@ fn find(text: &[u8]) -> Vec<Found> {
     let mut found = Vec::new();
 
     for kind in KINDS.iter() {
-        let mut from = 0;
-
-        while let Some(captures) = kind.pattern.captures_at(text, from) {
+        found.extend(kind.pattern.captures_iter(text).map(|captures| {
             let whole = captures.get_match();
-            let value = captures.name("value").unwrap_or(whole);
 
-            from = value.end();
-            found.push(Found {
+            Found {
                 kind: kind.name,
                 start: whole.start(),
-                value: value.range(),
-            });
-        }
+                value: captures.name("value").unwrap_or(whole).range(),
+            }
+        }));
     }
 
     found.sort_by_key(|found| (found.value.start, found.start));
@@ -320,6 +319,56 @@ mod tests {
     }
 
     #[test]
+    fn blank_takes_a_key_written_as_strings_in_code() {
+        let line = "MIIEvQIBADANBgkq".repeat(4);
+        let code = [BEGIN, &line, &line, "kiG9w0==", END].join("\\n\" +\n\t\"");
+
+        assert_eq!(
+            blank(&format!("key := \"{code}\"")),
+            "key := \"[redacted private_key]\""
+        );
+
+        // The same in JSON.
+        let code = code.replace('\\', r"\\").replace('"', r#"\""#);
+        let code = code.replace('\n', r"\n").replace('\t', r"\t");
+
+        assert_eq!(
+            blank(&format!(r#"{{"text": "key := \"{code}\"", "id": 1}}"#)),
+            r#"{"text": "key := \"[redacted private_key]\"", "id": 1}"#
+        );
+    }
+
+    #[test]
+    fn blank_never_reaches_past_a_json_string() {
+        let long = "QUJD".repeat(16);
+
+        for (text, blanked) in [
+            (BEGIN.to_owned(), "[redacted private_key]"),
+            (format!(r"{BEGIN}\nComment: x"), "[redacted private_key]"),
+            (format!("{BEGIN}. Done"), "[redacted private_key]. Done"),
+            (format!("ftp://sam:{}", "x"), "ftp://sam:x"),
+        ] {
+            for quote in [r#"""#, r#"\""#] {
+                let record = |text: &str| {
+                    format!(
+                        "{{{quote}a{quote}:{quote}{text}{quote},{quote}b{quote}:{quote}{long}@host {END}{quote}}}"
+                    )
+                };
+
+                assert_eq!(blank(&record(&text)), record(blanked));
+            }
+        }
+    }
+
+    #[test]
+    fn blank_takes_a_long_session_token_whole() {
+        assert_eq!(
+            blank(&format!("AWS_SESSION_TOKEN={}==", AWS_SECRET.repeat(8))),
+            "AWS_SESSION_TOKEN=[redacted aws_secret]"
+        );
+    }
+
+    #[test]
     fn blank_leaves_what_follows_a_header_that_was_only_mentioned() {
         let text = format!("Looked for {BEGIN}. Found it in app/config.py (see 12 above).\nDone.");
 
@@ -429,6 +478,7 @@ mod tests {
 
         // The word's end isn't one, and the next word is.
         let token = sample("huggingface_token");
+
         assert_eq!(
             blank(&format!("s{token} {token}")),
             format!("s{token} [redacted huggingface_token]")

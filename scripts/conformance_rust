@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 ##
 ## `scripts/conformance_rust`: Build the Rust version, and run the conformance
-## suite's tests of the commands it has so far against it.
+## suite's tests of the commands it has so far against it. Any arguments are
+## forwarded, as in `scripts/conformance`.
 ##
 
 set -euo pipefail
@@ -14,8 +15,10 @@ _main() {
   cd "${BASE__ROOT_DIR}"
 
   cargo build --package supercompactor-cli
-  SUPERCOMPACTOR_BIN=target/debug/supercompactor \
-    ./scripts/conformance "${_TESTS[@]/#/--test=}"
+  local target
+  target="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)"
+  SUPERCOMPACTOR_BIN="${target}/debug/supercompactor" \
+    ./scripts/conformance "${_TESTS[@]/#/--test=}" "$@"
 }
 
-_main
+_main "$@"

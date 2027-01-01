@@ -47,8 +47,12 @@ pub fn samples() -> Vec<(&'static str, String)> {
     let slack = ["a", "b", "e", "p", "o", "s", "r"]
         .map(|letter| ("slack_token", format!("xox{letter}-1234567890-abcdefghij")));
     let aws = ["AKIA", "ASIA"].map(|prefix| ("aws_key", format!("{prefix}ABCDEFGH23456789")));
-    let openai = ["proj", "svcacct", "admin"]
-        .map(|owner| ("openai_key", format!("sk-{owner}-{}", "a1B2c3D4".repeat(4))));
+    let openai = ["proj", "svcacct", "admin"].map(|owner| {
+        (
+            "openai_key",
+            format!("sk-{owner}-{}-_e5", "a1B2c3D4".repeat(4)),
+        )
+    });
     let stripe = ["sk_live", "sk_test", "rk_live", "rk_test"]
         .map(|prefix| ("stripe_key", format!("{prefix}_{}", "a1B2c3D4".repeat(3))));
     let private = [
@@ -67,7 +71,7 @@ pub fn samples() -> Vec<(&'static str, String)> {
         ),
         (
             "gitlab_token",
-            format!("gl{}{}", "pat-", "a1B2c3D4e5".repeat(2)),
+            format!("gl{}{}-_f6", "pat-", "a1B2c3D4e5".repeat(2)),
         ),
         (
             "slack_token",
@@ -79,7 +83,7 @@ pub fn samples() -> Vec<(&'static str, String)> {
         ),
         (
             "google_api_key",
-            format!("AI{}{}x", "zaSy", "A1b2C3d4".repeat(4)),
+            format!("AI{}{}x", "zaSy", "A1b2-3d_".repeat(4)),
         ),
         (
             "anthropic_key",
@@ -91,7 +95,7 @@ pub fn samples() -> Vec<(&'static str, String)> {
         ),
         (
             "pypi_token",
-            format!("pypi-{}{}", "AgEIcHlwaS5vcmc", "a1B2c3D4e5".repeat(6)),
+            format!("pypi-{}{}", "AgEIcHlwaS5vcmc", "a1B2c3D4e5-_".repeat(6)),
         ),
         (
             "huggingface_token",
@@ -101,7 +105,7 @@ pub fn samples() -> Vec<(&'static str, String)> {
             "jwt",
             format!(
                 "ey{}.ey{}.{}",
-                "JhbGciOiJIUzI1NiJ9", "JzdWIiOiIxIn0", "a1B2c3"
+                "JhbGciOi-_JIUzI1NiJ9", "JzdWIi-_OiIxIn0", "a1B2-_c3"
             ),
         ),
         (
