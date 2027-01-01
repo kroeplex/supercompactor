@@ -1,4 +1,4 @@
-//! Since when marked sessions are held: as it's set on this machine, and for each subject.
+//! Since when marked sessions are held, as it's set on this machine.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -7,10 +7,7 @@ use crate::environment::Environment;
 use crate::environment::NoHome;
 use crate::files::Place;
 use crate::files::Unreadable;
-use crate::marks::History;
-use crate::marks::Marks;
 use crate::time;
-use crate::time::Moment;
 
 /// The variable that says since when.
 const VARIABLE: &str = "SUPERCOMPACTOR_ENFORCE_FLAGS_FROM";
@@ -34,7 +31,10 @@ pub enum Unsure {
 }
 
 /// Since when marked sessions are held, as it's set on this machine, or `None` if it isn't.
-pub fn setting(environment: &Environment) -> Result<Option<DateTime<Utc>>, Unsure> {
+pub type Setting = Result<Option<DateTime<Utc>>, Unsure>;
+
+/// Reads the setting.
+pub fn setting(environment: &Environment) -> Setting {
     let variable = (environment.variable)(VARIABLE)
         .filter(|value| !value.is_empty())
         .map(|value| (VARIABLE.to_owned(), value.to_string_lossy().into_owned()));
@@ -64,64 +64,6 @@ pub fn setting(environment: &Environment) -> Result<Option<DateTime<Utc>>, Unsur
     .transpose()
 }
 
-/// Whether a session is held.
-#[derive(Clone, Copy, Debug)]
-pub enum Verdict<'a> {
-    Free,
-    Held,
-
-    /// It's held only because of this. Once the setting is right again, it may turn out that
-    /// it never was, so nothing that can't be made up for may come of it.
-    Unsure(&'a Unsure),
-}
-
-/// Since when a subject's marked sessions are held. Its log says so for every machine, and the
-/// setting for this one.
-pub struct Switch {
-    recorded: Option<DateTime<Utc>>,
-    setting: Result<Option<DateTime<Utc>>, Unsure>,
-}
-
-impl Switch {
-    /// The switch for the subject that `marks` is of, with this machine's `setting`.
-    pub fn new(marks: &Marks, setting: Result<Option<DateTime<Utc>>, Unsure>) -> Self {
-        Self {
-            recorded: marks.switched_on,
-            setting,
-        }
-    }
-
-    /// The earlier of the two times, or `None` while holding is off. If the setting leaves it
-    /// unsure, that's before every stop.
-    pub fn time(&self) -> Option<DateTime<Utc>> {
-        let set = match &self.setting {
-            Ok(set) => *set,
-            Err(_) => Some(DateTime::<Utc>::MIN_UTC),
-        };
-
-        self.recorded.into_iter().chain(set).min()
-    }
-
-    /// Whether a mark with this history holds its session.
-    pub fn judge(&self, history: &History) -> Verdict<'_> {
-        match &self.setting {
-            _ if history.is_held(self.recorded) => Verdict::Held,
-            Err(unsure) if history.is_held(self.time()) => Verdict::Unsure(unsure),
-            Ok(_) if history.is_held(self.time()) => Verdict::Held,
-            _ => Verdict::Free,
-        }
-    }
-
-    /// The time to record for the subject, so that every machine holds its sessions: the
-    /// setting's, if the log doesn't have one as early.
-    pub fn news(&self) -> Option<Moment> {
-        let set = self.setting.as_ref().ok().copied().flatten()?;
-        let is_news = self.recorded.is_none_or(|recorded| set < recorded);
-
-        Moment::new(set).filter(|_| is_news)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -147,7 +89,7 @@ mod tests {
     }
 
     /// The setting with this home directory and no variable.
-    fn from_file(home: &Path) -> Result<Option<DateTime<Utc>>, Unsure> {
+    fn from_file(home: &Path) -> Setting {
         setting(&environment(home, |_| None))
     }
 
@@ -216,105 +158,5 @@ mod tests {
                 assert!(matches!(from_file(home.path()), Err(Unsure::Unreadable(_))));
             }
         }
-    }
-
-    /// The marks of a log in which holding was switched on at `recorded`, if it was, and a
-    /// reply stopped at noon.
-    fn marks(recorded: Option<&str>) -> Marks {
-        let common = concat!(
-            r#""time":"2026-12-01T13:00:00Z","subject":"alpha","topic":"stops","title":"Stops""#,
-            r#","text":"A stop.","audience":"team""#,
-        );
-
-        let stop = format!(
-            concat!(
-                r#"{{{},"type":"contaminated","session":"local_1","reason":"refusal""#,
-                r#","state":"contaminated","evidence":[{{"message":"m-1""#,
-                r#","time":"2026-12-01T12:00:00Z","transcript":"t-1"}}]}}"#,
-            ),
-            common
-        );
-
-        let switched_on = recorded
-            .map(|time| format!(r#"{{{common},"type":"holding","enforce_from":"{time}"}}"#));
-
-        let lines = switched_on.iter().chain([&stop]);
-
-        Marks::read(lines.map(|line| line.as_bytes())).unwrap()
-    }
-
-    /// The verdict on the stop at noon, by the names of `Verdict`, and the time to record.
-    fn judge(
-        recorded: Option<&str>,
-        setting: Result<Option<&str>, Unsure>,
-    ) -> (&'static str, Option<String>) {
-        let marks = marks(recorded);
-        let setting = setting.map(|time| time.and_then(time::parse));
-        let switch = Switch::new(&marks, setting);
-        let history = marks.histories.values().next().unwrap();
-
-        let verdict = match switch.judge(history) {
-            Verdict::Free => "free",
-            Verdict::Held => "held",
-            Verdict::Unsure(_) => "unsure",
-        };
-
-        (verdict, switch.news().map(|time| time.to_string()))
-    }
-
-    #[test]
-    fn judge_goes_by_the_earlier_switch_on() {
-        let before = "2026-12-01T11:00:00Z";
-        let after = "2026-12-01T12:30:00Z";
-
-        assert_eq!(judge(None, Ok(None)), ("free", None));
-        assert_eq!(judge(Some(after), Ok(None)), ("free", None));
-        assert_eq!(judge(Some(before), Ok(None)), ("held", None));
-        assert_eq!(judge(Some(before), Ok(Some(after))), ("held", None));
-        assert_eq!(
-            judge(Some(after), Ok(Some(before))),
-            ("held", Some(before.to_owned()))
-        );
-        assert_eq!(
-            judge(None, Ok(Some(after))),
-            ("free", Some(after.to_owned()))
-        );
-        assert_eq!(judge(Some(before), Ok(Some(before))), ("held", None));
-    }
-
-    #[test]
-    fn time_is_the_earlier_of_the_two() {
-        let earlier = time::parse("2026-12-01T11:00:00Z");
-        let later = time::parse("2026-12-01T12:30:00Z");
-        let time = |recorded, set| Switch::new(&marks(recorded), Ok(set)).time();
-
-        assert_eq!(time(None, None), None);
-        assert_eq!(time(None, later), later);
-        assert_eq!(time(Some("2026-12-01T11:00:00Z"), None), earlier);
-        assert_eq!(time(Some("2026-12-01T11:00:00Z"), later), earlier);
-        assert_eq!(time(Some("2026-12-01T12:30:00Z"), earlier), earlier);
-    }
-
-    #[test]
-    fn judge_is_unsure_only_if_nothing_but_the_setting_holds() {
-        let unsure = || Unsure::NotATime {
-            place: "the file".to_owned(),
-            text: "soon".to_owned(),
-        };
-
-        assert_eq!(judge(None, Err(unsure())), ("unsure", None));
-        assert_eq!(
-            judge(Some("2026-12-01T12:30:00Z"), Err(unsure())),
-            ("unsure", None)
-        );
-        assert_eq!(
-            judge(Some("2026-12-01T11:00:00Z"), Err(unsure())),
-            ("held", None)
-        );
-
-        let none = Switch::new(&Marks::default(), Err(unsure()));
-
-        assert!(matches!(none.judge(&History::default()), Verdict::Free));
-        assert_eq!(none.time(), Some(DateTime::<Utc>::MIN_UTC));
     }
 }

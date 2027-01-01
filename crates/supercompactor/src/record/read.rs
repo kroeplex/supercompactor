@@ -427,7 +427,7 @@ fn legible_evidence(item: Value<'_>) -> Evidence {
         message: known("message"),
         time: known("time"),
         transcript: known("transcript"),
-        kind: Slug::UNKNOWN,
+        kind: legible(&object, "kind", slug).unwrap_or(Slug::UNKNOWN),
         extra: Extra::default(),
     })
 }
@@ -460,9 +460,12 @@ pub fn stored(line: &[u8]) -> Result<Record, UnreadableRecord> {
     let object = Object::parse(line.as_bytes()).ok_or(UnreadableRecord::Line)?;
 
     record(&object, None, None).map_err(|invalid| match object.get("type").map(record_type) {
-        Some(Ok(Type::Contaminated)) => UnreadableRecord::Mark {
-            legible: legible_mark(&object).map(Box::new),
-            invalid,
+        Some(Ok(Type::Contaminated)) => match legible_mark(&object) {
+            Some(legible) => UnreadableRecord::Mark {
+                legible: Box::new(legible),
+                invalid,
+            },
+            None => UnreadableRecord::Nameless(invalid),
         },
         Some(Ok(Type::Holding)) => UnreadableRecord::Holding(invalid),
         _ => UnreadableRecord::Other(invalid),

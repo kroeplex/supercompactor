@@ -60,7 +60,7 @@ pub struct Evidence {
     /// The message's ID.
     pub message: Text,
 
-    /// Its time, as the transcript has it.
+    /// Its time, as the transcript has it, or `unknown` if it has none.
     pub time: Text,
 
     /// The ID of the transcript that it's in.
@@ -231,11 +231,14 @@ pub enum UnreadableRecord {
     #[error("isn't a JSON object")]
     Line,
 
-    /// It's a mark, which stands, with what can be read of it. That's `None` if it doesn't name
-    /// its session, as it could then be on any.
+    /// It's a mark that doesn't name its session, so it could be on any.
+    #[error(transparent)]
+    Nameless(Invalid),
+
+    /// It's a mark, which stands, with what can be read of it.
     #[error("{invalid}")]
     Mark {
-        legible: Option<Box<LegibleMark>>,
+        legible: Box<LegibleMark>,
         invalid: Invalid,
     },
 
@@ -243,7 +246,8 @@ pub enum UnreadableRecord {
     #[error(transparent)]
     Holding(Invalid),
 
-    /// It's of another type, or of one that only a newer version knows. A reader passes over it.
+    /// It's of another type, of one that only a newer version knows, or of none, which no version
+    /// ever wrote. A reader passes over it.
     #[error(transparent)]
     Other(Invalid),
 }
@@ -344,6 +348,7 @@ mod tests {
         let invalid = match read(json).unwrap_err() {
             UnreadableRecord::Line => Invalid::not_an_object(),
             UnreadableRecord::Mark { invalid, .. }
+            | UnreadableRecord::Nameless(invalid)
             | UnreadableRecord::Holding(invalid)
             | UnreadableRecord::Other(invalid) => invalid,
         };
@@ -641,10 +646,7 @@ mod tests {
 
         for kind in ["contaminated", "flagged"] {
             assert!(
-                matches!(
-                    read(&json(kind, "")),
-                    Err(UnreadableRecord::Mark { legible: None, .. })
-                ),
+                matches!(read(&json(kind, "")), Err(UnreadableRecord::Nameless(_))),
                 "{kind}"
             );
         }
@@ -665,7 +667,7 @@ mod tests {
     /// What can be read of a mark's record that isn't valid, with these fields.
     fn legible(more: &str) -> Option<LegibleMark> {
         match read(&json("contaminated", more)) {
-            Err(UnreadableRecord::Mark { legible, .. }) => legible.map(|legible| *legible),
+            Err(UnreadableRecord::Mark { legible, .. }) => Some(*legible),
             _ => None,
         }
     }
@@ -709,6 +711,19 @@ mod tests {
         assert_eq!(least.as_ref().unwrap().mark.reason, Slug::REFUSAL);
         assert_eq!(least.unwrap().mark.evidence, []);
         assert_eq!(legible(r#","session":" ""#), None);
+    }
+
+    /// As with the time of any record that a store has.
+    #[test]
+    fn read_stored_takes_a_broken_marks_time_without_an_offset_for_utc() {
+        let broken = json("contaminated", r#","session":"local_1""#).replace("00Z", "00");
+
+        let time = match read(&broken) {
+            Err(UnreadableRecord::Mark { legible, .. }) => legible.time,
+            _ => None,
+        };
+
+        assert_eq!(time.unwrap(), time::parse("2026-12-01T12:00:00Z").unwrap());
     }
 
     #[test]
