@@ -515,6 +515,14 @@ mod tests {
     /// The setting of a machine on which nothing is set.
     static UNSET: Setting = Ok(None);
 
+    /// A setting that doesn't say since when sessions are held.
+    fn unsure() -> Setting {
+        Err(Unsure::NotATime {
+            place: "the file".to_owned(),
+            text: "soon".to_owned(),
+        })
+    }
+
     /// A time on the first day, as a log has it.
     fn at(hour: u32) -> String {
         format!("2026-12-01T{hour:02}:00:00Z")
@@ -606,6 +614,14 @@ mod tests {
         }
     }
 
+    /// From when on a session that isn't held may be read.
+    fn readable_from(marks: &Marks<'_>, session: &str) -> Option<DateTime<Utc>> {
+        match marks.judge(&text(session)) {
+            Verdict::Free { from } => from,
+            Verdict::Held { .. } => None,
+        }
+    }
+
     /// Whether these records hold their session, if holding was switched on at noon.
     fn is_held(lines: &[String]) -> bool {
         verdict(&marks_from(12, lines), "local_1") == "held"
@@ -622,6 +638,30 @@ mod tests {
             start: moment(start),
             end: end.map(moment),
         }
+    }
+
+    /// The evidence that a stop's JSON is.
+    fn evidence(stop: &String) -> Evidence {
+        let record = Record::read_stored(mark(20, "contaminated", &[stop], "").as_bytes());
+
+        match record.unwrap().kind {
+            Kind::Contaminated(mark) => mark.evidence.into_iter().next(),
+            _ => None,
+        }
+        .unwrap()
+    }
+
+    /// The mark to record on `local_1` after these records, once `found` are its stops.
+    fn update(lines: &[String], found: &[&String], is_live: bool) -> Option<Mark> {
+        let found: Vec<Evidence> = found.iter().map(|stop| evidence(stop)).collect();
+        let now = Moment::new(moment(23)).unwrap();
+
+        marks_from(0, lines).update(&text("local_1"), &found, is_live, now)
+    }
+
+    /// The state of that mark, if there's news.
+    fn updated(lines: &[String], found: &[&String], is_live: bool) -> Option<State> {
+        update(lines, found, is_live).map(|mark| mark.state)
     }
 
     #[test]
@@ -868,14 +908,6 @@ mod tests {
         assert_eq!(verdict(&[&at(13)], &ancient), "free");
     }
 
-    /// A setting that doesn't say since when sessions are held.
-    fn unsure() -> Setting {
-        Err(Unsure::NotATime {
-            place: "the file".to_owned(),
-            text: "soon".to_owned(),
-        })
-    }
-
     #[test]
     fn judge_goes_by_the_earlier_of_the_log_and_the_setting() {
         let marked = mark(20, "contaminated", &[&stop("m-1", &at(12))], "");
@@ -907,14 +939,6 @@ mod tests {
         }
     }
 
-    /// From when on a session that isn't held may be read.
-    fn readable_from(marks: &Marks<'_>, session: &str) -> Option<DateTime<Utc>> {
-        match marks.judge(&text(session)) {
-            Verdict::Free { from } => from,
-            Verdict::Held { .. } => None,
-        }
-    }
-
     #[test]
     fn judge_keeps_what_came_before_the_last_clear_out_of_view() {
         let old = stop("m-1", &at(13));
@@ -933,6 +957,14 @@ mod tests {
         let never = marks_with(&lines, &UNSET);
 
         assert_eq!(readable_from(&never, "local_1"), None);
+    }
+
+    /// As when the clock of the machine that wrote the clear was behind.
+    #[test]
+    fn judge_keeps_what_came_before_the_mark_out_of_view() {
+        let marks = marks_from(0, &[by_hand(16), mark(14, "cleared", &[], "")]);
+
+        assert_eq!(readable_from(&marks, "local_1"), Some(moment(16)));
     }
 
     /// As when the clock of the machine that wrote the clear was behind.
@@ -1026,7 +1058,6 @@ mod tests {
         assert_eq!(start(broken), DateTime::UNIX_EPOCH);
     }
 
-    /// As when the clock of the machine with the transcript was ahead.
     #[test]
     fn holds_start_at_the_epoch_if_a_broken_mark_has_no_new_stop() {
         let one = stop("m-1", &at(13));
@@ -1048,6 +1079,7 @@ mod tests {
         );
     }
 
+    /// As when the clock of the machine with the transcript was ahead.
     #[test]
     fn holds_start_before_the_record_of_a_later_stop() {
         let stopped = stop("m-1", &at(18));
@@ -1134,30 +1166,6 @@ mod tests {
                 "recorded {recorded:?}, set {set:?}"
             );
         }
-    }
-
-    /// The evidence that a stop's JSON is.
-    fn evidence(stop: &String) -> Evidence {
-        let record = Record::read_stored(mark(20, "contaminated", &[stop], "").as_bytes());
-
-        match record.unwrap().kind {
-            Kind::Contaminated(mark) => mark.evidence.into_iter().next(),
-            _ => None,
-        }
-        .unwrap()
-    }
-
-    /// The mark to record on `local_1` after these records, once `found` are its stops.
-    fn update(lines: &[String], found: &[&String], is_live: bool) -> Option<Mark> {
-        let found: Vec<Evidence> = found.iter().map(|stop| evidence(stop)).collect();
-        let now = Moment::new(moment(23)).unwrap();
-
-        marks_from(0, lines).update(&text("local_1"), &found, is_live, now)
-    }
-
-    /// The state of that mark, if there's news.
-    fn updated(lines: &[String], found: &[&String], is_live: bool) -> Option<State> {
-        update(lines, found, is_live).map(|mark| mark.state)
     }
 
     #[test]

@@ -361,6 +361,14 @@ mod tests {
         invalid.field
     }
 
+    /// What can be read of a mark's record that isn't valid, with these fields.
+    fn legible(more: &str) -> Option<LegibleMark> {
+        match read(&json("contaminated", more)) {
+            Err(UnreadableRecord::Mark { legible, .. }) => Some(*legible),
+            _ => None,
+        }
+    }
+
     #[test]
     fn to_json_writes_what_was_read() {
         let mark = r#","session":"local_1","reason":"refusal","state":"looks_clean""#;
@@ -661,14 +669,6 @@ mod tests {
                 matches!(read(other), Err(UnreadableRecord::Other(_))),
                 "{other}"
             );
-        }
-    }
-
-    /// What can be read of a mark's record that isn't valid, with these fields.
-    fn legible(more: &str) -> Option<LegibleMark> {
-        match read(&json("contaminated", more)) {
-            Err(UnreadableRecord::Mark { legible, .. }) => Some(*legible),
-            _ => None,
         }
     }
 
