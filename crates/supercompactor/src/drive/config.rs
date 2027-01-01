@@ -24,6 +24,10 @@ pub enum InvalidConfig {
     #[error("audience isn't a map from at least one label to a hint on when it applies")]
     Audience,
 
+    /// With what's left of the hint.
+    #[error("YAML takes the rest of a hint for a comment, so it needs quotes: {0} #…")]
+    CutOff(String),
+
     #[error("skip isn't a text")]
     Skip,
 
@@ -57,6 +61,20 @@ fn audiences(value: &Yaml) -> Option<Vec<Audience>> {
     audiences.filter(|audiences| !audiences.is_empty())
 }
 
+/// Whether what follows `hint` in `text` is a comment for YAML that surely wasn't meant as one, as in
+/// `such as #general`. One that was has a space after its `#`.
+fn is_cut_off(text: &str, hint: &str) -> bool {
+    text.split(hint).skip(1).any(|rest| {
+        let comment = rest.trim_start_matches([' ', '\t']);
+        let has_space = comment.len() < rest.len();
+
+        has_space
+            && comment
+                .strip_prefix('#')
+                .is_some_and(|comment| comment.starts_with(char::is_alphanumeric))
+    })
+}
+
 impl Config {
     /// Who that is for which no model chose anyone.
     pub fn main_audience(&self) -> &Text {
@@ -87,10 +105,16 @@ impl Config {
             }
         }
 
-        Ok(Self {
-            audiences: found.ok_or(InvalidConfig::Audience)?,
-            routine,
-        })
+        let audiences = found.ok_or(InvalidConfig::Audience)?;
+        let cut_off = audiences
+            .iter()
+            .find(|audience| !audience.hint.is_empty() && is_cut_off(text, &audience.hint));
+
+        if let Some(audience) = cut_off {
+            Err(InvalidConfig::CutOff(audience.hint.clone()))?;
+        }
+
+        Ok(Self { audiences, routine })
     }
 }
 
@@ -139,6 +163,33 @@ mod tests {
             let error = Config::parse(text).unwrap_err().to_string();
 
             assert!(error.starts_with(problem), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn parse_refuses_a_hint_that_yaml_cuts_off() {
+        let parse =
+            |hint: &str| Config::parse(&format!("audience:\n  team: {hint}\n  dm: Chats\n"));
+
+        for hint in [
+            "Work in #general and #random",
+            "Work #general",
+            "Work in  \t#1",
+        ] {
+            let error = parse(hint).unwrap_err().to_string();
+
+            assert!(error.contains("needs quotes: Work"), "{hint}: {error}");
+        }
+
+        for (hint, read) in [
+            ("'Work in #general'", "Work in #general"),
+            ("\"Work in #general\"", "Work in #general"),
+            ("Work in C#", "Work in C#"),
+            ("Work # What all see", "Work"),
+            ("Work ## What all see", "Work"),
+            ("'' #general", ""),
+        ] {
+            assert_eq!(parse(hint).unwrap().audiences[0].hint, read, "{hint}");
         }
     }
 }
