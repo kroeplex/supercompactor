@@ -24,14 +24,14 @@ is how `status` finds them, since it has no option for it.
 
 ## Next
 
-The suite covers `blank` and the commands that read and write the store. Nothing
-is written in Rust yet but the suite itself. From here to 1.0:
+The suite covers `blank` and the commands that read and write the store. Besides the
+suite, the Rust reads a transcript's line. From here to 1.0:
 
 - **The suite for transcripts:** `claude-code transcript`, `turns` and `stops`, and
   `status`.
 - **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
 - **What the rest shares:** the record's types, finding a session and its
-  transcripts, what a transcript's line means, and whether a session is held.
+  transcripts, and whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
 - **Writing:** `init`, `append`, and scanning, clearing and holding marks.
@@ -59,3 +59,5 @@ is written in Rust yet but the suite itself. From here to 1.0:
 - The conformance suite runs any `supercompactor` command from outside, and passes
   against the Python for `blank`, `init`, `append`, `read`, `needs-refs` and
   `snapshot`.
+- The `supercompactor` crate reads a transcript's line as the Python does, and one
+  module says what a line means.
