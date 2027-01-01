@@ -85,6 +85,10 @@ _LOGGER = logging.getLogger(__name__)
 _COMMIT_OPTIONS = ('-c', 'commit.gpgsign=false')
 """Store commits are machine-written, so a signing prompt has no one to answer it."""
 
+_NO_HOOKS = ('-c', 'core.hooksPath=/dev/null')
+"""Keeps git from running a hook, the user's or the repo's: nobody is there to answer
+one, and a commit's message is read back."""
+
 
 class GitError(_store.StoreError):
     """A git command failed."""
@@ -305,6 +309,7 @@ class GitStore:
             str(self.path),
             f'--git-dir={self._find_git_dir()}',
             f'--work-tree={self.path}',
+            *_NO_HOOKS,
             *args,
             stdin=stdin,
         )
@@ -629,7 +634,6 @@ class GitStore:
                     *_COMMIT_OPTIONS,
                     'commit',
                     '-q',
-                    '--no-verify',
                     '-m',
                     _describe(records, repeats),
                     '--',

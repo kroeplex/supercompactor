@@ -219,6 +219,37 @@ async def test_GitStore__despite_the_user_s_git_config(
     assert [entry.record['text'] for entry in await store.read()] == ['One.', 'Two.']
 
 
+async def test_GitStore__append__runs_no_hook(
+    store_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither the user's hooks nor the store's own."""
+    store = await GitStore.init(store_dir)
+    hooks = [store_dir / '.git' / 'hooks', tmp_path / 'hooks']
+    ran = tmp_path / 'ran'
+    for directory in hooks:
+        directory.mkdir(exist_ok=True)
+        for name in (
+            'pre-commit',
+            'prepare-commit-msg',
+            'commit-msg',
+            'post-commit',
+            'post-index-change',
+            'reference-transaction',
+        ):
+            hook = directory / name
+            hook.write_text(f'#!/bin/sh\necho {name} >> "{ran}"\nexit 1\n')
+            hook.chmod(0o755)
+    config = tmp_path / 'gitconfig'
+
+    await store.append([make_record(type='needs_user')])
+    config.write_text(f'[core]\n\thooksPath = {hooks[1]}\n')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
+    await store.append([make_record()])
+
+    assert not ran.exists()
+    assert len(await store.read()) == 2
+
+
 async def test_GitStore__append__refuses_a_log_without_a_final_newline(
     store_dir: Path,
 ) -> None:
