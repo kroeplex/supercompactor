@@ -170,8 +170,10 @@ are listed last, apart, with their type, since they may be stale.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
   one up to the rewind point and lists it among the earlier ones. A message
   after the last one a later transcript copies was undone, and `turns`,
-  `status` and flags read none of an earlier transcript's messages past it. A
-  transcript a later one copies nothing from is read whole.
+  `status` and flags read none of an earlier transcript's messages past it. Only
+  the open step and what the subject waits on come from undone messages too, as a
+  background task goes on running. A transcript a later one copies nothing from is
+  read whole.
 - **Turns** are a condensed view of a session's transcripts after a message ID,
   which is looked up in each transcript, oldest first; the read goes on from
   there through the current one. Without a message ID, only the current

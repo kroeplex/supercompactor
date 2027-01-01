@@ -13,19 +13,16 @@ and when anything about a stopped session is in doubt, it holds the session.
 
 ## In view
 
-**The conformance suite, third part: transcripts and `status`.** `claude-code
-transcript`, `turns` and `stops`, and `status`, on made-up sessions: rewinds,
-handoffs to a new transcript, subagents, prompts that arrive mid-turn, a line still
-being written, and what a session waits on. Every kind of entry that the Python
-reads needs a case, since the Rust decides in one module what each means.
+**The conformance suite, last part: `drive` and `claude-code call`,** with a stand-in
+for the model. What a window holds, what's asked of the model and what becomes of its
+answer, a call that's stopped or fails, a turn that ends during one, and restarting.
+What 1.0 changes, such as `driver-stopped` after a restart, stays out.
 
 ## Next
 
-The suite covers `blank`, the commands that read and write the store, and marks.
-Besides the suite, the Rust finds a session and indexes its transcripts. From here
-to 1.0:
+The suite covers everything but `drive` and `claude-code call`. Besides the suite, the
+Rust finds a session and indexes its transcripts. From here to 1.0:
 
-- **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
 - **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
   go into a file of their own in the suite, which the job that runs it against the
   Python leaves out.
@@ -55,8 +52,7 @@ to 1.0:
 ## Done
 
 - The conformance suite runs any `supercompactor` command from outside, and passes
-  against the Python for `blank`, `init`, `append`, `read`, `needs-refs`,
-  `snapshot`, and the marks that hold a session.
+  against the Python for all but `drive` and `claude-code call`.
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.

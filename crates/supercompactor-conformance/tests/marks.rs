@@ -187,6 +187,23 @@ fn list_takes_the_switch_on_from_a_file() {
     });
 }
 
+/// A setting that's there but can't be read could be any time, so it holds every session with
+/// a mark.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn list_holds_when_the_setting_cant_be_read() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[marks::mark("12:00", &serde_json::json!({}))]);
+
+        assert!(!store.is_held());
+
+        harness.write(".config/supercompactor/enforce-flags-from/inside", "");
+
+        assert!(store.is_held());
+    });
+}
+
 /// The switch-on is saved in the subject's records, so that a machine without the setting
 /// holds the same sessions. The earliest one counts, and one that can't be read is never
 /// saved.

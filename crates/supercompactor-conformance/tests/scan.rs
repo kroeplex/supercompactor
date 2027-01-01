@@ -74,8 +74,8 @@ fn scan_ignores_a_message_about_a_stop() {
     });
 }
 
-/// Each form that a stopped reply can have in a transcript, in the session's own or in a
-/// subagent's.
+/// Each form that a stopped reply can have in a transcript, in the session's own, a subagent's,
+/// or that of a workflow's subagent.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn scan_finds_every_kind_of_stop() {
@@ -95,7 +95,11 @@ fn scan_finds_every_kind_of_stop() {
         escaped.replace("refusal", "\\u0072efusal"),
     ];
 
-    for transcript in ["local_1-first", "local_1-first/subagents/agent-1"] {
+    for transcript in [
+        "local_1-first",
+        "local_1-first/subagents/agent-1",
+        "local_1-first/subagents/workflows/w1/agent-1",
+    ] {
         Harness::test(|harness| {
             let store = Store::new(harness);
             let session = Session::new(harness, "local_1", &[]);
@@ -126,6 +130,38 @@ fn scan_finds_every_kind_of_stop() {
                 transcript.rsplit('/').next().unwrap_or_default()
             );
         });
+    }
+}
+
+/// A stop without a time may be from after the switch-on, whenever that was, so it holds its
+/// session.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_holds_a_stop_without_a_time() {
+    for time in [serde_json::Value::Null, "".into(), "soon".into()] {
+        let stop = record::with(
+            session::stopped("r1", "12:01"),
+            &serde_json::json!({ "timestamp": time }),
+        );
+
+        for of_subagent in [false, true] {
+            Harness::test(|harness| {
+                harness.set_env(marks::HOLDING, "2026-12-02T00:00:00Z");
+
+                let store = Store::new(harness);
+                let entries = [session::prompt("p1", "12:00", "Hi"), stop.clone()];
+
+                if of_subagent {
+                    Session::new(harness, "local_1", &[]).write_subagent("agent-1", &entries);
+                } else {
+                    Session::new(harness, "local_1", &entries);
+                }
+
+                assert!(store.has_change("local_1"), "{time}");
+                assert!(store.is_held(), "{time}");
+                assert!(!store.has_change("local_1"), "{time}");
+            });
+        }
     }
 }
 
