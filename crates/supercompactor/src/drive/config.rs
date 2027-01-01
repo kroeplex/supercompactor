@@ -18,6 +18,9 @@ pub enum InvalidConfig {
     #[error("it isn't a map")]
     NoMap,
 
+    #[error("there's more than one document in it")]
+    Documents,
+
     #[error("{0:?} isn't a setting")]
     Unknown(String),
 
@@ -61,6 +64,21 @@ fn audiences(value: &Yaml) -> Option<Vec<Audience>> {
     audiences.filter(|audiences| !audiences.is_empty())
 }
 
+/// The routine that a value is, or `None` if it's null.
+fn routine(value: &Yaml) -> Result<Option<Routine>, InvalidConfig> {
+    // The parser knows only the first two ways to write null.
+    let is_null = value.is_null() || matches!(value.as_str(), Some("Null" | "NULL"));
+
+    Ok(if is_null {
+        None
+    } else {
+        let pattern = value.as_str().ok_or(InvalidConfig::Skip)?;
+
+        // A block's text can end in a newline, which no reply does.
+        Some(Routine::parse(pattern.trim_end_matches('\n'))?)
+    })
+}
+
 /// Whether what follows `hint` in `text` is a comment for YAML that surely wasn't meant as one, as in
 /// `such as #general`. One that was has a space after its `#`.
 fn is_cut_off(text: &str, hint: &str) -> bool {
@@ -84,6 +102,11 @@ impl Config {
     /// The settings that the text of a file is.
     pub fn parse(text: &str) -> Result<Self, InvalidConfig> {
         let documents = YamlLoader::load_from_str(text)?;
+
+        if documents.len() > 1 {
+            Err(InvalidConfig::Documents)?;
+        }
+
         let settings = documents
             .first()
             .and_then(Yaml::as_hash)
@@ -95,10 +118,7 @@ impl Config {
         for (name, value) in settings {
             match name.as_str() {
                 Some("audience") => found = audiences(value),
-                Some("skip") if value.is_null() => {}
-                Some("skip") => {
-                    routine = Some(Routine::parse(value.as_str().ok_or(InvalidConfig::Skip)?)?);
-                }
+                Some("skip") => routine = self::routine(value)?,
                 _ => Err(InvalidConfig::Unknown(
                     name.as_str().unwrap_or_default().to_owned(),
                 ))?,
@@ -138,11 +158,42 @@ mod tests {
         );
         assert!(config.routine.is_some());
 
-        for text in ["audience: {a: ''}", "audience: {a: b}\nskip:"] {
-            let config = Config::parse(text).unwrap();
+        assert_eq!(
+            Config::parse("audience: {a: ''}").unwrap().audiences.len(),
+            1
+        );
+    }
 
-            assert_eq!(config.audiences.len(), 1);
-            assert!(config.routine.is_none());
+    #[test]
+    fn parse_takes_a_routine_in_each_way_to_write_it() {
+        let routine = |skip: &str| {
+            let config = Config::parse(&format!("audience: {{a: b}}\n{skip}")).unwrap();
+
+            config.routine.map(|routine| format!("{routine:?}"))
+        };
+
+        for none in [
+            "",
+            "skip:",
+            "skip: ~",
+            "skip: null",
+            "skip: Null",
+            "skip: NULL",
+        ] {
+            assert_eq!(routine(none), None, "{none:?}");
+        }
+
+        let plain = routine("skip: OK");
+
+        assert!(plain.is_some());
+
+        for same in [
+            "skip: 'OK'",
+            "skip: |\n  OK",
+            "skip: |\n  OK\n",
+            "skip: >\n  OK",
+        ] {
+            assert_eq!(routine(same), plain, "{same:?}");
         }
     }
 
@@ -150,6 +201,10 @@ mod tests {
     fn parse_says_whats_wrong() {
         for (text, problem) in [
             ("audience: {", "it isn't YAML"),
+            (
+                "audience: {a: b}\n---\nskip: OK",
+                "there's more than one document",
+            ),
             ("", "it isn't a map"),
             ("team", "it isn't a map"),
             ("audience: {}", "audience isn't a map from"),

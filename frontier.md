@@ -81,5 +81,6 @@ is mostly to write to a store, and `drive`. From here to 1.0:
 - It tells the model what a window is about, with the subject's topics, makes the call by
   whatever command is given, and turns the answer into records.
 - It reads and writes a subject's state directory, and tells whether a program drives it.
+- It reads a subject's settings, and sets the order and the pace of the model calls.
 - `scripts/release` releases the Rust version from `v1`, and GitHub builds the binaries for macOS
   and Linux.

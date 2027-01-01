@@ -400,42 +400,31 @@ impl Store {
         }
     }
 
-    /// The latest record of `subject` on the branch that this store adds to, if it has one that
-    /// can be read.
-    pub fn latest_own(&self, subject: &Subject) -> Result<Option<Record>, StoreError> {
+    /// The latest record that a window of `subject`'s session gave, on the branch that this store
+    /// adds to. Anything can have been added after it, such as a mark.
+    pub fn latest_of_window(&self, subject: &Subject) -> Result<Option<Record>, StoreError> {
         let (name, tip) = self.find_branch(None)?;
+        let subjects = BTreeSet::from([subject]);
+        let own = self.own_branch(&name, tip.as_deref(), &subjects)?;
+        let logs = self.own_logs(&own, subjects)?;
 
-        let branch = tip
-            .map(|commit| {
-                Ok::<_, StoreError>(Branch {
-                    name,
-                    subjects: self.subjects_in(&commit)?,
-                    commit,
-                })
-            })
-            .transpose()?
-            .filter(|branch| branch.subjects.contains(subject));
+        let has_end = |record: &Record| {
+            let source = record.source.as_ref();
 
-        let logs: Vec<OnBranch<'_, '_>> = branch
-            .iter()
-            .map(|branch| OnBranch { subject, branch })
-            .collect();
+            source.is_some_and(|source| source.end.is_some())
+        };
 
-        let contents: Vec<Vec<u8>> = self.contents(&logs).into_iter().collect::<Result<_, _>>()?;
-
-        Ok(contents.first().and_then(|log| {
-            let line = log.trim_ascii_end().rsplit(|&byte| byte == b'\n').next()?;
-
-            Record::read_stored(line).ok()
-        }))
+        Ok(logs
+            .values()
+            .flat_map(|log| log.rsplit(|&byte| byte == b'\n'))
+            .filter_map(|line| Record::read_stored(line).ok())
+            .find(has_end))
     }
 
-    /// The log of each of `subjects` for which `is_wanted` takes what some branch has of it, or
-    /// for which that can't be read.
-    pub fn logs_with<'a>(
+    /// The log of each of `subjects`, from every branch. One without a log has an empty one.
+    pub fn logs<'a>(
         &self,
         subjects: &'a BTreeSet<Subject>,
-        is_wanted: impl Fn(&Subject, &[u8]) -> bool,
     ) -> Result<BTreeMap<&'a Subject, Log>, StoreError> {
         let (branches, broken) = self.branches()?;
 
@@ -463,30 +452,8 @@ impl Store {
 
         Ok(of_branches
             .into_iter()
-            .filter(|(subject, of_branches)| {
-                let is_wanted = |of: &OfBranch| match &of.contents {
-                    Ok(contents) => is_wanted(subject, contents),
-                    Err(_) => true,
-                };
-
-                of_branches.iter().any(is_wanted)
-            })
             .map(|(subject, of_branches)| (subject, Log::new(of_branches)))
             .collect())
-    }
-
-    /// The log of each of `subjects`, from every branch. One without a log has an empty one.
-    pub fn logs<'a>(
-        &self,
-        subjects: &'a BTreeSet<Subject>,
-    ) -> Result<BTreeMap<&'a Subject, Log>, StoreError> {
-        let mut logs = self.logs_with(subjects, |_, _| true)?;
-
-        for subject in subjects {
-            logs.entry(subject).or_default();
-        }
-
-        Ok(logs)
     }
 }
 
@@ -843,67 +810,43 @@ mod tests {
     }
 
     #[test]
-    fn latest_own_is_the_last_line_of_the_branch_thats_checked_out() {
+    fn latest_of_window_is_the_last_one_of_the_branch_thats_checked_out() {
         let repo = Repo::new();
-        let record = |topic: &str| {
+        let line = |topic: &str, more: &str| {
             format!(
                 concat!(
                     r#"{{"time":"2026-12-01T12:00:00Z","subject":"alpha","type":"summary""#,
-                    r#","topic":"{}","title":"T","text":"T","audience":"team"}}"#
+                    r#","topic":"{}","title":"T","text":"T","audience":"team"{}}}"#
                 ),
-                topic
+                topic, more
             ) + "\n"
         };
+        let of_window = |topic| line(topic, r#","source":{"transcript":"t1","end":"m1"}"#);
         let latest = |subject: &str| {
-            let latest = open(&repo).latest_own(&Subject::parse(subject).unwrap());
+            let latest = open(&repo).latest_of_window(&Subject::parse(subject).unwrap());
 
-            latest.unwrap().map(|record| record.topic.to_string())
+            latest.map(|record| record.map(|record| record.topic.to_string()))
         };
 
-        assert_eq!(latest("alpha"), None);
+        assert_eq!(latest("alpha").unwrap(), None);
 
-        repo.commit("alpha/log.jsonl", &(record("one") + &record("two")));
+        // What came after it is no window's: one that a person added, and one that can't be read.
+        let log = of_window("one")
+            + &of_window("two")
+            + &line("three", r#","source":{"transcript":"t1"}"#)
+            + "{}\n";
+        repo.commit("alpha/log.jsonl", &log);
         repo.git(&["checkout", "-q", "-b", "laptop"]);
-        repo.commit("alpha/log.jsonl", &(record("one") + &record("three")));
+        repo.commit("alpha/log.jsonl", &(log.clone() + &of_window("four")));
         repo.git(&["checkout", "-q", "main"]);
 
-        assert_eq!(latest("alpha").as_deref(), Some("two"));
-        assert_eq!(latest("beta"), None);
+        assert_eq!(latest("alpha").unwrap().as_deref(), Some("two"));
+        assert_eq!(latest("beta").unwrap(), None);
 
-        repo.commit("alpha/log.jsonl", &(record("one") + "{}\n"));
+        // Nothing can be added to this one, so there's no use in going on.
+        repo.commit("alpha/log.jsonl", log.trim_end());
 
-        assert_eq!(latest("alpha"), None);
-    }
-
-    #[test]
-    fn logs_with_leaves_out_what_no_branch_has() {
-        let repo = Repo::new();
-        repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
-        repo.commit("beta/log.jsonl", "{\"b\":1}\n");
-        repo.git(&["checkout", "-q", "-b", "laptop"]);
-        repo.commit("beta/log.jsonl", "{\"a\":1}\n");
-
-        let subjects: BTreeSet<Subject> = ["alpha", "beta", "gamma"]
-            .map(|name| Subject::parse(name).unwrap())
-            .into();
-        let found = |text: &str| {
-            let logs = open(&repo)
-                .logs_with(&subjects, |_, log| {
-                    String::from_utf8_lossy(log).contains(text)
-                })
-                .unwrap();
-
-            logs.into_keys().map(Subject::as_str).collect::<Vec<_>>()
-        };
-
-        assert_eq!(found("\"a\""), ["alpha", "beta"]);
-        assert_eq!(found("\"b\""), ["beta"]);
-        assert_eq!(found("\"c\""), [] as [&str; 0]);
-
-        // A log that can't be read could have it.
-        repo.commit_damaged("gamma/log.jsonl");
-
-        assert_eq!(found("\"c\""), ["gamma"]);
+        assert!(matches!(latest("alpha"), Err(StoreError::HalfALine(_))));
     }
 
     #[test]

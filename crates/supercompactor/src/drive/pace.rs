@@ -56,7 +56,7 @@ impl Shutdown {
         let mut stage = lock(&self.stage);
 
         *stage = match *stage {
-            Stage::Running => Stage::Ending(clock::now() + self.patience),
+            Stage::Running => Stage::Ending(clock::now().saturating_add(self.patience)),
             Stage::Ending(_) | Stage::Over => Stage::Over,
         };
 
@@ -78,7 +78,7 @@ impl Shutdown {
 
     /// Sleeps for this long, or until it's asked to end.
     pub fn sleep(&self, time: Duration) {
-        let deadline = clock::now() + time;
+        let deadline = clock::now().saturating_add(time);
         let mut stage = lock(&self.stage);
 
         while *stage == Stage::Running
@@ -123,16 +123,7 @@ impl Backoff {
     }
 }
 
-/// What's known of the account that all calls use.
-#[derive(Debug)]
-struct Account {
-    backoff: Backoff,
-
-    /// When calls can be made again, after it failed.
-    again: Duration,
-}
-
-/// Who's waiting to make a call.
+/// Who's waiting to make a call, and for what.
 #[derive(Debug)]
 struct Line {
     /// How many more calls can be made at once.
@@ -141,6 +132,22 @@ struct Line {
     /// The tickets of those that wait, the first one in front.
     waiting: VecDeque<u64>,
     next_ticket: u64,
+
+    /// When calls can be made again, after the account that all of them use failed.
+    again: Duration,
+    backoff: Backoff,
+}
+
+impl Line {
+    /// How long it still is until calls can be made again.
+    fn pause(&self) -> Duration {
+        self.again.saturating_sub(clock::now())
+    }
+
+    /// Whether the next call is for whoever has `ticket`, and can be made now.
+    fn is_next(&self, ticket: u64) -> bool {
+        self.free > 0 && self.waiting.front() == Some(&ticket) && self.pause().is_zero()
+    }
 }
 
 /// The model calls of all subjects: only so many at once, and none for a while after one that
@@ -149,7 +156,6 @@ struct Line {
 pub struct Calls {
     line: Mutex<Line>,
     moved: Condvar,
-    account: Mutex<Account>,
 }
 
 /// The right to make a model call, until it's dropped.
@@ -172,33 +178,38 @@ impl Calls {
                 free: most,
                 waiting: VecDeque::new(),
                 next_ticket: 0,
+                again: Duration::ZERO,
+                backoff,
             }),
             moved: Condvar::new(),
-            account: Mutex::new(Account {
-                backoff,
-                again: Duration::ZERO,
-            }),
         }
     }
 
-    /// Waits in line for a place among the calls.
-    fn stand_in_line(&self, is_over: &impl Fn() -> bool) -> Option<Turn<'_>> {
+    /// Waits for the turn to make a call, and for the account to have recovered. Those that
+    /// asked first come first. Gives `None` once `is_over` says so.
+    pub fn wait_for_turn(&self, is_over: impl Fn() -> bool) -> Option<Turn<'_>> {
         let mut line = lock(&self.line);
         let ticket = line.next_ticket;
         line.next_ticket += 1;
         line.waiting.push_back(ticket);
 
-        let is_next = |line: &Line| line.free > 0 && line.waiting.front() == Some(&ticket);
+        while !is_over() && !line.is_next(ticket) {
+            let pause = line.pause();
+            let time = if pause.is_zero() {
+                STEP
+            } else {
+                pause.min(STEP)
+            };
 
-        while !is_over() && !is_next(&line) {
+            // Nobody else is kept from the line meanwhile.
             line = self
                 .moved
-                .wait_timeout(line, STEP)
+                .wait_timeout(line, time)
                 .map_or_else(|error| error.into_inner().0, |(line, _)| line);
         }
 
-        // It may not be over any more.
-        let has_turn = is_next(&line);
+        // It can have been over for only a moment.
+        let has_turn = line.is_next(ticket) && !is_over();
         line.waiting.retain(|waiting| *waiting != ticket);
 
         let turn = has_turn.then(|| {
@@ -213,34 +224,19 @@ impl Calls {
         turn
     }
 
-    /// Waits for the turn to make a call, and for the account to have recovered. Those that
-    /// asked first come first. Gives `None` once `is_over` says so.
-    pub fn wait_for_turn(&self, is_over: impl Fn() -> bool) -> Option<Turn<'_>> {
-        let turn = self.stand_in_line(&is_over)?;
-
-        while !is_over()
-            && let Some(left) = lock(&self.account).again.checked_sub(clock::now())
-            && !left.is_zero()
-        {
-            std::thread::sleep(left.min(STEP));
-        }
-
-        (!is_over()).then_some(turn)
-    }
-
     /// Takes in that the account failed, so that no call is made for a while. During such a
     /// while, it's still the same trouble, so it gets no longer.
     pub fn pause(&self) {
-        let mut account = lock(&self.account);
+        let mut line = lock(&self.line);
 
-        if account.again <= clock::now() {
-            account.again = clock::now() + account.backoff.take_delay();
+        if line.pause().is_zero() {
+            line.again = clock::now().saturating_add(line.backoff.take_delay());
         }
     }
 
     /// Takes in that a call went through.
     pub fn resume(&self) {
-        lock(&self.account).backoff.reset();
+        lock(&self.line).backoff.reset();
     }
 }
 
@@ -285,7 +281,7 @@ mod tests {
 
         assert!(shutdown.is_over());
 
-        let twice = Shutdown::new(LONG);
+        let twice = Shutdown::new(Duration::MAX);
         twice.ask();
         twice.ask();
 
@@ -308,6 +304,19 @@ mod tests {
         });
 
         assert!(clock::now() - before < LONG);
+    }
+
+    #[test]
+    fn is_next_is_whoever_came_first() {
+        let calls = calls(1, LONG);
+        let mut line = lock(&calls.line);
+        line.waiting.extend([3, 4]);
+
+        assert!(line.is_next(3) && !line.is_next(4));
+
+        line.free = 0;
+
+        assert!(!line.is_next(3));
     }
 
     #[test]
@@ -337,7 +346,9 @@ mod tests {
 
     #[test]
     fn wait_for_turn_waits_for_the_account() {
-        let calls = calls(1, SHORT);
+        // Long enough to tell a pause from one twice as long, however busy the computer is.
+        let pause = Duration::from_millis(500);
+        let calls = calls(1, pause);
         let waited = || {
             let before = clock::now();
             drop(calls.wait_for_turn(|| false).unwrap());
@@ -345,52 +356,102 @@ mod tests {
             clock::now() - before
         };
 
-        assert!(waited() < SHORT);
+        assert!(waited() < pause);
 
-        // The second one is during the first pause, and so changes nothing.
-        calls.pause();
         calls.pause();
 
         let first = waited();
-        assert!(first >= SHORT * 9 / 10 && first < SHORT * 2, "{first:?}");
+        assert!(first >= pause * 9 / 10 && first < pause * 2, "{first:?}");
 
         calls.pause();
-        assert!(waited() >= SHORT * 2 * 9 / 10);
+        assert!(waited() >= pause * 2 * 9 / 10);
 
         calls.resume();
         calls.pause();
-        assert!(waited() < SHORT * 2);
+        assert!(waited() < pause * 2);
     }
 
     #[test]
-    fn wait_for_turn_gives_none_that_isnt_free_if_its_over_only_for_a_moment() {
-        let calls = calls(1, SHORT);
-        let _turn = calls.wait_for_turn(|| false).unwrap();
-        let asked = AtomicUsize::new(0);
+    fn pause_counts_an_outage_once_while_others_wait() {
+        let pause = Duration::from_millis(500);
+        let calls = calls(3, pause);
+        let turns: Vec<Turn<'_>> = (0..3)
+            .map(|_| calls.wait_for_turn(|| false).unwrap())
+            .collect();
+        let before = clock::now();
 
-        assert!(
-            calls
-                .wait_for_turn(|| asked.fetch_add(1, Ordering::Relaxed) == 0)
-                .is_none()
-        );
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| calls.wait_for_turn(|| false).is_some());
+
+            for turn in turns {
+                calls.pause();
+                drop(turn);
+                std::thread::sleep(SHORT);
+            }
+
+            // It doesn't wait for whoever waits, either.
+            calls.resume();
+            assert!(clock::now() - before < pause);
+            assert!(waiting.join().unwrap());
+        });
+
+        let waited = clock::now() - before;
+        assert!(waited >= pause * 9 / 10 && waited < pause * 2, "{waited:?}");
+    }
+
+    #[test]
+    fn wait_for_turn_gives_none_if_its_over_only_for_a_moment() {
+        let once = || {
+            let asked = AtomicUsize::new(0);
+
+            move || asked.fetch_add(1, Ordering::Relaxed) == 0
+        };
+
+        // Another call is being made.
+        let busy = calls(1, LONG);
+        let _turn = busy.wait_for_turn(|| false).unwrap();
+
+        assert!(busy.wait_for_turn(once()).is_none());
+
+        // The account has failed.
+        let paused = calls(1, LONG);
+        paused.pause();
+
+        assert!(paused.wait_for_turn(once()).is_none());
+
+        // It's over for good, though it would be this one's turn.
+        assert!(calls(1, LONG).wait_for_turn(|| true).is_none());
     }
 
     #[test]
     fn wait_for_turn_gives_up_once_its_asked_to_end() {
-        let (calls, shutdown) = (calls(1, LONG), Shutdown::new(LONG));
-        let turn = calls.wait_for_turn(|| false).unwrap();
+        for is_account in [false, true] {
+            let (calls, shutdown) = (calls(1, LONG), Shutdown::new(LONG));
+            let turn = (!is_account).then(|| calls.wait_for_turn(|| false).unwrap());
 
-        std::thread::scope(|scope| {
-            let in_line = scope.spawn(|| calls.wait_for_turn(|| shutdown.is_asked()).is_none());
-            std::thread::sleep(SHORT);
-            shutdown.ask();
+            if is_account {
+                calls.pause();
+            }
 
-            assert!(in_line.join().unwrap());
-        });
+            let before = clock::now();
 
-        drop(turn);
+            std::thread::scope(|scope| {
+                let waiting: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| calls.wait_for_turn(|| shutdown.is_asked()).is_none()))
+                    .collect();
+                std::thread::sleep(SHORT);
+                shutdown.ask();
 
-        assert_eq!(lock(&calls.line).free, 1);
-        assert!(lock(&calls.line).waiting.is_empty());
+                assert!(waiting.into_iter().all(|waiting| waiting.join().unwrap()));
+            });
+
+            // None of them had to wait for another one.
+            assert!(clock::now() - before < STEP * 3, "{is_account}");
+
+            drop(turn);
+
+            assert_eq!(lock(&calls.line).free, 1);
+            assert!(lock(&calls.line).waiting.is_empty());
+        }
     }
 }
