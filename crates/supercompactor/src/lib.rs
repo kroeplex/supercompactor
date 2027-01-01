@@ -3,6 +3,7 @@
 
 pub mod json;
 pub mod time;
+pub mod clock;
 pub mod secrets;
 pub mod line;
 pub mod files;

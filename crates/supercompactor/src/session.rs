@@ -5,6 +5,7 @@
 //! documented contract, so this reads only the fields it needs.
 
 use std::fmt;
+use std::path::Path;
 use std::path::PathBuf;
 
 use crate::environment::Environment;
@@ -126,6 +127,9 @@ pub struct Session {
 
     /// When it was last active, in milliseconds since the epoch, or 0 if that isn't known.
     last_active: i64,
+
+    /// Where the record is that says so.
+    pub record: PathBuf,
 }
 
 /// The ID that `value` holds.
@@ -135,7 +139,7 @@ fn id(value: Value<'_>) -> Option<Id> {
 
 impl Session {
     /// The session with this ID that a record's JSON describes, or what's wrong with it.
-    fn parse(session: &Id, json: &[u8]) -> Result<Self, &'static str> {
+    fn parse(session: &Id, path: &Path, json: &[u8]) -> Result<Self, &'static str> {
         let record = Object::parse(json).ok_or("it isn't a JSON object")?;
 
         // `null` is the same as no value.
@@ -165,6 +169,7 @@ impl Session {
             current,
             prior,
             last_active,
+            record: path.to_path_buf(),
         })
     }
 
@@ -224,7 +229,7 @@ impl Records {
                 if let Some(place) = named
                     && let Some(json) = place.read()?
                 {
-                    let record = Session::parse(session, &json).map_err(|fault| {
+                    let record = Session::parse(session, place.path(), &json).map_err(|fault| {
                         SessionError::BrokenRecord {
                             path: place.path().to_path_buf(),
                             fault,
@@ -259,8 +264,6 @@ impl Records {
 mod tests {
     use super::*;
 
-    use std::path::Path;
-
     use crate::projects::Projects;
     use crate::testing;
 
@@ -278,7 +281,7 @@ mod tests {
 
     /// What `local_1`'s record, with this JSON, says.
     fn parse(json: &str) -> Result<Session, &'static str> {
-        Session::parse(&id("local_1"), json.as_bytes())
+        Session::parse(&id("local_1"), Path::new("local_1.json"), json.as_bytes())
     }
 
     fn session(current: &str, prior: &[&str]) -> Session {
@@ -287,6 +290,7 @@ mod tests {
             current: Some(id(current)),
             prior: prior.iter().map(|text| id(text)).collect(),
             last_active: 0,
+            record: "local_1.json".into(),
         }
     }
 
@@ -343,6 +347,7 @@ mod tests {
             parse(json).unwrap(),
             Session {
                 last_active: 1_796_126_400_000,
+                record: "local_1.json".into(),
                 ..session("c3", &["a1", "b2"])
             }
         );

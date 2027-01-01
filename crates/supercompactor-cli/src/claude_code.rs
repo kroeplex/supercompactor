@@ -5,6 +5,7 @@ pub mod transcript;
 pub mod stops;
 pub mod turns;
 pub mod call;
+pub mod drive;
 
 use std::process::ExitCode;
 
@@ -43,6 +44,13 @@ pub enum Command {
     /// {"records": [...], "usage": {...}}. It exits with 75 if the account or the service failed,
     /// such as for a rate limit, and with 77 if the model's safeguards stopped the call.
     Call(call::CallArguments),
+
+    /// Summarize sessions as they go on, with a model call for each part.
+    ///
+    /// It follows each subject whose state directory has a driver.yaml. When a turn of its
+    /// session ends, it has a model summarize what's new, and adds the records to the store. It
+    /// runs until it's stopped.
+    Drive(drive::DriveArguments),
 }
 
 pub fn run(command: &Command, environment: &Environment) -> anyhow::Result<ExitCode> {
@@ -51,5 +59,6 @@ pub fn run(command: &Command, environment: &Environment) -> anyhow::Result<ExitC
         Command::Stops(arguments) => stops::run(arguments, environment),
         Command::Turns(arguments) => turns::run(arguments, environment),
         Command::Call(arguments) => call::run(arguments, environment),
+        Command::Drive(arguments) => drive::run(arguments, environment),
     }
 }

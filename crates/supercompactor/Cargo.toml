@@ -28,12 +28,18 @@ regex = "1"
 # An empty directory for each model call.
 tempfile = "3.27.0"
 
+# A subject's settings.
+yaml-rust2 = { version = "0.13", default-features = false }
+
+# What a long-running command says of what it does.
+log = "0.4"
+
 # The error types, as the style guide has them in a library.
 thiserror = "2"
 
 # Ending a program with all that it started.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "time"] }
 
 [dev-dependencies]
 # Made-up keys and tokens.

@@ -37,6 +37,11 @@ pub fn name(session: &Id) -> Text {
     known(session.as_str())
 }
 
+/// Each stop in a session's transcripts, as a mark lists it.
+pub fn find(history: &History<'_>) -> Vec<Evidence> {
+    history.stops().stops.iter().map(evidence).collect()
+}
+
 /// Takes in the stops in a session's transcripts. Gives what changed, to record at `now`, or
 /// `None` if nothing did.
 pub fn scan(
@@ -45,11 +50,9 @@ pub fn scan(
     history: &History<'_>,
     now: Moment,
 ) -> Option<Change> {
-    let stops = history.stops();
-    let found: Vec<Evidence> = stops.stops.iter().map(evidence).collect();
-    let is_live = stops.state == Some(State::Contaminated);
+    let is_live = history.stops().state == Some(State::Contaminated);
 
-    marks.update(&name(session), &found, is_live, now)
+    marks.update(&name(session), &find(history), is_live, now)
 }
 
 #[cfg(test)]

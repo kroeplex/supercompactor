@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::claude::CallError;
+use crate::command_line::CommandLine;
 use crate::process;
 use crate::process::Ends;
 
@@ -56,32 +57,26 @@ impl Files {
     }
 }
 
-/// The command that makes a call. In it, `{instructions}` and `{schema}` stand for the
-/// files with the system prompt and with the answer's JSON schema.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Template {
-    pub program: String,
-    pub arguments: Vec<String>,
-}
+/// The command that makes a call, where `{instructions}` and `{schema}` stand for the files with
+/// the system prompt and with the answer's JSON schema.
+fn fill(command: &CommandLine, files: &Files) -> Command {
+    let fill = |text: &String| {
+        text.replace("{instructions}", &files.instructions.to_string_lossy())
+            .replace("{schema}", &files.schema.to_string_lossy())
+    };
 
-impl Template {
-    fn command(&self, files: &Files) -> Command {
-        let fill = |text: &str| {
-            text.replace("{instructions}", &files.instructions.to_string_lossy())
-                .replace("{schema}", &files.schema.to_string_lossy())
-        };
+    let filled = CommandLine {
+        program: fill(&command.program),
+        arguments: command.arguments.iter().map(fill).collect(),
+    };
 
-        let mut command = Command::new(fill(&self.program));
-        command.args(self.arguments.iter().map(|argument| fill(argument)));
-
-        command
-    }
+    filled.command()
 }
 
 /// Makes a call with this prompt. It's ended, with all that it started, if it takes
 /// longer than `timeout`, or once `is_over` says so.
 pub fn call(
-    template: &Template,
+    command: &CommandLine,
     prompt: String,
     timeout: Duration,
     is_over: impl Fn() -> bool,
@@ -93,7 +88,7 @@ pub fn call(
     let is_late = || Instant::now() >= deadline;
 
     let finished = process::run(
-        template.command(&files),
+        fill(command, &files),
         prompt.into_bytes(),
         Ends::Group,
         || is_late() || is_over(),
@@ -140,7 +135,7 @@ mod tests {
 
     /// A call that runs this script, with a timeout of this many seconds.
     fn run(script: &str, seconds: u64) -> Result<Answer, CallError> {
-        let template = Template {
+        let command = CommandLine {
             program: "sh".to_owned(),
             arguments: ["-c", script, "sh", "{instructions}", "--schema={schema}"]
                 .map(str::to_owned)
@@ -148,7 +143,7 @@ mod tests {
         };
 
         call(
-            &template,
+            &command,
             "The prompt".to_owned(),
             Duration::from_secs(seconds),
             || false,
@@ -204,21 +199,21 @@ mod tests {
         assert!(matches!(late, CallError::Failed(_)));
         assert_eq!(late.to_string(), "the call timed out after 0 s");
 
-        let template = Template {
+        let command = CommandLine {
             program: "sleep".to_owned(),
             arguments: vec!["60".to_owned()],
         };
-        let over = call(&template, String::new(), Duration::from_secs(60), || true);
+        let over = call(&command, String::new(), Duration::from_secs(60), || true);
         assert!(matches!(over, Err(CallError::Ended)));
     }
 
     #[test]
     fn call_fails_without_its_program() {
-        let template = Template {
+        let command = CommandLine {
             program: "/nowhere/model".to_owned(),
             arguments: Vec::new(),
         };
-        let missing = call(&template, String::new(), Duration::from_secs(60), || false);
+        let missing = call(&command, String::new(), Duration::from_secs(60), || false);
 
         assert!(matches!(missing, Err(CallError::Io { .. })));
     }
