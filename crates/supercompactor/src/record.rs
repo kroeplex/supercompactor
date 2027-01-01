@@ -106,7 +106,7 @@ pub struct Mark {
     pub reason: Slug,
     pub state: State,
 
-    /// Everything that was noticed so far, in order.
+    /// Everything that was noticed so far, in no particular order.
     pub evidence: Vec<Evidence>,
 
     /// The person who cleared the mark or held the session.
