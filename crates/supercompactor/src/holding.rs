@@ -1,4 +1,4 @@
-//! Since when marked sessions are held, as it's set on this machine.
+//! Since when marked sessions are held, as it's set on this machine, and the record of it.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -7,7 +7,13 @@ use crate::environment::Environment;
 use crate::environment::NoHome;
 use crate::files::Place;
 use crate::files::Unreadable;
+use crate::name::Slug;
+use crate::name::Subject;
+use crate::record::Kind;
+use crate::record::Record;
+use crate::record::Text;
 use crate::time;
+use crate::time::Moment;
 
 /// The variable that says since when.
 const VARIABLE: &str = "SUPERCOMPACTOR_ENFORCE_FLAGS_FROM";
@@ -62,6 +68,21 @@ pub fn setting(environment: &Environment) -> Setting {
         })
     })
     .transpose()
+}
+
+/// The record that marked sessions are held since `switched_on`.
+pub fn to_record(subject: &Subject, switched_on: Moment, audience: &Text, now: Moment) -> Record {
+    let kind = Kind::Holding {
+        enforce_from: switched_on,
+    };
+    let text = |text: &str| Text::parse(text).unwrap_or_else(Text::unknown);
+
+    Record {
+        topic: Slug::HOLDING,
+        title: text("Holding flagged sessions"),
+        text: text(&format!("Flagged sessions are held from {switched_on} on.")),
+        ..Record::new(subject, kind, audience, now)
+    }
 }
 
 #[cfg(test)]
@@ -158,5 +179,24 @@ mod tests {
                 assert!(matches!(from_file(home.path()), Err(Unsure::Unreadable(_))));
             }
         }
+    }
+
+    #[test]
+    fn to_record_gives_one_that_can_be_read_back() {
+        let moment = |text| Moment::parse(text).unwrap();
+        let [now, since] = ["2026-12-03T00:00:00Z", "2026-12-01T00:00:00Z"].map(moment);
+        let subject = Subject::parse("alpha").unwrap();
+        let record = to_record(&subject, since, &Text::parse("team").unwrap(), now);
+        let read = Record::read_stored(record.to_json().as_str().as_bytes()).unwrap();
+
+        assert_eq!(read, record);
+        assert_eq!(
+            read.kind,
+            Kind::Holding {
+                enforce_from: since
+            }
+        );
+        assert_eq!(read.topic.as_str(), "holding");
+        assert!(read.text.as_str().contains("2026-12-01T00:00:00Z"));
     }
 }
