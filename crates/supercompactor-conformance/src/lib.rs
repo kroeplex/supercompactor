@@ -9,3 +9,4 @@ pub mod record;
 pub mod store;
 pub mod secrets;
 pub mod session;
+pub mod marks;
