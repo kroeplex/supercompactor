@@ -663,19 +663,22 @@ fn append_needs_a_store() {
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_lets_git_pack_the_store() {
-    for (is_on, packs) in [("true", true), ("false", false)] {
+    for (is_on, packs) in [(None, true), (Some("true"), true), (Some("false"), false)] {
         Harness::test(|harness| {
             let store = Store::new(harness);
 
             // As soon as there's anything to pack, and before the append is done.
             for (setting, value) in [
-                ("maintenance.auto", is_on),
                 ("maintenance.gc.enabled", "false"),
                 ("maintenance.loose-objects.enabled", "true"),
                 ("maintenance.loose-objects.auto", "1"),
                 ("maintenance.autoDetach", "false"),
             ] {
                 store.git(&["config", setting, value]);
+            }
+
+            if let Some(is_on) = is_on {
+                store.git(&["config", "maintenance.auto", is_on]);
             }
 
             store.append(&[record::record(&serde_json::json!({}))]);

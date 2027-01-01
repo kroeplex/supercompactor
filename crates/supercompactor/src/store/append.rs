@@ -574,6 +574,7 @@ mod tests {
 
         add(&repo, std::slice::from_ref(&first));
         repo.commit("alpha/notes.txt", "Mine");
+        repo.commit("alpha/more/notes.txt", "Mine");
         let cursor = add(&repo, &more);
 
         assert_eq!(repo.git(&["rev-parse", "main"]), cursor);
@@ -581,6 +582,7 @@ mod tests {
             messages(&repo, "main"),
             [
                 "beta: decision parser; alpha: backfill summary notes",
+                "A commit",
                 "A commit",
                 "alpha: summary notes"
             ]
@@ -592,6 +594,7 @@ mod tests {
                 .join("\n")
         );
         assert_eq!(repo.git(&["show", "main:alpha/notes.txt"]), "Mine");
+        assert_eq!(repo.git(&["show", "main:alpha/more/notes.txt"]), "Mine");
         assert_eq!(repo.git(&["status", "--porcelain"]), "");
     }
 
@@ -713,6 +716,12 @@ mod tests {
             "git can't read alpha/log.jsonl on main"
         );
 
+        // It doesn't matter to another subject, and nor does another file beside a log.
+        repo.commit("beta/notes.txt", "Mine");
+        repo.lose("main:beta/notes.txt");
+
+        add(&repo, &records[..1]);
+
         repo.git(&["rm", "-q", "--cached", "alpha/log.jsonl"]);
         std::fs::remove_dir_all(repo.path().join("alpha")).unwrap();
         repo.commit("alpha", "Mine");
@@ -799,7 +808,7 @@ mod tests {
         );
 
         add(&repo, &[of("alpha"), of("beta")]);
-        repo.git(&["config", "core.ignorecase", "false"]);
+        repo.git(&["config", "--unset", "core.ignorecase"]);
         append(&repo, &[of("Alpha")]).unwrap();
 
         assert_eq!(
@@ -949,6 +958,26 @@ mod tests {
                 "alpha: still needs_user deploy",
                 "alpha: needs_user deploy",
             ]
+        );
+    }
+
+    /// A summary says something new each time.
+    #[test]
+    fn append_calls_only_an_ask_repeated() {
+        let repo = repo();
+        let batch = |minute| {
+            [
+                json(minute, "alpha", "summary", "notes", ""),
+                json(minute, "alpha", "needs_user", "deploy", ""),
+            ]
+        };
+
+        add(&repo, &batch(0));
+        add(&repo, &batch(1));
+
+        assert_eq!(
+            messages(&repo, "main")[0],
+            "alpha: summary notes; alpha: still needs_user deploy"
         );
     }
 

@@ -173,3 +173,41 @@ impl Git {
         self.repo.join(".git")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testing::Repo;
+
+    #[test]
+    fn add_leaves_a_ref_that_has_moved_on() {
+        let repo = Repo::new();
+        repo.git(&["config", "user.name", "Ada"]);
+        repo.git(&["config", "user.email", "ada@example.com"]);
+
+        let git = Git::new(repo.path());
+        let lock = File::create(repo.path().join("lock")).unwrap();
+        let before = repo.commit("notes.txt", "First");
+        let now = repo.commit("notes.txt", "Second");
+
+        let commit = || NewCommit {
+            message: "Late".to_owned(),
+            files: Files::None,
+        };
+
+        for parent in [None, Some(&*before)] {
+            let error = git.add("refs/heads/main", parent, &[commit()], &lock);
+
+            assert!(error.is_err());
+            assert_eq!(repo.git(&["rev-parse", "main"]), now);
+        }
+
+        let tip = git
+            .add("refs/heads/main", Some(&now), &[commit(), commit()], &lock)
+            .unwrap();
+
+        assert_eq!(repo.git(&["rev-parse", "main"]), tip);
+        assert_eq!(repo.git(&["rev-parse", "main~2"]), now);
+    }
+}

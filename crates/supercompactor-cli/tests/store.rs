@@ -1,4 +1,5 @@
-//! `append`, for what only shows when the program itself is killed.
+//! What the program does with a store, where the Python does something else, so that the suite can't
+//! ask for it.
 #![cfg(unix)]
 
 use std::fs::Permissions;
@@ -39,11 +40,11 @@ fn program(directory: &Path, arguments: &[&str]) -> Command {
     program
 }
 
-/// Starts to add a record with this text.
+/// Starts to add a question with this text.
 fn start_append(directory: &Path, text: &str) -> Child {
     let input = directory.join(text);
     let record = format!(
-        r#"{{"subject":"alpha","type":"summary","topic":"notes","title":"Notes","text":"{text}","audience":"team"}}"#
+        r#"{{"subject":"alpha","type":"needs_user","topic":"notes","title":"Notes","text":"{text}","audience":"team","action":"Answer it"}}"#
     );
     std::fs::write(&input, record).unwrap();
 
@@ -52,6 +53,27 @@ fn start_append(directory: &Path, text: &str) -> Child {
         .stdout(Stdio::null())
         .spawn()
         .unwrap()
+}
+
+/// The others can still be waited on, but a reader has to know that one is missing.
+#[test]
+fn needs_refs_prints_the_others_and_fails_if_one_cant_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    let made = program(directory, &["init", "store"]).status().unwrap();
+    let appended = start_append(directory, "first").wait().unwrap();
+
+    assert!(made.success());
+    assert!(appended.success());
+
+    std::fs::write(directory.join("store/.git/refs/needs/other"), "gone\n").unwrap();
+    let finished = program(directory, &["needs-refs"]).output().unwrap();
+    let error = String::from_utf8(finished.stderr).unwrap();
+
+    assert_eq!(finished.status.code(), Some(1));
+    assert!(finished.stdout.starts_with(b"refs/needs/main "));
+    assert!(error.contains("refs/needs/other"), "{error}");
 }
 
 /// What an append started is finished even if the append is killed. So the next one waits for that,
