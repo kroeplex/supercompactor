@@ -396,11 +396,11 @@ in a task of its own:
   stops the task until the process restarts.
 - **Failure:** a failed wake, or a wait that fails otherwise, writes the error
   and its time to `STATE/driver-error`, on one line, and retries after a delay
-  doubling from 30 seconds up to an hour. A wake that succeeds removes the
-  file. Every fifth failure in a row of the same window logs an error. A failed
-  call that's the account's also pauses every call not yet started, queued
-  ones included, by the same doubling, until a call succeeds; failures during
-  a pause don't lengthen it.
+  doubling from 30 seconds (`--retry-delay`) up to an hour (`--max-retry-delay`).
+  A wake that succeeds removes the file. Every fifth failure in a row of the
+  same window logs an error. A failed call that's the account's also pauses
+  every call not yet started, queued ones included, by the same doubling, until
+  a call succeeds; failures during a pause don't lengthen it.
 - **A call is retried only after a failure that's the account's,** which is
   temporary: Claude Code's own error for a login, quota, rate limit,
   overload, 502 or 503, or a connection that failed. A call the model's
@@ -523,7 +523,7 @@ batch, and nothing is appended.
 | `contamination hold --subject S --session SESSION [--by WHO] [--since TIME]` | Hold a session on its standing mark, as a stop after the switch-on would; without `--by`, only from a terminal. |
 | `claude-code turns SESSION [--after ID] [--from TIME] [--until TIME] [--max-chars N] [--subject S]` | Print the condensed turns, then `next: --after ID`; a read cut short by the size limit says so, and a held session prints only when it was stopped. |
 | `claude-code wait SESSION --state STATE [--skip REGEX] [--ack SEQ] [--botwatch PATH]` | Wait with botwatch as a summarizer does, sleeping through routine turns, and exit 75 once the config watches a transcript the subject has left. |
-| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--botwatch PATH] [--on-contamination COMMAND] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
+| `claude-code drive [--states DIR] [--call COMMAND] [--max-chars N] [--concurrency N] [--call-timeout DURATION] [--rescan DURATION] [--retry-delay DURATION] [--max-retry-delay DURATION] [--botwatch PATH] [--on-contamination COMMAND] [--on-flag COMMAND]` | Summarize every subject whose state directory has a `driver.yaml`, one model call per window, until stopped. |
 | `claude-code call --instructions FILE --schema FILE [--model M] [--claude PATH] [--config-dir DIR]` | Make `drive`'s model call with Claude Code in print mode; exit 75 for a failure that's the account's, and 77 for a call the model's safeguards stopped. |
 | `status [--states DIR] [--subject S… \| --all] [--stale DURATION] [--roll-at TOKENS] [--json]` | Show whether each subject's summarizer is keeping up, and whether it's due to roll to a fresh session. |
 
