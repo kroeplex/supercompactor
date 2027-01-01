@@ -291,6 +291,24 @@ async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> 
     ]
 
 
+async def test_check_subject__a_broken_session_record(
+    tmp_path: Path, options: _status.Options
+) -> None:
+    store = await GitStore.init(tmp_path / 'store')
+    stop = _record.Evidence(message='r1', time='2026-12-01T12:01:00Z', transcript='b')
+    await store.append(
+        [_flagging.make_record('alpha', 'local_1', 'contaminated', [stop], 'team')]
+    )
+    assert options.sessions_dir is not None
+    record = write_session(options.sessions_dir, 'other', sessionId='local_1')
+    record.write_text('{')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert status.note == f'{record} isn\'t a session record'
+    (flag,) = status.flags
+    assert flag.transcripts == ('b', 'local_1-0')
+
+
 async def _append_raw(store: GitStore, line: str) -> None:
     """Commit ``line`` to ``alpha``'s log, as another program would."""
     await store.append([make_record()])
@@ -676,7 +694,7 @@ async def test_check_subject__an_older_current_transcript_read_to_its_end_is_ok(
         pytest.param(
             {'session': 'local_7'},
             'unknown',
-            'no readable session record',
+            'no session record',
             id='unknown-session',
         ),
         pytest.param(
@@ -695,7 +713,7 @@ async def test_check_subject__an_older_current_transcript_read_to_its_end_is_ok(
         pytest.param(
             {'session': 'local_1', 'cursor': 'a2', 'summarizer': 'local_7'},
             'ok',
-            'context unknown: no readable session record',
+            'context unknown: no session record',
             id='unknown-summarizer',
         ),
         pytest.param(

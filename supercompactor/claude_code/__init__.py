@@ -24,6 +24,7 @@ from ._sessions import find_projects_dir
 from ._sessions import find_session
 from ._sessions import find_sessions_pattern
 from ._sessions import find_transcript
+from ._sessions import list_known_transcripts
 from ._sessions import list_transcripts
 from ._turns import REFUSAL_SUBTYPES
 from ._turns import Stamp
@@ -63,6 +64,7 @@ __all__ = [
     'find_session',
     'find_sessions_pattern',
     'find_transcript',
+    'list_known_transcripts',
     'list_transcripts',
     'make_claude_command',
     'read_context',
