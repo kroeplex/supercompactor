@@ -7,11 +7,16 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::git;
+use crate::history::History;
+use crate::id::Id;
+use crate::index::Index;
+use crate::index::cache::Cache;
 use crate::index::follow::Findings;
 use crate::index::follow::Followed;
 use crate::line::Entry;
 use crate::line::Line;
 use crate::line::Lines;
+use crate::projects::Transcript;
 
 /// What `read` gives for the entry that `json`, on one line, is.
 pub fn with_entry<T>(json: &str, read: impl FnOnce(&Entry<'_>) -> T) -> T {
@@ -88,9 +93,67 @@ pub fn prompt(id: &str, day: u32) -> String {
     message("user", id, day, r#""content": "Ship it.""#)
 }
 
+/// The final reply of a turn.
+pub fn last_reply(id: &str, day: u32) -> String {
+    message("assistant", id, day, r#""stop_reason": "end_turn""#)
+}
+
 /// A reply that the model's safeguards stopped.
 pub fn stopped_reply(id: &str, day: u32) -> String {
     message("assistant", id, day, r#""stop_reason": "refusal""#)
+}
+
+/// A session with these transcripts, whose IDs are `t1`, `t2` and so on. Each of its
+/// subagents' has the ID of its transcript, a hyphen and its number.
+pub struct Session {
+    pub indexes: Vec<Index>,
+
+    /// Holds the transcripts, which are removed with it.
+    _tree: tempfile::TempDir,
+}
+
+impl Session {
+    /// One whose transcripts have these lines, and no subagents.
+    pub fn new(transcripts: &[&[String]]) -> Self {
+        let none = vec![[].as_slice(); transcripts.len()];
+
+        Self::with_subagents(&transcripts.iter().copied().zip(none).collect::<Vec<_>>())
+    }
+
+    /// One with these lines in each transcript and in each of its subagents'.
+    pub fn with_subagents(transcripts: &[(&[String], &[&[String]])]) -> Self {
+        let tree = tempfile::tempdir().unwrap();
+        let file = |name: &str, lines: &[String]| {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+
+            write(&tree.path().join(format!("{name}.jsonl")), &text)
+        };
+
+        let open = |(number, (lines, subagents)): (usize, &(&[String], &[&[String]]))| {
+            let id = format!("t{}", number + 1);
+
+            let transcript = Transcript {
+                id: Id::parse(&id).unwrap(),
+                path: Some(file(&id, lines)),
+                subagents: (1..)
+                    .zip(*subagents)
+                    .map(|(number, lines)| file(&format!("{id}-{number}"), lines))
+                    .collect(),
+            };
+
+            Cache(None).open(&transcript).unwrap()
+        };
+
+        Self {
+            indexes: transcripts.iter().enumerate().map(open).collect(),
+            _tree: tree,
+        }
+    }
+
+    /// What its transcripts say together.
+    pub fn history(&self) -> History<'_> {
+        History::of(&self.indexes)
+    }
 }
 
 /// Makes choices, the same ones for the same seed.
