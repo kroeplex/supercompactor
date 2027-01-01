@@ -14,6 +14,7 @@ use supercompactor::holding;
 use supercompactor::index::message::MessageId;
 use supercompactor::name::Subject;
 use supercompactor::readable;
+use supercompactor::readable::Logs;
 use supercompactor::readable::Readable;
 use supercompactor::store::Store;
 use supercompactor::time;
@@ -62,7 +63,8 @@ pub struct TurnsArguments {
     #[arg(long, value_name = "DIR")]
     store: Option<PathBuf>,
 
-    /// The session's subject, whose log in the store counts if none has a mark on the session.
+    /// The session's subject. Its log in the store says since when marked sessions are held, and
+    /// whether this one is, if no log has a mark on it. Without it, all logs do.
     #[arg(long, value_parser = parse_subject)]
     subject: Option<Subject>,
 }
@@ -82,9 +84,9 @@ impl TurnsArguments {
             let store = Store::open(&store)?;
             let subjects = store.subjects()?;
             let logs = store.logs(&subjects)?;
-            let relevant = readable::relevant(&logs, self.subject.as_ref(), session);
+            let logs = Logs::of(session, &logs, self.subject.as_ref());
 
-            readable::readable(Some(&relevant), &setting, session, history)
+            readable::readable(Some(&logs), &setting, session, history)
         } else {
             readable::readable(None, &setting, session, history)
         };

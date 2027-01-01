@@ -449,7 +449,7 @@ impl<'a> Marks<'a> {
     }
 
     /// Since when marked sessions are held: the earlier of what the log and the setting say.
-    fn switched_on(&self) -> Option<DateTime<Utc>> {
+    pub fn switched_on(&self) -> Option<DateTime<Utc>> {
         self.recorded.into_iter().chain(self.set()).min()
     }
 
