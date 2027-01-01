@@ -548,8 +548,10 @@ fn append_runs_no_hooks() {
                  [hook \"mine\"]\n\tcommand = touch ~/ran\n\tevent = {events}\n"
             ),
         );
-        Store::new(harness).append(std::slice::from_ref(&ask));
+        let store = Store::new(harness);
+        store.append(std::slice::from_ref(&ask));
 
+        assert_eq!(store.read(&[]).len(), 1);
         assert!(!harness.path("ran").exists());
     });
 
@@ -558,6 +560,7 @@ fn append_runs_no_hooks() {
         write_hooks(harness, "store/.git/hooks");
         store.append(std::slice::from_ref(&ask));
 
+        assert_eq!(store.read(&[]).len(), 1);
         assert!(!harness.path("ran").exists());
     });
 }
