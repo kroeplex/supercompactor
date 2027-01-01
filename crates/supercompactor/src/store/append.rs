@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::git::Files;
@@ -50,7 +51,7 @@ pub enum Problem {
     #[error("{subject}: every ask counts as a new one: {error}")]
     Repeats {
         subject: Subject,
-        error: UnreadableLog,
+        error: Arc<UnreadableLog>,
     },
 
     #[error("the files in the store's directory don't have the new records yet: {0}")]
@@ -279,10 +280,12 @@ impl Store {
             .map(|record| record.subject.clone())
             .collect();
 
-        let mut problems = Vec::new();
-        let mut lines: BTreeMap<&Subject, [Vec<LogLine>; 2]> = BTreeMap::new();
+        let logs = self.logs(&asking)?;
 
-        for (subject, log) in self.logs(&asking)? {
+        let mut problems = Vec::new();
+        let mut lines: BTreeMap<&Subject, (Vec<LogLine>, &[LogLine])> = BTreeMap::new();
+
+        for (&subject, log) in &logs {
             match log.whole() {
                 Ok(merged) => {
                     let own = own.get(subject).map(Vec::as_slice).unwrap_or_default();
@@ -290,7 +293,7 @@ impl Store {
                         .filter_map(Result::ok)
                         .collect();
 
-                    lines.insert(subject, [own, merged]);
+                    lines.insert(subject, (own, merged));
                 }
 
                 // Nothing counts as repeated then.
@@ -303,7 +306,7 @@ impl Store {
 
         let mut views: BTreeMap<&Subject, [Latest<'_>; 2]> = lines
             .iter()
-            .map(|(subject, lines)| (*subject, lines.each_ref().map(|lines| Latest::of(lines))))
+            .map(|(subject, (own, merged))| (*subject, [Latest::of(own), Latest::of(merged)]))
             .collect();
 
         let mut are_repeated = Vec::new();
