@@ -7,4 +7,5 @@ mod drive;
 mod git;
 mod holding;
 mod readable;
+mod settings;
 mod status;

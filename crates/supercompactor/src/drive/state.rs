@@ -17,7 +17,8 @@ use crate::files::Unreadable;
 use crate::name::Subject;
 use crate::time::Moment;
 
-/// The subject's settings. Only a directory that has them is driven.
+/// The subject's settings. Only a directory that has them is driven. Beside the directories, a
+/// file with this name has the settings for all subjects.
 pub const CONFIG: &str = "driver.yaml";
 
 /// The ID of the session that the subject is.
@@ -208,6 +209,16 @@ pub enum Locking {
     Stopped,
 }
 
+/// The text of the file at `path`, as it is, or `None` if there's no file.
+pub fn read_text(path: &Path) -> Result<Option<String>, StateError> {
+    let text = Place::new(path).read()?.map(String::from_utf8);
+
+    text.transpose().map_err(|error| StateError::Io {
+        path: path.to_path_buf(),
+        error: io::Error::new(ErrorKind::InvalidData, error),
+    })
+}
+
 /// A subject's state directory, to look at.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StateDirectory {
@@ -238,27 +249,17 @@ impl StateDirectory {
         Ok(Place::new(&self.path(name)).read()?.is_some())
     }
 
-    /// The text of the file `name`, as it is, or `None` if there's no file.
-    fn text(&self, name: &str) -> Result<Option<String>, StateError> {
-        let text = Place::new(&self.path(name)).read()?.map(String::from_utf8);
-
-        text.transpose().map_err(|error| StateError::Io {
-            path: self.path(name),
-            error: io::Error::new(ErrorKind::InvalidData, error),
-        })
-    }
-
     /// The value that the file `name` has, without the space around it, or `None` if that's
     /// nothing.
     pub fn read(&self, name: &str) -> Result<Option<String>, StateError> {
-        let text = self.text(name)?.unwrap_or_default();
+        let text = read_text(&self.path(name))?.unwrap_or_default();
 
         Ok(Some(text.trim().to_owned()).filter(|value| !value.is_empty()))
     }
 
-    /// The subject's settings as they're written, since indentation means something in them.
-    pub fn config(&self) -> Result<Option<String>, StateError> {
-        self.text(CONFIG)
+    /// The files with the subject's settings, its own and the one for all subjects.
+    pub fn configs(&self) -> [PathBuf; 2] {
+        [self.path(CONFIG), self.path.with_file_name(CONFIG)]
     }
 
     /// Whether a program drives the subject. This doesn't keep another one from looking too.
@@ -410,15 +411,16 @@ mod tests {
     }
 
     #[test]
-    fn config_keeps_the_indentation() {
+    fn read_text_keeps_the_indentation() {
         let (_tree, state) = state();
-        let config = "   audience:\n     team: The team\n";
+        let [config, _] = state.configs();
+        let text = "   audience:\n     team: The team\n";
 
-        assert_eq!(state.config().unwrap(), None);
+        assert_eq!(read_text(&config).unwrap(), None);
 
-        std::fs::write(state.path(CONFIG), config).unwrap();
+        std::fs::write(&config, text).unwrap();
 
-        assert_eq!(state.config().unwrap().as_deref(), Some(config));
+        assert_eq!(read_text(&config).unwrap().as_deref(), Some(text));
     }
 
     #[cfg(unix)]

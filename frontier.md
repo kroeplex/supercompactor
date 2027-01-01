@@ -13,9 +13,9 @@ and when anything about a stopped session is in doubt, it holds the session.
 
 ## In view
 
-**What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable` and `log` are there, and
-the current names and `since` in `status`. Any ID of a session and the settings for every
-subject are next, and `pause` and `resume`.
+**What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable`, `log`, the settings for
+every subject, `drive --check`, and the current names and `since` in `status` are there. Any ID of
+a session is next, and `pause` and `resume`.
 
 ## Next
 
@@ -81,7 +81,8 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
   whatever command is given, and turns the answer into records.
 - It reads and writes a subject's state directory, and tells whether a program drives it. `drive`
   keeps there since when the subject fails, and when it let go of it.
-- It reads a subject's settings, and sets the order and the pace of the model calls.
+- It reads a subject's settings, with what they leave to the ones for all subjects, and sets the
+  order and the pace of the model calls. `drive --check` only says what's wrong with any of them.
 - It drives every subject: it waits for the next turn of each session, and has the model summarize
   what's new.
 - What came of a call is kept in the state directory until it's carried out, so that neither a stop

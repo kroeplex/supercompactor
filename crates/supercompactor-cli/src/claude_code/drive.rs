@@ -22,9 +22,11 @@ use supercompactor::drive::pace::Shutdown;
 use supercompactor::drive::shared::Options;
 use supercompactor::environment::Environment;
 use supercompactor::index::cache::Cache;
+use supercompactor::secrets;
 
 use crate::claude_code::session::DirectoryArguments;
 use crate::contamination::scan::ListenerArguments;
+use crate::output;
 use crate::usage;
 use crate::usage::StoreArguments;
 use crate::usage::UsageError;
@@ -89,6 +91,11 @@ pub struct DriveArguments {
     #[arg(long, value_name = "DURATION", default_value = "2m", value_parser = usage::parse_duration)]
     stop_timeout: Duration,
 
+    /// Only say what's wrong with the settings, for all subjects and for each, and with the session of
+    /// each, and exit with 1 if anything is. Nothing is driven or written.
+    #[arg(long)]
+    check: bool,
+
     /// Accepted from before 1.0, and not used.
     #[arg(long, value_name = "PATH", hide = true)]
     botwatch: Option<String>,
@@ -124,7 +131,7 @@ impl Log for Lines {
 }
 
 impl DriveArguments {
-    fn options(&self, environment: &Environment) -> anyhow::Result<Options> {
+    fn states(&self, environment: &Environment) -> anyhow::Result<PathBuf> {
         let states = self
             .states
             .clone()
@@ -138,6 +145,10 @@ impl DriveArguments {
             )))?;
         }
 
+        Ok(states)
+    }
+
+    fn options(&self, environment: &Environment) -> anyhow::Result<Options> {
         let call = match &self.call {
             Some(call) => call.clone(),
             None => CommandLine {
@@ -151,7 +162,7 @@ impl DriveArguments {
 
         Ok(Options {
             store: self.store.open(environment)?,
-            states,
+            states: self.states(environment)?,
             call,
             listeners: self.listeners.listeners(),
             max_chars: self.max_chars.get(),
@@ -168,7 +179,27 @@ impl DriveArguments {
     }
 }
 
-pub fn run(arguments: &DriveArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
+/// Prints what's wrong with the settings and the session of each subject.
+fn check(arguments: &DriveArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
+    let problems = driver::check(
+        &arguments.states(environment)?,
+        &arguments.directories.records(environment)?,
+        &arguments.directories.projects(environment)?,
+    )?;
+    let lines: String = problems
+        .iter()
+        .map(|problem| format!("{problem}\n"))
+        .collect();
+    let printed = output::finish(secrets::blank(&lines).as_bytes())?;
+
+    Ok(if problems.is_empty() {
+        printed
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn drive(arguments: &DriveArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
     // First of all, so that a signal never ends this in any other way.
     let shutdown = Arc::new(Shutdown::new(arguments.stop_timeout));
     let asked = Arc::clone(&shutdown);
@@ -192,4 +223,12 @@ pub fn run(arguments: &DriveArguments, environment: &Environment) -> anyhow::Res
     driver::run(&options, &shutdown);
 
     Ok(ExitCode::SUCCESS)
+}
+
+pub fn run(arguments: &DriveArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
+    if arguments.check {
+        check(arguments, environment)
+    } else {
+        drive(arguments, environment)
+    }
 }

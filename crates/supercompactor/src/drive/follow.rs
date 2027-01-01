@@ -41,9 +41,9 @@ const KEPT: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// What a file looks like from outside, which changes whenever it's written to.
-type Look = Option<(SystemTime, u64)>;
+pub type Look = Option<(SystemTime, u64)>;
 
-fn look(path: &Path) -> Look {
+pub fn look(path: &Path) -> Look {
     let metadata = path.metadata().ok()?;
 
     Some((metadata.modified().ok()?, metadata.len()))
@@ -205,7 +205,7 @@ impl Driven<'_> {
     /// Moves the cursor if all that's new is routine, so that no model has to read it. A stopped reply
     /// is no part of a routine, and neither is a subagent's.
     fn pass_over_routine(&self, session: &Id, seen: Seen) -> Result<bool, WakeError> {
-        let config = Config::parse(&self.state().config()?.unwrap_or_default())?;
+        let config = Config::read(self.state())?;
 
         let end = if let Some(routine) = &config.routine
             && let Some(cursor) = self.cursor()?

@@ -47,7 +47,7 @@ fn ask(computer: &Computer<'_>) -> Answer {
 }
 
 /// Every file in this directory and those in it, and what's in each.
-fn read_files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub fn read_files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let entries = std::fs::read_dir(directory).expect("listing a directory");
 
     entries

@@ -67,6 +67,12 @@ pub enum Command {
     /// It follows each subject whose state directory has a driver.yaml. When a turn of its
     /// session ends, it has a model summarize what's new, and adds the records to the store. It
     /// runs until it's stopped.
+    ///
+    /// A driver.yaml says whom the subject's records can be for: audience is a map from each
+    /// audience to a hint on when it applies, the first one being the usual one. And it can have
+    /// skip, a pattern for replies that need no summary. Beside the state directories, a driver.yaml
+    /// has the settings for all subjects. A subject's own takes its audience from there with
+    /// audience: shared, and its skip if it has none itself. With nothing after skip:, it has none.
     Drive(drive::DriveArguments),
 }
 

@@ -12,7 +12,7 @@ use crate::drive::answer::Usage;
 use crate::drive::call;
 use crate::drive::call::CallError;
 use crate::drive::config::Config;
-use crate::drive::config::InvalidConfig;
+use crate::drive::config::UnusableConfig;
 use crate::drive::outcome::Called;
 use crate::drive::outcome::Outcome;
 use crate::drive::pace::Turn;
@@ -77,8 +77,8 @@ pub enum WakeError {
     #[error(transparent)]
     State(#[from] StateError),
 
-    #[error("{} can't be used", state::CONFIG)]
-    Config(#[from] InvalidConfig),
+    #[error(transparent)]
+    Config(#[from] UnusableConfig),
 
     #[error("there's no session: {} is missing", state::SESSION)]
     NoSession,
@@ -218,6 +218,20 @@ fn stopped_call(window: &Window, now: Moment) -> Evidence {
     }
 }
 
+/// Whom a mark is for by these settings. One that doesn't say is better than none.
+fn audience(config: &Result<Config, WakeError>) -> Text {
+    config
+        .as_ref()
+        .map_or_else(|_| Text::unknown(), |config| config.main_audience().clone())
+}
+
+/// The session of the subject with this state directory.
+pub fn session(state: &StateDirectory) -> Result<Id, WakeError> {
+    let session = state.read(state::SESSION)?.ok_or(WakeError::NoSession)?;
+
+    Ok(Id::parse(&session)?)
+}
+
 /// A subject that's driven.
 #[derive(Clone, Copy)]
 pub struct Driven<'a> {
@@ -237,17 +251,12 @@ impl Driven<'_> {
 
     /// The subject's session.
     pub fn session(&self) -> Result<Id, WakeError> {
-        let session = self
-            .state()
-            .read(state::SESSION)?
-            .ok_or(WakeError::NoSession)?;
-
-        Ok(Id::parse(&session)?)
+        session(self.state())
     }
 
     /// The subject's settings.
     fn config(&self) -> Result<Config, WakeError> {
-        Ok(Config::parse(&self.state().config()?.unwrap_or_default())?)
+        Ok(Config::read(self.state())?)
     }
 
     /// The last message that was read.
@@ -779,14 +788,15 @@ impl Driven<'_> {
         self.locked.check()?;
 
         // The cursor comes first, as another session gets its own only after it's there.
-        let (config, cursor) = (self.config()?, self.cursor()?);
+        let (config, cursor) = (self.config(), self.cursor()?);
         let session = self.session()?;
         let indexes = self.read_indexes(&session)?;
         let history = History::of(&indexes);
 
         // Before anything else, as a call can take long, or stop the subject.
         let had_turn = turn.is_some();
-        let turn = self.update_mark(config.main_audience(), &session, &history, None, turn)?;
+        let turn = self.update_mark(&audience(&config), &session, &history, None, turn)?;
+        let config = config?;
 
         Ok(if had_turn && turn.is_none() {
             // What was read is too old by now to make a call by it.
@@ -813,14 +823,9 @@ impl Driven<'_> {
                 extra: Extra::default(),
             };
 
-            // A mark that says nothing of whom it's for is better than none.
-            let audience = self
-                .config()
-                .map_or_else(|_| Text::unknown(), |config| config.main_audience().clone());
-
             Ok::<_, WakeError>(Outcome {
                 session: self.session()?,
-                audience,
+                audience: audience(&self.config()),
                 is_backfill: false,
                 called: Called::Stopped(Box::new(stop)),
             })
@@ -1404,6 +1409,10 @@ mod tests {
 
                 if is_spoilt {
                     world.remove(state::CONFIG);
+                    crate::testing::write(
+                        &world.path("states/driver.yaml"),
+                        "audience: {everybody: All}",
+                    );
                 }
 
                 assert!(matches!(world.wake(), Ok(Woken::Halted)), "{json:?}");
@@ -1418,6 +1427,11 @@ mod tests {
 
                 assert_eq!(stop.message.as_str(), "m4");
                 assert!(crate::time::parse(stop.time.as_str()).is_some());
+
+                // Whoever the records of all subjects are for, this one doesn't say so.
+                let audience = if is_spoilt { "unknown" } else { "team" };
+
+                assert_eq!(world.stored()[0].audience.as_str(), audience);
                 assert!(*stop.time.as_str() >= *before);
             }
         }
@@ -1610,6 +1624,18 @@ mod tests {
         assert!(is_done(&world.wake()));
         assert_eq!(world.prompts(), [""; 0]);
         assert_eq!(world.marked().last().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wake_marks_a_stopped_reply_though_the_settings_are_broken() {
+        let world = world(&turns_and(&[stopped_reply("m5", 3)]), NOTHING);
+        world.write(state::CONFIG, "audience: shared");
+        crate::testing::write(&world.path("states/driver.yaml"), "audiences: {team: All}");
+
+        assert!(matches!(world.wake(), Err(WakeError::Config(_))));
+        assert_eq!(world.marked().len(), 1);
+        assert_eq!(world.stored()[0].audience.as_str(), "unknown");
+        assert_eq!(world.prompts(), [""; 0]);
     }
 
     /// The turns, after a reply that was stopped before any session is held for that.
