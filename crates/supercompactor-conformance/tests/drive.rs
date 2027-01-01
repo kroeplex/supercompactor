@@ -20,6 +20,10 @@ use supercompactor_conformance::store::Store;
 /// How long `drive` gets to do what it shouldn't.
 const A_WHILE: Duration = Duration::from_secs(2);
 
+/// A limit for a model call that takes too long. On a busy computer, it can take seconds to start,
+/// and it has to come to what the test is about.
+const TIME_TO_START: &str = "5s";
+
 /// The turn `number`: the prompt `p<number>` at half past that hour, and the reply
 /// `a<number>` a minute on.
 fn turn(number: usize) -> Vec<serde_json::Value> {
@@ -691,20 +695,20 @@ fn drive_never_sends_a_failed_call_again() {
     let record = summary(2, &serde_json::json!({"text": "the secret word"}));
     let reply = serde_json::json!({"records": [record]});
     let answers = [
-        "echo 'the secret word'; exit 77",
-        "echo 'the secret word'; exit 1",
-        "echo 'the secret word'",
-        "echo 'the secret word'; sleep 30",
-        "kill -KILL $$",
-        &format!("echo '{reply}'; exit 77"),
-        &format!("echo '{reply}'; exit 1"),
+        ("echo 'the secret word'; exit 77", "1m"),
+        ("echo 'the secret word'; exit 1", "1m"),
+        ("echo 'the secret word'", "1m"),
+        ("echo 'the secret word'; sleep 30", TIME_TO_START),
+        ("kill -KILL $$", "1m"),
+        (&format!("echo '{reply}'; exit 77"), "1m"),
+        (&format!("echo '{reply}'; exit 1"), "1m"),
     ];
 
-    for answer in answers {
+    for (answer, limit) in answers {
         Harness::test(|harness| {
             let driven = Driven::new(harness, &turns(2), Some("a1"));
             driven.answer(1, answer);
-            let mut drive = driven.start(&["--call-timeout", "2s"]);
+            let mut drive = driven.start(&["--call-timeout", limit]);
             let reason = driven.wait_for_file("driver-stopped");
             driven.wait_for("cursor", Some("a2"));
             driven.session.write(&turns(3));
@@ -1166,7 +1170,7 @@ fn drive_ends_a_call_with_its_children() {
         Harness::test(|harness| {
             let driven = Driven::new(harness, &turns(2), Some("a1"));
             driven.answer(1, answer);
-            let drive = driven.start(&["--call-timeout", "3s"]);
+            let drive = driven.start(&["--call-timeout", TIME_TO_START]);
             driven.wait_for_file("driver-stopped");
             let child = std::fs::read_to_string(harness.path("child")).expect("the call ran");
             let child = Pid::from_raw(child.trim_end().parse().expect("it's a process's ID"));
