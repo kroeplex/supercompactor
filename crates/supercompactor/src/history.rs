@@ -5,6 +5,7 @@
 //! undone. A message that comes more than once, in one transcript or in several, counts once.
 
 pub mod times;
+pub mod stops;
 
 use std::collections::BTreeSet;
 
