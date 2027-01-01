@@ -35,7 +35,7 @@ fn append_commits_a_batch_at_once() {
         assert_eq!(store.git(&["rev-list", "--count", "main"]), "1");
         assert_eq!(
             store.git(&["log", "--format=%an <%ae>, %cn <%ce>"]),
-            "Sam Writer <sam@example.com>, Sam Writer <sam@example.com>"
+            "Sam Writer <sam@example.com>, Kim Keeper <kim@example.com>"
         );
         assert_eq!(
             store.git(&["log", "--format=%s"]),
@@ -658,28 +658,63 @@ fn append_needs_a_store() {
     });
 }
 
-/// Git packs a store now and then, as it does for any repo, so that it doesn't slow down.
+/// Git packs a store now and then, as it does for any repo, so that it doesn't slow down. It
+/// doesn't if the user has turned that off.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_lets_git_pack_the_store() {
+    for (is_on, packs) in [("true", true), ("false", false)] {
+        Harness::test(|harness| {
+            let store = Store::new(harness);
+
+            // As soon as there's anything to pack, and before the append is done.
+            for (setting, value) in [
+                ("maintenance.auto", is_on),
+                ("maintenance.gc.enabled", "false"),
+                ("maintenance.loose-objects.enabled", "true"),
+                ("maintenance.loose-objects.auto", "1"),
+                ("maintenance.autoDetach", "false"),
+            ] {
+                store.git(&["config", setting, value]);
+            }
+
+            store.append(&[record::record(&serde_json::json!({}))]);
+
+            let counts = store.git(&["count-objects", "-v"]);
+
+            assert_eq!(!counts.contains("\nin-pack: 0\n"), packs, "{counts}");
+        });
+    }
+}
+
+/// Two subjects whose IDs differ only in case may have the same file in the store's directory,
+/// on a computer that doesn't tell those apart. Whether or not the second one is taken there,
+/// neither ever loses a record.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_keeps_subjects_apart_that_differ_in_case() {
     Harness::test(|harness| {
         let store = Store::new(harness);
+        let subjects = ["alpha", "Alpha", "alpha", "Alpha"];
+        let mut taken = Vec::new();
 
-        // As soon as there's anything to pack, and before the append is done.
-        for (setting, value) in [
-            ("maintenance.gc.enabled", "false"),
-            ("maintenance.loose-objects.enabled", "true"),
-            ("maintenance.loose-objects.auto", "1"),
-            ("maintenance.autoDetach", "false"),
-        ] {
-            store.git(&["config", setting, value]);
+        for subject in subjects {
+            let record = record::record(&serde_json::json!({"subject": subject}));
+            let finished = store.append_input(&record::lines(&[record]), &[]);
+
+            if finished.code == 0 {
+                taken.push(subject);
+            }
         }
 
-        store.append(&[record::record(&serde_json::json!({}))]);
+        for subject in ["alpha", "Alpha"] {
+            let expected = taken.iter().filter(|name| **name == subject).count();
+            let log = store.try_git(&["show", &format!("main:{subject}/log.jsonl")]);
 
-        let counts = store.git(&["count-objects", "-v"]);
+            assert_eq!(log.text().lines().count(), expected, "{subject}: {taken:?}");
+        }
 
-        assert!(!counts.contains("\nin-pack: 0\n"), "{counts}");
+        assert_eq!(taken.iter().filter(|name| **name == "alpha").count(), 2);
     });
 }
 

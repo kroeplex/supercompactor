@@ -5,6 +5,7 @@ mod write;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
@@ -44,7 +45,7 @@ pub(crate) const IGNORED_VARIABLES: [&str; 12] = [
 /// Settings that take the place of the user's and the repo's. None of them may run a hook, whether
 /// it's in a directory or in git's config, as nobody is there to answer one, and a file is written
 /// just as a commit has it. The events are those that the commands here have.
-const SETTINGS: [&str; 7] = [
+const SETTINGS: [&str; 9] = [
     "core.hooksPath=/dev/null",
     "hook.post-checkout.enabled=false",
     "hook.post-index-change.enabled=false",
@@ -52,6 +53,8 @@ const SETTINGS: [&str; 7] = [
     "hook.reference-transaction.enabled=false",
     "core.autocrlf=false",
     "core.attributesFile=/dev/null",
+    "core.fsmonitor=false",
+    "i18n.commitEncoding=UTF-8",
 ];
 
 /// Git's file for the refs that have no file of their own.
@@ -64,7 +67,7 @@ const NO_FILE: char = '0';
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("running git: {0}")]
-    Unstarted(#[from] io::Error),
+    Unstarted(io::Error),
 
     /// It failed, for this reason.
     #[error("git failed: {0}")]
@@ -175,6 +178,15 @@ fn why(output: &Output) -> GitError {
         "" => output.status.to_string(),
         error => error.to_owned(),
     })
+}
+
+/// What a git command that was to work printed.
+fn printed(output: Output) -> Result<Vec<u8>, GitError> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(why(&output))
+    }
 }
 
 /// What a git command that was asked something printed, or `None` if it said no.
@@ -288,30 +300,26 @@ impl Git {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(GitError::Unstarted)?;
 
         let pipe = child.stdin.take();
 
         // Written beside the read, as git prints before it has read everything.
-        Ok(std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope.spawn(move || {
                 // It fails if git stops reading, and then git says why.
                 pipe.map(|mut pipe| pipe.write_all(stdin))
             });
 
             child.wait_with_output()
-        })?)
+        })
+        .map_err(GitError::Unstarted)
     }
 
     /// What `command` prints for this `stdin`.
     fn finish(command: &mut Command, stdin: &[u8]) -> Result<Vec<u8>, GitError> {
-        let output = Self::output(command, stdin)?;
-
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(why(&output))
-        }
+        printed(Self::output(command, stdin)?)
     }
 
     /// What git prints for these arguments and `stdin`.
@@ -329,6 +337,29 @@ impl Git {
 
             self.run(arguments, lines.collect::<String>().as_bytes())
         }
+    }
+
+    /// Runs git with these arguments, and with `lock` open. What that locks stays locked for as long
+    /// as git runs, even if this process dies first.
+    fn run_locked(&self, arguments: &[&str], lock: &File) -> Result<(), GitError> {
+        let run = || {
+            // A lock is the open file's, and not the process's.
+            let lock = lock.try_clone()?;
+
+            self.command().args(arguments).stdin(lock).output()
+        };
+
+        printed(run().map_err(GitError::Unstarted)?)?;
+
+        Ok(())
+    }
+
+    /// Whether the setting `name`, which is `default` if nobody set it, is on.
+    pub fn is_set(&self, name: &str, default: bool) -> Result<bool, GitError> {
+        let default = format!("--default={default}");
+        let printed = self.run(&["config", "--type=bool", &default, "--get", name], b"")?;
+
+        Ok(printed.trim_ascii() == b"true")
     }
 
     /// What git prints for these arguments, or `None` if it says no.

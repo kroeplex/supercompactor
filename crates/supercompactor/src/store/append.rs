@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::fs::Metadata;
 use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -18,8 +19,8 @@ use crate::log::LogLine;
 use crate::log::UnreadableLog;
 use crate::name::Slug;
 use crate::name::Subject;
-use crate::record::Kind;
 use crate::record::Record;
+use crate::record::Type;
 use crate::store;
 use crate::store::ASKS;
 use crate::store::BRANCHES;
@@ -28,6 +29,7 @@ use crate::store::LOG;
 use crate::store::OnBranch;
 use crate::store::Store;
 use crate::store::StoreError;
+use crate::time::Moment;
 
 /// The file in git's directory that every program locks while it adds to a store.
 const LOCK: &str = "supercompactor.lock";
@@ -45,45 +47,20 @@ const NEW_ASK: &str = ": needs_";
 /// is in chains from when a store had one branch.
 const COMMIT_LINES: [&str; 2] = ["Commit: ", "Main: "];
 
-/// What went wrong beside adding records, which are in the store all the same.
-#[derive(Debug, thiserror::Error)]
-pub enum Problem {
-    #[error("{subject}: every ask counts as a new one: {error}")]
-    Repeats {
-        subject: Subject,
-        error: Arc<UnreadableLog>,
-    },
-
-    #[error("the files in the store's directory don't have the new records yet: {0}")]
-    Files(GitError),
-
-    #[error("{name} has no commit for the new asks yet; the next append adds it: {error}")]
-    Asks { name: String, error: GitError },
-
-    #[error("tidying up in the store: {0}")]
-    Tidying(GitError),
+/// What a record asks for now, and not as a part of catching up.
+fn asked(record: &Record) -> Option<Type> {
+    Some(record.kind.record_type())
+        .filter(|kind| matches!(kind, Type::NeedsUser | Type::NeedsOrchestrator))
+        .filter(|_| !record.backfill)
 }
 
-/// What became of records that were added to a store.
-#[derive(Debug)]
-pub struct Appended {
-    /// The commit that has them, to read on from.
-    pub cursor: String,
-
-    pub problems: Vec<Problem>,
-}
-
-/// Whether a record asks for something now, and not as a part of catching up.
-fn is_ask(record: &Record) -> bool {
-    matches!(record.kind, Kind::NeedsUser(_) | Kind::NeedsOrchestrator(_)) && !record.backfill
-}
-
-/// The latest record on each of a subject's topics, as one view of its log has them.
+/// The latest record on each of a subject's topics, as one view of its log has them: when that
+/// was, and what it asks for.
 #[derive(Debug, Default)]
-struct Latest<'a>(BTreeMap<&'a Slug, &'a Record>);
+struct Latest(BTreeMap<Slug, (Moment, Option<Type>)>);
 
-impl<'a> Latest<'a> {
-    fn of(lines: &'a [LogLine]) -> Self {
+impl Latest {
+    fn of(lines: &[LogLine]) -> Self {
         let mut latest = Self::default();
 
         for record in lines.iter().filter_map(|line| line.record.as_ref().ok()) {
@@ -93,22 +70,46 @@ impl<'a> Latest<'a> {
         latest
     }
 
-    fn add(&mut self, record: &'a Record) {
-        let is_latest = self
-            .0
-            .get(&record.topic)
-            .is_none_or(|latest| record.happened() >= latest.happened());
+    fn add(&mut self, record: &Record) {
+        let new = (record.happened(), asked(record));
 
-        if is_latest {
-            self.0.insert(&record.topic, record);
+        match self.0.get_mut(&record.topic) {
+            Some(latest) if latest.0 > new.0 => {}
+            Some(latest) => *latest = new,
+
+            None => {
+                self.0.insert(record.topic.clone(), new);
+            }
         }
     }
 
     /// Whether the topic of `record` already waits for what it asks for.
     fn has(&self, record: &Record) -> bool {
-        self.0.get(&record.topic).is_some_and(|latest| {
-            is_ask(latest) && latest.kind.record_type() == record.kind.record_type()
-        })
+        let asked = asked(record);
+
+        asked.is_some()
+            && self
+                .0
+                .get(&record.topic)
+                .is_some_and(|(_, latest)| *latest == asked)
+    }
+}
+
+/// What a subject's topics wait for, by the log on the branch that's written, and by what all
+/// branches have together. Either may not have an answer yet that the other one has.
+#[derive(Debug)]
+struct Views([Latest; 2]);
+
+impl Views {
+    fn add(&mut self, record: &Record) {
+        for view in &mut self.0 {
+            view.add(record);
+        }
+    }
+
+    /// Whether `record` asks again for what its topic already waits for.
+    fn has(&self, record: &Record) -> bool {
+        self.0.iter().all(|view| view.has(record))
     }
 }
 
@@ -147,7 +148,7 @@ fn link(commit: &str, message: &str) -> NewCommit<'static> {
 
 /// Removes the lock that git has at `path` if its process is dead. Tells whether one that may not
 /// be is still there.
-fn is_locked(path: &Path) -> io::Result<bool> {
+fn clear_if_dead(path: &Path) -> io::Result<bool> {
     let made = match path.metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         metadata => Some(metadata?.modified()?),
@@ -161,6 +162,44 @@ fn is_locked(path: &Path) -> io::Result<bool> {
     }
 
     Ok(made.is_some() && !is_dead)
+}
+
+/// What went wrong beside adding records, which are in the store all the same.
+#[derive(Debug, thiserror::Error)]
+pub enum Problem {
+    #[error("{subject}: every ask counts as a new one: {error}")]
+    Repeats {
+        subject: Subject,
+        error: Arc<UnreadableLog>,
+    },
+
+    #[error("the files in the store's directory don't have the new records yet: {0}")]
+    Files(GitError),
+
+    #[error("{name} has no commit for the new asks yet; the next append adds it: {error}")]
+    Asks { name: String, error: GitError },
+
+    #[error("tidying up in the store: {0}")]
+    Tidying(GitError),
+}
+
+/// What became of records that were added to a store.
+#[derive(Debug)]
+pub struct Appended {
+    /// The commit that has them, to read on from.
+    pub cursor: String,
+
+    pub problems: Vec<Problem>,
+}
+
+/// Makes sure that what's at `path` is what it has to be by `is_right`, if there's anything.
+fn check_place(path: &Path, is_right: impl Fn(&Metadata) -> bool) -> Result<(), StoreError> {
+    match path.symlink_metadata() {
+        Ok(metadata) if !is_right(&metadata) => Err(StoreError::Occupied(path.to_path_buf())),
+
+        // What can't be looked at can't be replaced either.
+        _ => Ok(()),
+    }
 }
 
 impl Store {
@@ -186,22 +225,22 @@ impl Store {
     /// Clears what a git process that died has locked, and makes sure that no other one is at work
     /// on what adding to `branch` changes.
     fn clear_locks(&self, branch: &str) -> Result<(), StoreError> {
-        let is_locked = |name: &str| {
+        let clear = |name: &str| {
             let path = self.git.directory().join(format!("{name}.lock"));
 
-            match is_locked(&path) {
+            match clear_if_dead(&path) {
                 Ok(true) => Err(StoreError::Busy(path)),
                 Ok(false) => Ok(()),
                 Err(error) => Err(StoreError::Lock { path, error }),
             }
         };
 
-        is_locked("HEAD")?;
-        is_locked("index")?;
-        is_locked(&format!("{BRANCHES}/{branch}"))?;
+        clear("HEAD")?;
+        clear("index")?;
+        clear(&format!("{BRANCHES}/{branch}"))?;
 
         // The records don't need the chain, which can catch up later.
-        match is_locked(&format!("{ASKS}/{branch}")) {
+        match clear(&format!("{ASKS}/{branch}")) {
             Err(StoreError::Busy(_)) => Ok(()),
             cleared => cleared,
         }
@@ -232,6 +271,42 @@ impl Store {
             commit: tip.unwrap_or_default().to_owned(),
             subjects: store::subjects(&files),
         })
+    }
+
+    /// Makes sure that the logs of `subjects` can be files in the store's directory, beside those of
+    /// `others`, without replacing anything else.
+    fn check_places(
+        &self,
+        subjects: &BTreeSet<&Subject>,
+        others: &BTreeSet<Subject>,
+    ) -> Result<(), StoreError> {
+        let same = subjects.iter().find_map(|&subject| {
+            let is_same = |other: &&Subject| {
+                *other != subject && other.as_str().eq_ignore_ascii_case(subject.as_str())
+            };
+
+            let all = others.iter().chain(subjects.iter().copied());
+
+            all.into_iter().find(is_same).map(|other| (subject, other))
+        });
+
+        if let Some((subject, other)) = same
+            && self.git.is_set("core.ignorecase", false)?
+        {
+            Err(StoreError::SameFiles {
+                subject: subject.clone(),
+                other: other.clone(),
+            })?;
+        }
+
+        for subject in subjects {
+            let directory = self.git.directory().with_file_name(subject.as_str());
+
+            check_place(&directory, Metadata::is_dir)?;
+            check_place(&directory.join(LOG), Metadata::is_file)?;
+        }
+
+        Ok(())
     }
 
     /// What `branch` has of the log of each of `subjects`. One without a log has an empty one.
@@ -266,37 +341,27 @@ impl Store {
         Ok(logs)
     }
 
-    /// Which of `records` ask again for what their topic already waits for, both by this branch's
-    /// logs, which are `own`, and by what all branches have together. Either may not have an answer
-    /// yet that the other one has.
-    fn find_repeated(
+    /// What the topics of each of `subjects` wait for, if this branch's logs are `own`, and what's
+    /// wrong with those of the others.
+    fn views<'a>(
         &self,
-        records: &[Record],
+        subjects: &'a BTreeSet<Subject>,
         own: &BTreeMap<&Subject, Vec<u8>>,
-    ) -> Result<(Vec<bool>, Vec<Problem>), StoreError> {
-        let asking: BTreeSet<Subject> = records
-            .iter()
-            .filter(|record| is_ask(record))
-            .map(|record| record.subject.clone())
-            .collect();
-
-        let logs = self.logs(&asking)?;
-
+    ) -> Result<(BTreeMap<&'a Subject, Views>, Vec<Problem>), StoreError> {
+        let mut views = BTreeMap::new();
         let mut problems = Vec::new();
-        let mut lines: BTreeMap<&Subject, (Vec<LogLine>, &[LogLine])> = BTreeMap::new();
 
-        for (&subject, log) in &logs {
+        for (subject, log) in self.logs(subjects)? {
             match log.whole() {
                 Ok(merged) => {
                     let own = own.get(subject).map(Vec::as_slice).unwrap_or_default();
-                    let own = log::lines(&"".into(), 1, own)
+                    let own: Vec<LogLine> = log::lines(&"".into(), 1, own)
                         .filter_map(Result::ok)
                         .collect();
 
-                    lines.insert(subject, (own, merged));
+                    views.insert(subject, Views([Latest::of(&own), Latest::of(merged)]));
                 }
 
-                // Nothing counts as repeated then.
                 Err(error) => problems.push(Problem::Repeats {
                     subject: subject.clone(),
                     error,
@@ -304,24 +369,32 @@ impl Store {
             }
         }
 
-        let mut views: BTreeMap<&Subject, [Latest<'_>; 2]> = lines
+        Ok((views, problems))
+    }
+
+    /// Which of `records` ask again for what their topic already waits for, if this branch's logs
+    /// are `own`. For a subject whose logs can't be read, none counts as such.
+    fn find_repeated(
+        &self,
+        records: &[Record],
+        own: &BTreeMap<&Subject, Vec<u8>>,
+    ) -> Result<(Vec<bool>, Vec<Problem>), StoreError> {
+        let asking: BTreeSet<Subject> = records
             .iter()
-            .map(|(subject, (own, merged))| (*subject, [Latest::of(own), Latest::of(merged)]))
+            .filter(|record| asked(record).is_some())
+            .map(|record| record.subject.clone())
             .collect();
 
+        let (mut views, problems) = self.views(&asking, own)?;
         let mut are_repeated = Vec::new();
 
         for record in records {
             let views = views.get_mut(&record.subject);
 
-            are_repeated.push(
-                views
-                    .as_ref()
-                    .is_some_and(|views| views.iter().all(|view| view.has(record))),
-            );
+            are_repeated.push(views.as_ref().is_some_and(|views| views.has(record)));
 
-            for view in views.into_iter().flatten() {
-                view.add(record);
+            if let Some(views) = views {
+                views.add(record);
             }
         }
 
@@ -345,7 +418,7 @@ impl Store {
     /// Adds a commit to the chain `name` for each on the branch, which is at `tip`, that has a new
     /// ask and isn't on it yet. If there's no telling which those are, only the latest is added, so
     /// that nobody has to answer old asks again.
-    fn add_asks(&self, name: &str, tip: &str) -> Result<(), GitError> {
+    fn add_asks(&self, name: &str, tip: &str, lock: &File) -> Result<(), GitError> {
         let chain = self.git.refs(ASKS)?.tips.remove(name);
 
         let recorded = chain
@@ -366,7 +439,7 @@ impl Store {
             .collect();
 
         if !links.is_empty() {
-            self.git.add(name, chain.as_deref(), &links)?;
+            self.git.add(name, chain.as_deref(), &links, lock)?;
         }
 
         Ok(())
@@ -382,10 +455,14 @@ impl Store {
 
         let lock = self.lock()?;
         let (branch, tip) = self.find_branch(None)?;
+
         self.clear_locks(&branch)?;
 
         let subjects = records.iter().map(|record| &record.subject).collect();
         let own = self.own_branch(&branch, tip.as_deref(), &subjects)?;
+
+        self.check_places(&subjects, &own.subjects)?;
+
         let mut logs = self.own_logs(&own, subjects)?;
         let (are_repeated, mut problems) = self.find_repeated(records, &logs)?;
 
@@ -412,14 +489,14 @@ impl Store {
         };
 
         let name = format!("{BRANCHES}/{branch}");
-        let cursor = self.git.add(&name, tip.as_deref(), &[commit])?;
+        let cursor = self.git.add(&name, tip.as_deref(), &[commit], &lock)?;
 
         // From here on, the records are in the store, and the rest can wait for the next time.
-        let checked_out = self.git.check_out(&cursor, &paths);
+        let checked_out = self.git.check_out(&cursor, &paths, &lock);
         problems.extend(checked_out.err().map(Problem::Files));
 
         let name = format!("{ASKS}/{branch}");
-        let added = self.add_asks(&name, &cursor);
+        let added = self.add_asks(&name, &cursor, &lock);
         problems.extend(added.err().map(|error| Problem::Asks { name, error }));
 
         drop(lock);
@@ -439,7 +516,6 @@ mod tests {
     use crate::testing;
     use crate::testing::Locked;
     use crate::testing::Repo;
-    use crate::time::Moment;
 
     /// An empty store, where git knows who commits.
     fn repo() -> Repo {
@@ -648,6 +724,84 @@ mod tests {
             append(&repo, &records).unwrap_err(),
             StoreError::NoneCheckedOut
         ));
+    }
+
+    /// Nothing of the user's is replaced that's where a log's file has to be. But a log itself is,
+    /// whatever it holds.
+    #[cfg(unix)]
+    #[test]
+    fn append_refuses_to_replace_what_isnt_a_log() {
+        let repo = repo();
+        let record = || [json(0, "alpha", "summary", "notes", "")];
+        let directory = repo.path().join("alpha");
+        let log = directory.join("log.jsonl");
+        let elsewhere = repo.path().join("elsewhere");
+
+        let refuses = |path: &Path| {
+            let error = append(&repo, &record()).unwrap_err();
+
+            assert!(
+                matches!(&error, StoreError::Occupied(occupied) if occupied.ends_with(path)),
+                "{error}"
+            );
+            assert_eq!(repo.git(&["for-each-ref"]), "");
+        };
+
+        testing::write(&directory, "Mine");
+        refuses(Path::new("alpha"));
+        std::fs::remove_file(&directory).unwrap();
+
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &directory).unwrap();
+        refuses(Path::new("alpha"));
+        std::fs::remove_file(&directory).unwrap();
+
+        std::fs::create_dir_all(&log).unwrap();
+        refuses(Path::new("alpha/log.jsonl"));
+        std::fs::remove_dir(&log).unwrap();
+
+        std::os::unix::fs::symlink(elsewhere.join("log.jsonl"), &log).unwrap();
+        refuses(Path::new("alpha/log.jsonl"));
+        std::fs::remove_file(&log).unwrap();
+
+        testing::write(&log, "{\"half");
+        add(&repo, &record());
+
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            repo.git(&["show", "main:alpha/log.jsonl"]) + "\n"
+        );
+    }
+
+    /// Only git knows whether the store's directory can have files for both.
+    #[test]
+    fn append_refuses_a_subject_that_shares_its_files_with_another() {
+        let of = |subject| json(0, subject, "summary", "notes", "");
+        let repo = repo();
+        repo.git(&["config", "core.ignorecase", "true"]);
+
+        let refused = append(&repo, &[of("alpha"), of("ALPHA")]).unwrap_err();
+
+        assert!(matches!(refused, StoreError::SameFiles { .. }), "{refused}");
+        assert_eq!(repo.git(&["for-each-ref"]), "");
+
+        add(&repo, &[of("alpha")]);
+        let refused = append(&repo, &[of("beta"), of("Alpha")]).unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "the store already has alpha, and its files can't be told from those of Alpha on \
+             this computer"
+        );
+
+        add(&repo, &[of("alpha"), of("beta")]);
+        repo.git(&["config", "core.ignorecase", "false"]);
+        append(&repo, &[of("Alpha")]).unwrap();
+
+        assert_eq!(
+            repo.git(&["ls-tree", "-r", "--name-only", "main"]),
+            "Alpha/log.jsonl\nalpha/log.jsonl\nbeta/log.jsonl"
+        );
     }
 
     /// Another git process may be at work, unless its lock is older than one could take.

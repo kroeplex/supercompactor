@@ -129,11 +129,20 @@ pub enum StoreError {
     #[error("the store has a file where the directory of {0}'s log has to be")]
     InTheWay(Subject),
 
+    #[error("{} is where a log has to be, and adding to that would replace it", .0.display())]
+    Occupied(PathBuf),
+
+    #[error(
+        "the store already has {other}, and its files can't be told from those of {subject} on \
+         this computer"
+    )]
+    SameFiles { subject: Subject, other: Subject },
+
     #[error(transparent)]
     Log(#[from] UnreadableLog),
 
-    #[error("finding the store: {0}")]
-    Path(#[from] io::Error),
+    #[error("finding the store at {}: {error}", .path.display())]
+    Path { path: PathBuf, error: io::Error },
 
     #[error(transparent)]
     Git(#[from] GitError),
@@ -168,6 +177,14 @@ fn subjects(paths: &[Vec<u8>]) -> BTreeSet<Subject> {
         .collect()
 }
 
+/// The whole path of a store at `path`.
+fn absolute(path: &Path) -> Result<PathBuf, StoreError> {
+    std::path::absolute(path).map_err(|error| StoreError::Path {
+        path: path.to_path_buf(),
+        error,
+    })
+}
+
 /// A store on this computer.
 pub struct Store {
     git: Git,
@@ -176,7 +193,7 @@ pub struct Store {
 impl Store {
     /// The store at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let path = std::path::absolute(path)?;
+        let path = absolute(path)?;
         let in_git = path.join(".git");
 
         if !in_git.is_dir() {
@@ -194,8 +211,13 @@ impl Store {
     /// Makes a store at `path` that adds to `branch`, or else to `main`. One that's already there
     /// is opened, unless it adds to another branch than `branch`.
     pub fn init(path: &Path, branch: Option<&str>) -> Result<Self, StoreError> {
-        let path = std::path::absolute(path)?;
-        std::fs::create_dir_all(&path)?;
+        let path = absolute(path)?;
+
+        std::fs::create_dir_all(&path).map_err(|error| StoreError::Path {
+            path: path.clone(),
+            error,
+        })?;
+
         Git::init(&path, branch.unwrap_or(MAIN))?;
 
         let store = Self::open(&path)?;
