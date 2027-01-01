@@ -226,9 +226,9 @@ are listed last, apart, with their type, since they may be stale.
   topic `holding`, so a machine with the records has it. A subject's switch-on
   is the earliest its `holding` records and this machine's setting name, and a
   setting earlier than every recorded one is recorded too. A record or a
-  setting that can't be read holds every flag; a setting that can't be read is
-  never recorded. `snapshot` and prompts leave `holding`
-  records out. A flag holds its session
+  setting that can't be read holds every flag, as does a setting whose file could
+  be in a directory that can't be read. Such a setting is never recorded.
+  `snapshot` and prompts leave `holding` records out. A flag holds its session
   while it stands and either a stop it doesn't cover came at or after that
   time, or a person held it (`flag hold`) since its last clear. A flag from
   before the switch-on holds nothing until a person decides. A `contaminated`
@@ -239,8 +239,8 @@ are listed last, apart, with their type, since they may be stale.
   `read --since` that commit works, while a read from before it still fails. Two
   records list the same stop when its message is the same or, if a message can't
   be read, its time and transcript. Each hold runs from an hour before its first
-  stop, or from 1970 if a stop's time can't be read, until the clear that ends
-  it. A record read from one of the session's transcripts and written during a
+  stop, or from 1970 if a stop has no time that can be read, until the clear that
+  ends it. A record read from one of the session's transcripts and written during a
   hold stays out of view for good: out of `snapshot` and drive's prompts, even
   after the clear. The session's transcripts are those that its records on this
   machine name, as far as they can be read, even ones whose files can't be found,
