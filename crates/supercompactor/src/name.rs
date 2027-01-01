@@ -48,6 +48,9 @@ impl Slug {
     /// The reason of a mark for a reply that the model's safeguards stopped.
     pub const REFUSAL: Self = Self(Cow::Borrowed("refusal"));
 
+    /// The topic of the records that say since when marked sessions are held.
+    pub const HOLDING: Self = Self(Cow::Borrowed("holding"));
+
     /// The kind of a stopped reply, and of evidence that doesn't say.
     pub const REPLY: Self = Self(Cow::Borrowed("reply"));
 
@@ -57,15 +60,12 @@ impl Slug {
     /// The kind of a line that can't be read, or of a stopped reply without an ID.
     pub const LINE: Self = Self(Cow::Borrowed("line"));
 
-    /// The kind of a person's hold, which a mark lists so that a clear can.
+    /// The kind of a person's hold on a session, which stands like a stop until a clear lists it.
     pub const HOLD: Self = Self(Cow::Borrowed("hold"));
 
-    /// The kind of a record of the mark itself that holds the session and lists no such hold, as
-    /// a clear lists it.
+    /// The kind of an earlier record of the same mark that holds the session whatever it lists.
+    /// Only a clear has any, and goes by a digest of the record's line.
     pub const MARK: Self = Self(Cow::Borrowed("mark"));
-
-    /// The topic of the records that say since when marked sessions are held.
-    pub const HOLDING: Self = Self(Cow::Borrowed("holding"));
 
     /// What stands for a slug that can't be read.
     pub const UNKNOWN: Self = Self(Cow::Borrowed("unknown"));

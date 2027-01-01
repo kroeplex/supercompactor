@@ -112,6 +112,7 @@ fn add_mark(json: &mut Builder, mark: &Mark) {
         state,
         evidence: stops,
         by,
+        lists_all,
     } = mark;
 
     json.text("session", session.as_str());
@@ -123,6 +124,10 @@ fn add_mark(json: &mut Builder, mark: &Mark) {
         stops.iter().map(|stop| evidence(stop, false)),
     );
     add_line(json, "by", by.as_ref());
+
+    if *lists_all {
+        json.add("lists_all", &Json::boolean(true));
+    }
 }
 
 /// Adds the fields that only the record's type has.

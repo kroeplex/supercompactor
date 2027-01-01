@@ -5,7 +5,8 @@
 ## default the Python version in this workarea's virtualenv.
 ##
 ## Any arguments are forwarded to `cargo test`, e.g. `scripts/conformance
-## --test read` or `scripts/conformance append_blanks_keys`.
+## --test read` or `scripts/conformance append_blanks_keys`. Those after a `--`
+## are for the tests, e.g. `scripts/conformance -- --nocapture`.
 ##
 
 set -euo pipefail
@@ -16,7 +17,8 @@ _main() {
 
   export SUPERCOMPACTOR_BIN="${SUPERCOMPACTOR_BIN:-.venv/bin/supercompactor}"
   base::show_banner "Running the conformance suite against ${SUPERCOMPACTOR_BIN} ..."
-  cargo test --package supercompactor-conformance "$@" -- --include-ignored
+  [[ " $* " == *" -- "* ]] || set -- "$@" --
+  cargo test --package supercompactor-conformance "$@" --include-ignored
 }
 
 _main "$@"

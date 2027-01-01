@@ -125,6 +125,10 @@ pub struct Mark {
 
     /// The person who cleared the mark or held the session.
     pub by: Option<OneLine>,
+
+    /// Whether a clear lists everything that held the session and that was known then. The
+    /// Python's clears can't say so.
+    pub lists_all: bool,
 }
 
 /// A record's type.
@@ -170,7 +174,7 @@ impl Type {
             Self::NeedsUser | Self::NeedsOrchestrator => &["action", "blocking", "refused"],
             Self::Contaminated => &["session", "reason", "state", "evidence", "by"],
 
-            // `enforce_from` isn't named, as a record of any type can have it.
+            // `enforce_from` and `lists_all` aren't named, as a record of any type can have them.
             Self::Decision | Self::TopicDormant | Self::Holding => &[],
         }
     }
@@ -236,6 +240,9 @@ pub struct LegibleMark {
     /// The mark, as one that stands, whatever state the record gives it. In its evidence,
     /// `unknown` is in place of what can't be read.
     pub mark: Mark,
+
+    /// Who may see it, or `unknown`.
+    pub audience: Text,
 }
 
 /// Why a line of a store's log can't be read, by what a reader has to make of it.
@@ -437,7 +444,7 @@ mod tests {
             json("contaminated", mark),
             json(
                 "contaminated",
-                &format!(r#"{mark},"evidence":[{stop},{call}],"by":"Ada""#),
+                &format!(r#"{mark},"evidence":[{stop},{call}],"by":"Ada","lists_all":true"#),
             ),
             json("holding", r#","enforce_from":"2026-12-02T00:00:00Z""#),
             json(
@@ -459,7 +466,7 @@ mod tests {
                 r#","status":null,"links":[],"related":[],"source":null,"as_of":null"#,
                 r#","backfill":false,"action":null,"session":"local_1","reason":"refusal""#,
                 r#","state":"cleared","evidence":[{"message":"m","time":"t","transcript":"t-1""#,
-                r#","kind":"reply"}],"by":null"#,
+                r#","kind":"reply"}],"by":null,"lists_all":false"#,
             ),
         );
 
@@ -628,6 +635,11 @@ mod tests {
                 format!(r#"{mark},"evidence":[{stop},{{"message":"m","transcript":"t"}}]"#),
                 "evidence.1.time",
             ),
+            (
+                "contaminated",
+                format!(r#"{mark},"lists_all":"yes""#),
+                "lists_all",
+            ),
             ("holding", String::new(), "enforce_from"),
             // Another type's.
             (
@@ -655,10 +667,10 @@ mod tests {
         }
     }
 
-    /// The Python writes one with a record of any type, if it's given one.
+    /// The Python writes either with a record of any type, if it's given one.
     #[test]
-    fn read_keeps_another_types_enforce_from() {
-        let on = r#","enforce_from":"2026-12-02T00:00:00Z","other":1"#;
+    fn read_keeps_another_types_enforce_from_and_lists_all() {
+        let on = r#","enforce_from":"2026-12-02T00:00:00Z","lists_all":7,"other":1"#;
         let ask = json("needs_user", &format!(r#","action":"Merge it"{on}"#));
 
         assert_eq!(rewrite(&ask), ask);
@@ -748,7 +760,9 @@ mod tests {
                         of_evidence("unknown", "unknown", "unknown"),
                     ],
                     by: None,
+                    lists_all: false,
                 },
+                audience: Text::parse("team").unwrap(),
             })
         );
         assert_eq!(least.as_ref().unwrap().mark.reason, Slug::REFUSAL);

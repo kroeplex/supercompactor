@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use supercompactor::secrets;
+use supercompactor::store::Appended;
 
 /// JSON with an escape for the delete character and each one that isn't ASCII, as some of them end
 /// a line for some programs.
@@ -39,4 +40,14 @@ pub fn finish(output: &[u8]) -> anyhow::Result<ExitCode> {
         .context("writing to stdout")?;
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prints the cursor after records that were added. They're in the store then, so that whatever
+/// else went wrong is only said on stderr.
+pub fn finish_append(appended: &Appended) -> anyhow::Result<ExitCode> {
+    for problem in &appended.problems {
+        eprintln!("supercompactor: {problem}");
+    }
+
+    finish(format!("{}\n", appended.cursor).as_bytes())
 }

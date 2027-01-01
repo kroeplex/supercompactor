@@ -311,6 +311,11 @@ impl Store {
         }
     }
 
+    /// The name of the branch that it adds to.
+    pub fn branch(&self) -> Result<String, StoreError> {
+        Ok(self.find_branch(None)?.0)
+    }
+
     /// The commits of a branch at `tip`, or else after the one that `since` names. There's
     /// nothing if that isn't one of them.
     fn commits(

@@ -2,14 +2,26 @@
 ##
 ## `scripts/conformance_rust`: Build the Rust version, and run the conformance
 ## suite's tests of the commands it has so far against it. Any arguments are
-## forwarded, as in `scripts/conformance`.
+## forwarded to `cargo test`, as in `scripts/conformance`.
 ##
 
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/base.sh"
 
 ## Each is a file of tests, under `crates/supercompactor-conformance/tests/`.
-_TESTS=(append asks blank call read snapshot stops)
+_TESTS=(append asks blank call marks read snapshot stops unreadable_marks)
+
+## The tests in those files that need `contamination scan`, which it lacks.
+_SKIPPED=(
+  clear_covers_the_stops_it_lists
+  clear_ends_a_hold_until_the_next_stop
+  flag_works_as_contamination_does
+  hold_lasts_past_the_next_scan
+  list_and_others_fail_on_a_line_they_cant_place
+  scan_leaves_an_unreadable_mark_standing
+  scan_saves_the_switch_on
+  snapshot_leaves_out_what_came_after_a_stop_found_later
+)
 
 _main() {
   cd "${BASE__ROOT_DIR}"
@@ -17,8 +29,10 @@ _main() {
   cargo build --package supercompactor-cli
   local target
   target="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)"
+  [[ " $* " == *" -- "* ]] || set -- "$@" --
   SUPERCOMPACTOR_BIN="${target}/debug/supercompactor" \
-    ./scripts/conformance "${_TESTS[@]/#/--test=}" "$@"
+    ./scripts/conformance "${_TESTS[@]/#/--test=}" "$@" \
+    "${_SKIPPED[@]/#/--skip=}"
 }
 
 _main "$@"

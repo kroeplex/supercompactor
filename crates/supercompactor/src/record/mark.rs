@@ -33,6 +33,10 @@ impl Mark {
         match self.state {
             State::Cleared => "A person cleared the mark.",
 
+            _ if self.reason != Slug::REFUSAL => {
+                "This session is marked for what the title says, until a person clears it."
+            }
+
             _ if is_only_lines => {
                 "A line of this session's transcripts can't be read, or has no ID. It could be a \
                  reply that the model's safeguards stopped, so it counts as one until a person \
@@ -106,6 +110,7 @@ mod tests {
                 state,
                 evidence: evidence.into_iter().cloned().collect(),
                 by,
+                lists_all: state == State::Cleared,
             };
             let record = mark.to_record(&subject, &text("team"), now);
             let read = Record::read_stored(record.to_json().as_str().as_bytes()).unwrap();
@@ -119,5 +124,23 @@ mod tests {
             assert!(read.text.as_str().contains(said), "{said}");
             assert_eq!(read.kind, Kind::Contaminated(mark));
         }
+    }
+
+    #[test]
+    fn to_record_says_nothing_of_safeguards_for_another_reason() {
+        let mark = Mark {
+            session: text("local_1"),
+            reason: Slug::parse("leak").unwrap(),
+            state: State::Contaminated,
+            evidence: Vec::new(),
+            by: None,
+            lists_all: false,
+        };
+        let subject = Subject::parse("alpha").unwrap();
+        let record = mark.to_record(&subject, &text("team"), Moment::EPOCH);
+
+        assert_eq!(record.title.as_str(), "leak");
+        assert_eq!(record.topic.as_str(), "contaminated_leak_local_1");
+        assert!(!record.text.as_str().contains("safeguards"));
     }
 }

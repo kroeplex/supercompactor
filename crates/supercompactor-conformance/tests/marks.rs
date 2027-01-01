@@ -533,6 +533,24 @@ fn clear_needs_a_person_who_saw_the_mark() {
     });
 }
 
+/// What can't be read could be a stop that the person hasn't seen.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn clear_needs_a_log_that_can_be_read() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let mark = marks::mark("12:00", &serde_json::json!({}));
+        store.commit_log("alpha", &format!("{mark}\n{{\"not json\n"));
+        let before = store.git(&["rev-parse", "main"]);
+
+        for decision in ["clear", "hold"] {
+            store.decide(decision, &[]).assert_code(1);
+        }
+
+        assert_eq!(store.git(&["rev-parse", "main"]), before);
+    });
+}
+
 /// A decision is for the same readers as the mark it's on.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]

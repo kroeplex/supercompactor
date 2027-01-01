@@ -27,14 +27,18 @@ pub struct Stop<'a> {
     /// Whether it's a line that can't be read, and its name is known. Its time can be another
     /// message's then, or the switch-on's, so it tells it from nothing.
     pub is_line: bool,
+
+    /// Whether it holds its session whenever it was, as it isn't a stop: a person's hold, or a
+    /// record that a clear lists.
+    pub is_hold: bool,
 }
 
 /// The stops that are this evidence, each in its place.
-pub fn read(evidence: &[Evidence]) -> Vec<Stop<'_>> {
+pub fn read<'a>(evidence: impl IntoIterator<Item = &'a Evidence>) -> Vec<Stop<'a>> {
     let mut nameless: BTreeMap<&Text, usize> = BTreeMap::new();
 
     evidence
-        .iter()
+        .into_iter()
         .map(|stop| {
             let transcript = &stop.transcript;
             let message = Some(&stop.message).filter(|message| !message.is_unknown());
@@ -53,6 +57,7 @@ pub fn read(evidence: &[Evidence]) -> Vec<Stop<'_>> {
                 time,
                 number,
                 is_line: stop.kind == Slug::LINE && message.is_some(),
+                is_hold: [Slug::HOLD, Slug::MARK].contains(&stop.kind),
             }
         })
         .collect()
@@ -77,6 +82,11 @@ pub struct Known<'a> {
 }
 
 impl<'a> Known<'a> {
+    /// Whether a clear listed the record with this digest.
+    pub fn has_record(&self, digest: &Text) -> bool {
+        self.messages.contains_key(digest)
+    }
+
     /// Takes in the stops of the next record, which is from `recorded`.
     pub fn add(&mut self, stops: &[Stop<'a>], recorded: DateTime<Utc>) {
         for stop in stops {
