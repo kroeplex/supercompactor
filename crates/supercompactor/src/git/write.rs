@@ -59,8 +59,7 @@ impl Git {
     pub fn init(repo: &Path, branch: &str) -> Result<Self, GitError> {
         let git = Self::new(repo);
 
-        // Not `command`, as git would take note of the paths that it gives.
-        let mut command = git.bare_command();
+        let mut command = git.command();
         command
             .args(["init", "-q"])
             .arg(format!("--initial-branch={branch}"))

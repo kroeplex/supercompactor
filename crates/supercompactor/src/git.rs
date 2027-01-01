@@ -247,9 +247,16 @@ impl Git {
         }
     }
 
-    /// A command that runs git in the repo's directory, without any settings from the environment
-    /// that would lead it elsewhere.
-    fn bare_command(&self) -> Command {
+    /// A command that runs git on this repo and no other, such as one that it's inside of, or that
+    /// a setting of the environment leads to.
+    fn command(&self) -> Command {
+        let option = |name: &str, path: &Path| {
+            let mut option = OsString::from(name);
+            option.push(path);
+
+            option
+        };
+
         let mut command = Command::new("git");
         command
             .env("LC_ALL", "C")
@@ -268,19 +275,6 @@ impl Git {
             command.env_remove(variable);
         }
 
-        command
-    }
-
-    /// A command that runs git on this repo and no other, such as one that it's inside of.
-    fn command(&self) -> Command {
-        let option = |name: &str, path: &Path| {
-            let mut option = OsString::from(name);
-            option.push(path);
-
-            option
-        };
-
-        let mut command = self.bare_command();
         command
             .arg(option("--git-dir=", &self.directory()))
             .arg(option("--work-tree=", &self.repo));
