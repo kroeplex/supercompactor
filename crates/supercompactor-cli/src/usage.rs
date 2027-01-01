@@ -1,4 +1,4 @@
-//! What's wrong with how a command is used.
+//! What commands take in common, and what's wrong with how one is used.
 
 use std::path::PathBuf;
 
@@ -28,13 +28,16 @@ pub struct StoreArguments {
 }
 
 impl StoreArguments {
-    pub fn open(&self) -> anyhow::Result<Store> {
-        let path = self
-            .store
-            .clone()
-            .or_else(|| Environment::current().path(STORE))
-            .ok_or_else(|| UsageError(format!("no store: pass --store or set ${STORE}")))?;
+    /// The store, if there's one to use.
+    pub fn open_any(&self, environment: &Environment) -> anyhow::Result<Option<Store>> {
+        let path = self.store.clone().or_else(|| environment.path(STORE));
 
-        Ok(Store::open(&path)?)
+        Ok(path.map(|path| Store::open(&path)).transpose()?)
+    }
+
+    pub fn open(&self, environment: &Environment) -> anyhow::Result<Store> {
+        let store = self.open_any(environment)?;
+
+        Ok(store.ok_or_else(|| UsageError(format!("no store: pass --store or set ${STORE}")))?)
     }
 }

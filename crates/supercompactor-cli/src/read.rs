@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::process::ExitCode;
 
 use clap::Args;
+use supercompactor::environment::Environment;
 use supercompactor::json::Builder;
 use supercompactor::json::Value;
 use supercompactor::name::Subject;
@@ -41,10 +42,10 @@ fn render(entry: &Entry) -> Option<String> {
     Some(output::render_json(line.finish().as_str()))
 }
 
-pub fn run(arguments: &ReadArguments) -> anyhow::Result<ExitCode> {
+pub fn run(arguments: &ReadArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
     let subjects: BTreeSet<Subject> = arguments.subject.iter().cloned().collect();
 
-    let added = arguments.store.open()?.read(Query {
+    let added = arguments.store.open(environment)?.read(Query {
         branch: arguments.branch.as_deref(),
         since: arguments.since.as_deref(),
         subjects: Some(&subjects).filter(|subjects| !subjects.is_empty()),

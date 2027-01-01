@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use clap::Args;
+use supercompactor::environment::Environment;
 
 use crate::output;
 use crate::usage::StoreArguments;
@@ -13,8 +14,8 @@ pub struct NeedsRefsArguments {
     store: StoreArguments,
 }
 
-pub fn run(arguments: &NeedsRefsArguments) -> anyhow::Result<ExitCode> {
-    let refs = arguments.store.open()?.asks()?;
+pub fn run(arguments: &NeedsRefsArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
+    let refs = arguments.store.open(environment)?.asks()?;
 
     let lines: String = refs
         .tips

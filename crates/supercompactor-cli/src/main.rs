@@ -62,13 +62,15 @@ struct Arguments {
 }
 
 fn main() -> ExitCode {
+    let environment = Environment::current();
+
     let done = match Arguments::parse().command {
         Command::Init(arguments) => init::run(&arguments),
-        Command::Append(arguments) => append::run(&arguments),
-        Command::Read(arguments) => read::run(&arguments),
-        Command::NeedsRefs(arguments) => needs_refs::run(&arguments),
+        Command::Append(arguments) => append::run(&arguments, &environment),
+        Command::Read(arguments) => read::run(&arguments, &environment),
+        Command::NeedsRefs(arguments) => needs_refs::run(&arguments, &environment),
         Command::Blank => blank::run(),
-        Command::ClaudeCode(command) => claude_code::run(&command, &Environment::current()),
+        Command::ClaudeCode(command) => claude_code::run(&command, &environment),
     };
 
     done.unwrap_or_else(|error| {

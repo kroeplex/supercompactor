@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use clap::Args;
+use supercompactor::environment::Environment;
 use supercompactor::name::Subject;
 use supercompactor::record::Record;
 use supercompactor::secrets;
@@ -53,14 +54,14 @@ fn read(input: &[u8], subject: Option<&Subject>, now: Moment) -> Result<Vec<Reco
     Ok(records)
 }
 
-pub fn run(arguments: &AppendArguments) -> anyhow::Result<ExitCode> {
+pub fn run(arguments: &AppendArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
     let mut input = Vec::new();
     io::stdin()
         .read_to_end(&mut input)
         .context("reading stdin")?;
 
     let records = read(&input, arguments.subject.as_ref(), Moment::now())?;
-    let Appended { cursor, problems } = arguments.store.open()?.append(&records)?;
+    let Appended { cursor, problems } = arguments.store.open(environment)?.append(&records)?;
 
     // The records are in the store, so none of these makes the command fail.
     for problem in problems {
