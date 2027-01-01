@@ -9,7 +9,6 @@ use chrono::Utc;
 use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
-use supercompactor::holding;
 use supercompactor::index::message::MessageId;
 use supercompactor::name::Subject;
 use supercompactor::readable;
@@ -68,12 +67,8 @@ impl TurnsArguments {
         environment: &Environment,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
-        let setting = holding::setting(environment);
+        let setting = usage::read_setting(environment);
         let session = &self.session.id;
-
-        if let Err(error) = &setting {
-            eprintln!("supercompactor: every mark holds its session: {error}");
-        }
 
         let readable = if let Some(store) = self.store.open_any(environment)? {
             let subjects = store.subjects()?;

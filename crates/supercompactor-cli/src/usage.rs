@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::Args;
 use supercompactor::environment::Environment;
+use supercompactor::holding;
+use supercompactor::holding::Setting;
 use supercompactor::name::Subject;
 use supercompactor::store::Store;
 
@@ -17,6 +19,18 @@ pub struct UsageError(pub String);
 
 pub fn parse_subject(text: &str) -> Result<Subject, &'static str> {
     Subject::parse(text).ok_or("not a subject's ID")
+}
+
+/// Reads since when marked sessions are held on this computer. If there's no telling, it says on
+/// stderr what that means.
+pub fn read_setting(environment: &Environment) -> Setting {
+    let setting = holding::setting(environment);
+
+    if let Err(error) = &setting {
+        eprintln!("supercompactor: every mark holds its session: {error}");
+    }
+
+    setting
 }
 
 /// Which store.

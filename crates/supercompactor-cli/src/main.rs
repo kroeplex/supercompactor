@@ -6,6 +6,7 @@ mod init;
 mod append;
 mod read;
 mod needs_refs;
+mod snapshot;
 mod blank;
 mod claude_code;
 
@@ -39,6 +40,9 @@ enum Command {
     /// A program that waits on each of them hears of every new ask.
     NeedsRefs(needs_refs::NeedsRefsArguments),
 
+    /// Show each subject's topics as they stand, as Markdown.
+    Snapshot(snapshot::SnapshotArguments),
+
     /// Copy stdin to stdout with keys and tokens blanked.
     #[command(long_about = blank::description())]
     Blank,
@@ -69,6 +73,7 @@ fn main() -> ExitCode {
         Command::Append(arguments) => append::run(&arguments, &environment),
         Command::Read(arguments) => read::run(&arguments, &environment),
         Command::NeedsRefs(arguments) => needs_refs::run(&arguments, &environment),
+        Command::Snapshot(arguments) => snapshot::run(&arguments, &environment),
         Command::Blank => blank::run(),
         Command::ClaudeCode(command) => claude_code::run(&command, &environment),
     };

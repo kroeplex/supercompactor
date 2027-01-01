@@ -71,10 +71,10 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
 - It blanks keys and tokens.
 - It reads a session's turns, after a message, within a time range or up to a size, as
   they're printed for a model.
-- The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs` and
-  `blank`, and `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a
-  session that was stopped. The suite also runs against all of them but `transcript`, `turns`
-  and `call`.
+- The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
+  `snapshot` and `blank`, and `claude-code`'s `transcript`, `stops`, `turns` and `call`.
+  `turns` holds back a session that was stopped. The suite also runs against all of them but
+  `transcript`, `turns` and `call`.
 - It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
   it tells whether all that came since is routine.
 - It tells the model what a window is about, with the subject's topics, makes the call by

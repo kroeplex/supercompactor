@@ -30,14 +30,14 @@ touch "${0%/*}/../ended"
 exit $status
 "#;
 
-/// This program, to work on the store in `directory` with the git there.
-fn program(directory: &Path, arguments: &[&str]) -> Command {
+/// `name`, to work on the store in `directory` with the git there.
+fn command(directory: &Path, name: &str, arguments: &[&str]) -> Command {
     let mut path = directory.join("bin").into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
 
-    let mut program = Command::new(env!("CARGO_BIN_EXE_supercompactor"));
-    program
+    let mut command = Command::new(name);
+    command
         .args(arguments)
         .current_dir(directory)
         .env("SUPERCOMPACTOR_STORE", directory.join("store"))
@@ -47,7 +47,12 @@ fn program(directory: &Path, arguments: &[&str]) -> Command {
         .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "Ada")))
         .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_EMAIL"), "ada@example.com")));
 
-    program
+    command
+}
+
+/// This program, to work on the store in `directory`.
+fn program(directory: &Path, arguments: &[&str]) -> Command {
+    command(directory, env!("CARGO_BIN_EXE_supercompactor"), arguments)
 }
 
 /// What becomes of `command`.
@@ -67,6 +72,22 @@ fn make_store(directory: &Path) {
     assert!(made.status.success(), "{made:?}");
 }
 
+/// Commits `log` as the log of `alpha`, whatever is in it.
+fn commit_log(directory: &Path, log: &str) {
+    std::fs::create_dir_all(directory.join("store/alpha")).unwrap();
+    std::fs::write(directory.join("store/alpha/log.jsonl"), log).unwrap();
+
+    for arguments in [&["add", "--all"][..], &["commit", "--message=Log"]] {
+        let done = run(command(
+            directory,
+            "git",
+            &[&["-C", "store"], arguments].concat(),
+        ));
+
+        assert!(done.status.success(), "{done:?}");
+    }
+}
+
 /// Starts to add a question with this text, with `slow` as the command of git that's slow.
 fn start_append(directory: &Path, text: &str, slow: &str) -> Child {
     let input = directory.join(text);
@@ -82,27 +103,6 @@ fn start_append(directory: &Path, text: &str, slow: &str) -> Child {
         .stdout(Stdio::null());
 
     process::start(&mut append).unwrap()
-}
-
-/// The others can still be waited on, but a reader has to know that one is missing.
-#[test]
-fn needs_refs_prints_the_others_and_fails_if_one_cant_be_read() {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = directory.path();
-
-    make_store(directory);
-
-    let appended = start_append(directory, "first", "").wait().unwrap();
-
-    assert!(appended.success());
-
-    std::fs::write(directory.join("store/.git/refs/needs/other"), "gone\n").unwrap();
-    let finished = run(program(directory, &["needs-refs"]));
-    let error = String::from_utf8(finished.stderr).unwrap();
-
-    assert_eq!(finished.status.code(), Some(1));
-    assert!(finished.stdout.starts_with(b"refs/needs/main "));
-    assert!(error.contains("refs/needs/other"), "{error}");
 }
 
 /// Kills an append while git does `slow` for it, and makes another one.
@@ -147,6 +147,27 @@ fn kill_append(slow: &str) {
     assert_eq!(read.lines().count(), 2, "{slow}: {read}");
 }
 
+/// The others can still be waited on, but a reader has to know that one is missing.
+#[test]
+fn needs_refs_prints_the_others_and_fails_if_one_cant_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    make_store(directory);
+
+    let appended = start_append(directory, "first", "").wait().unwrap();
+
+    assert!(appended.success());
+
+    std::fs::write(directory.join("store/.git/refs/needs/other"), "gone\n").unwrap();
+    let finished = run(program(directory, &["needs-refs"]));
+    let error = String::from_utf8(finished.stderr).unwrap();
+
+    assert_eq!(finished.status.code(), Some(1));
+    assert!(finished.stdout.starts_with(b"refs/needs/main "));
+    assert!(error.contains("refs/needs/other"), "{error}");
+}
+
 /// What an append started is finished even if the append is killed. So the next one waits for that,
 /// rather than having the branch or a file change while it's at work on it.
 #[test]
@@ -154,4 +175,98 @@ fn append_waits_for_what_a_killed_one_left_running() {
     for slow in ["update-ref", "checkout"] {
         kill_append(slow);
     }
+}
+
+/// A snapshot that lacks something looks the same as one of a subject that has nothing to show.
+#[test]
+fn snapshot_says_what_it_leaves_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let snapshot = |options: &[&str]| {
+        let finished = run(program(directory, &[&["snapshot"], options].concat()));
+
+        assert!(finished.status.success(), "{finished:?}");
+
+        (
+            String::from_utf8(finished.stdout).unwrap(),
+            String::from_utf8(finished.stderr).unwrap(),
+        )
+    };
+    let [team, others, nobody] = ["team", "others", "nobody"].map(|name| ["--audience", name]);
+    let unknown = r#"{"subject":"alpha","type":"from_the_future"}"#;
+    let record = |audience: &str, fields: &str| {
+        format!(
+            r#"{{"subject":"alpha","title":"Notes","text":"Text","time":"2026-12-01T12:00:00Z","audience":{audience},{fields}}}"#
+        )
+    };
+    let summary = record(r#""team""#, r#""type":"summary","topic":"notes""#);
+    let mark = concat!(
+        r#""type":"contaminated","topic":"contaminated_refusal_local_1""#,
+        r#","session":"local_1","reason":"refusal","state":"contaminated""#,
+    );
+
+    make_store(directory);
+    commit_log(directory, &format!("{unknown}\n"));
+
+    assert_eq!(
+        snapshot(&team),
+        (
+            String::new(),
+            "supercompactor: alpha: skipped 1 unknown or invalid records\n".to_owned()
+        )
+    );
+
+    // With another record, the snapshot itself has the number.
+    commit_log(directory, &format!("{unknown}\n{summary}\n"));
+
+    assert!(snapshot(&team).0.contains("_Skipped 1 unknown"));
+    assert_eq!(snapshot(&team).1, "");
+
+    // This one can't be told to be for somebody else, unlike a mark for `others`.
+    let unreadable = record("7", mark);
+
+    commit_log(directory, &format!("{unreadable}\n{summary}\n"));
+
+    assert_eq!(
+        snapshot(&team).1,
+        "supercompactor: alpha: the mark on local_1 isn't shown, as its audience can't be read\n"
+    );
+    assert_eq!(
+        snapshot(&[&team[..], &["--json"]].concat()).1,
+        snapshot(&team).1
+    );
+    assert!(snapshot(&[]).0.contains("local_1"));
+    assert_eq!(snapshot(&[]).1, "");
+
+    // A later record of the mark can be read, or a person cleared it.
+    let cleared = mark.replace(r#""state":"contaminated""#, r#""state":"cleared""#);
+
+    for later in [
+        record(r#""team""#, mark),
+        record(r#""others""#, mark),
+        record(r#""unknown""#, &cleared),
+    ] {
+        commit_log(
+            directory,
+            &format!("{unreadable}\n{unreadable}\n{later}\n{summary}\n"),
+        );
+
+        assert_eq!(snapshot(&team).1, "", "{later}");
+    }
+
+    let key = format!("AKIA{}", "A".repeat(16));
+    let named = unreadable.replace("local_1", &key);
+
+    commit_log(directory, &format!("{named}\n{summary}\n"));
+
+    assert!(snapshot(&team).1.contains("[redacted aws_key]"));
+
+    let of_others = record(r#""others""#, mark);
+
+    commit_log(directory, &format!("{of_others}\n{summary}\n"));
+
+    assert_eq!(snapshot(&team).1, "");
+    assert!(snapshot(&others).0.contains("local_1"));
+    assert_eq!(snapshot(&others).1, "");
+    assert_eq!(snapshot(&nobody), (String::new(), String::new()));
 }
