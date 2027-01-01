@@ -8,11 +8,10 @@ use std::io;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::environment::Environment;
+use crate::files;
 use crate::files::Unreadable;
 use crate::id::Id;
 use crate::index::Index;
@@ -28,9 +27,6 @@ const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How many bytes are read past what a file holds before it's written again.
 const SAVED_EVERY: u64 = 1 << 20;
-
-/// How many files this process has started to write, which tells their names apart.
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Creates a directory that only its owner can use, and those above it.
 fn create_directory(directory: &Path) -> io::Result<()> {
@@ -78,20 +74,6 @@ fn create(path: &Path, contents: &[u8]) -> io::Result<()> {
     options.open(path)?.write_all(contents)
 }
 
-/// Puts a file at `path` in one step, so that no one reads half of it.
-fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
-    let replaced = create(&temporary, contents).and_then(|()| std::fs::rename(&temporary, path));
-
-    if replaced.is_err() {
-        // The first failure is the one that matters, and there may be no file to remove.
-        let _ = std::fs::remove_file(&temporary);
-    }
-
-    replaced
-}
-
 /// The directory where indexes are kept, in one of its own for each version, or `None` if
 /// they're kept nowhere. Older versions' are removed from it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,7 +113,7 @@ impl Cache {
         let rest = index.to_bytes().ok()?;
         let contents = [digest::of(&rest).to_le_bytes().as_slice(), &rest].concat();
 
-        replace(&self.file(&index.id)?, &contents).ok()?;
+        files::replace(&self.file(&index.id)?, |path| create(path, &contents)).ok()?;
         remove_old_versions(directory);
 
         Some(())

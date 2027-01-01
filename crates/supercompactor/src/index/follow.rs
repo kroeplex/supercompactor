@@ -10,6 +10,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::files::Identity;
 use crate::files::Unreadable;
 use crate::index::again::Onward;
 use crate::index::digest;
@@ -26,44 +27,6 @@ const BUFFER: usize = 1 << 16;
 pub trait Findings: Clone + Default {
     /// Takes in the line that starts at byte `place` of `file`.
     fn note(&mut self, place: u64, line: &Line<'_>, file: &File) -> io::Result<()>;
-}
-
-/// Which file a path leads to, and its state.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-struct Identity {
-    device: u64,
-    inode: u64,
-
-    /// When anything about it last changed, in seconds and nanoseconds since the epoch: what
-    /// it holds, or who may read it. `None` where the system doesn't tell.
-    changed: Option<(u64, u64)>,
-}
-
-impl Identity {
-    #[cfg(unix)]
-    fn of(metadata: &Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let seconds = u64::try_from(metadata.ctime());
-        let nanoseconds = u64::try_from(metadata.ctime_nsec());
-
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            changed: seconds.ok().zip(nanoseconds.ok()),
-        }
-    }
-
-    /// Every file is the same one here, so only its length and its last bytes tell it apart.
-    #[cfg(not(unix))]
-    fn of(_: &Metadata) -> Self {
-        Self::default()
-    }
-
-    /// Whether this is the same file as the other, whatever was written to it since.
-    fn is_file(&self, other: &Self) -> bool {
-        (self.device, self.inode) == (other.device, other.inode)
-    }
 }
 
 /// The digest of the bytes of `file` just before `place`.

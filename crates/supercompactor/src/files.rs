@@ -1,13 +1,21 @@
 //! Looks at files and directories without taking one that can't be read for one that isn't
 //! there, since it could be hiding something. A link that leads nowhere counts as one that
 //! can't be read, as what it leads to may be on a disk that isn't there just now.
+//!
+//! It also tells a file from another one at the same path, and puts one in another's place.
 
 use std::ffi::OsStr;
+use std::fs::Metadata;
 use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
+
+use serde::Deserialize;
+use serde::Serialize;
 
 /// A file or a directory that can't be read, so what it holds isn't known.
 #[derive(Debug, thiserror::Error)]
@@ -17,6 +25,62 @@ pub struct Unreadable {
 
     /// What failed.
     pub error: io::Error,
+}
+
+/// Which file a path leads to, and its state.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Identity {
+    device: u64,
+    inode: u64,
+
+    /// When anything about it last changed, in seconds and nanoseconds since the epoch: what
+    /// it holds, or who may read it. `None` where the system doesn't tell.
+    pub changed: Option<(u64, u64)>,
+}
+
+impl Identity {
+    #[cfg(unix)]
+    pub fn of(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let seconds = u64::try_from(metadata.ctime());
+        let nanoseconds = u64::try_from(metadata.ctime_nsec());
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: seconds.ok().zip(nanoseconds.ok()),
+        }
+    }
+
+    /// Every file is the same one here.
+    #[cfg(not(unix))]
+    pub fn of(_: &Metadata) -> Self {
+        Self::default()
+    }
+
+    /// Whether this is the same file as the other, whatever was written to it since.
+    pub fn is_file(&self, other: &Self) -> bool {
+        (self.device, self.inode) == (other.device, other.inode)
+    }
+}
+
+/// How many files this process has started to write, which tells their names apart.
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Puts a file at `path` in one step, so that no one reads half of it. `create` makes it, at
+/// another path in the same directory.
+pub fn replace(path: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
+    let replaced = create(&temporary).and_then(|()| std::fs::rename(&temporary, path));
+
+    if replaced.is_err() {
+        // The first failure is the one that matters, and there may be no file to remove.
+        let _ = std::fs::remove_file(&temporary);
+    }
+
+    replaced
 }
 
 /// Somewhere to look for a file or a directory.
@@ -147,6 +211,27 @@ mod tests {
             path: path.to_path_buf(),
             known: path.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn replace_leaves_nothing_behind_if_it_fails() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = tree.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+
+        let full = replace(&path, |path| {
+            std::fs::write(path, "ne")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+
+        assert!(full.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(tree.path().read_dir().unwrap().count(), 1);
+
+        replace(&path, |path| std::fs::write(path, "new")).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(tree.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]
