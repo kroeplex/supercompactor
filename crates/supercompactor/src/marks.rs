@@ -352,8 +352,8 @@ pub struct Change {
     /// The mark to record.
     pub mark: Mark,
 
-    /// Whether it lists a stop that no record of it did.
-    pub has_new_stop: bool,
+    /// The message of each stop that it lists and that no record of it did.
+    pub new_stops: Vec<Text>,
 }
 
 /// The marks in a subject's log, and since when marked sessions are held. The log says that for
@@ -487,6 +487,13 @@ impl<'a> Marks<'a> {
         self.of(session).next().is_some()
     }
 
+    /// What the latest record of the mark on `session` for a stopped reply says.
+    pub fn latest(&self, session: &Text) -> Option<&Mark> {
+        let entries = self.histories.get(&(session.clone(), Slug::REFUSAL))?;
+
+        entries.last().map(|entry| &entry.mark)
+    }
+
     /// Since when marked sessions are held, by the setting alone. If nobody can tell, that's
     /// before every stop.
     fn set(&self) -> Option<DateTime<Utc>> {
@@ -590,7 +597,7 @@ impl<'a> Marks<'a> {
         }
 
         let new = stops::missing(found, &known);
-        let has_new_stop = !new.is_empty();
+        let new_stops: Vec<Text> = new.iter().map(|stop| stop.message.clone()).collect();
         let latest = entries.last().map(|entry| &entry.mark);
 
         // Nothing in the transcripts undoes the stop of a call, as it isn't in them.
@@ -628,7 +635,7 @@ impl<'a> Marks<'a> {
                 && (has_call || !found.is_empty())
         });
 
-        let mark = (is_behind || is_changed || has_new_stop).then(|| Mark {
+        let mark = (is_behind || is_changed || !new.is_empty()).then(|| Mark {
             session: session.clone(),
             reason: Slug::REFUSAL,
             state,
@@ -640,7 +647,7 @@ impl<'a> Marks<'a> {
             self.add(None, Some(now.time()), mark.clone(), true);
         }
 
-        mark.map(|mark| Change { mark, has_new_stop })
+        mark.map(|mark| Change { mark, new_stops })
     }
 }
 
@@ -1545,21 +1552,27 @@ mod tests {
         let marked = [mark(14, "contaminated", &[&one], "")];
         let cleared = [&marked[..], &[mark(15, "cleared", &[&one], "")]].concat();
 
-        let has_new_stop = |lines: &[String], found: &[&String], is_live| {
+        let new_stops = |lines: &[String], found: &[&String], is_live| {
             let found: Vec<Evidence> = found.iter().map(|stop| evidence(stop)).collect();
 
             marks_from(0, lines)
                 .update(&text("local_1"), &found, is_live, Moment::now())
-                .map(|change| change.has_new_stop)
+                .map(|change| change.new_stops)
         };
 
-        assert_eq!(has_new_stop(&[], &[&one], true), Some(true));
-        assert_eq!(has_new_stop(&marked, &[&one, &two], true), Some(true));
-        assert_eq!(has_new_stop(&cleared, &[&one, &two], true), Some(true));
+        assert_eq!(new_stops(&[], &[&one], true), Some(vec![text("m-1")]));
+        assert_eq!(
+            new_stops(&marked, &[&one, &two], true),
+            Some(vec![text("m-2")])
+        );
+        assert_eq!(
+            new_stops(&cleared, &[&one, &two], true),
+            Some(vec![text("m-2")])
+        );
 
         // A rewind undid it.
-        assert_eq!(has_new_stop(&marked, &[&one], false), Some(false));
-        assert_eq!(has_new_stop(&marked, &[&one], true), None);
+        assert_eq!(new_stops(&marked, &[&one], false), Some(Vec::new()));
+        assert_eq!(new_stops(&marked, &[&one], true), None);
     }
 
     #[test]

@@ -57,6 +57,13 @@ impl Slug {
     /// The kind of a line that can't be read, or of a stopped reply without an ID.
     pub const LINE: Self = Self(Cow::Borrowed("line"));
 
+    /// The kind of a person's hold, which a mark lists so that a clear can.
+    pub const HOLD: Self = Self(Cow::Borrowed("hold"));
+
+    /// The kind of a record of the mark itself that holds the session and lists no such hold, as
+    /// a clear lists it.
+    pub const MARK: Self = Self(Cow::Borrowed("mark"));
+
     /// The topic of the records that say since when marked sessions are held.
     pub const HOLDING: Self = Self(Cow::Borrowed("holding"));
 

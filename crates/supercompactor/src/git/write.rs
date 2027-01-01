@@ -183,8 +183,6 @@ mod tests {
     #[test]
     fn add_leaves_a_ref_that_has_moved_on() {
         let repo = Repo::new();
-        repo.git(&["config", "user.name", "Ada"]);
-        repo.git(&["config", "user.email", "ada@example.com"]);
 
         let git = Git::new(repo.path());
         let lock = File::create(repo.path().join("lock")).unwrap();

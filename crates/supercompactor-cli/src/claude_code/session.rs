@@ -42,6 +42,25 @@ impl DirectoryArguments {
 
         Ok((records.find(session)?, projects.list()?))
     }
+
+    /// Brings the indexes of the session's transcripts up to date, and gives them, the oldest
+    /// first.
+    pub fn read_indexes(
+        &self,
+        environment: &Environment,
+        session: &Id,
+    ) -> anyhow::Result<Vec<Index>> {
+        let (session, listing) = self.find(environment, session)?;
+        let cache = Cache::of(environment);
+
+        let indexes: Result<Vec<Index>, _> = session
+            .transcripts(&listing)?
+            .iter()
+            .map(|transcript| cache.open(transcript))
+            .collect();
+
+        Ok(indexes?)
+    }
 }
 
 /// A session, and where it's looked for.
@@ -64,15 +83,6 @@ impl SessionArguments {
     /// Brings the indexes of the session's transcripts up to date, and gives them, the oldest
     /// first.
     pub fn read_indexes(&self, environment: &Environment) -> anyhow::Result<Vec<Index>> {
-        let (session, listing) = self.find(environment)?;
-        let cache = Cache::of(environment);
-
-        let indexes: Result<Vec<Index>, _> = session
-            .transcripts(&listing)?
-            .iter()
-            .map(|transcript| cache.open(transcript))
-            .collect();
-
-        Ok(indexes?)
+        self.directories.read_indexes(environment, &self.id)
     }
 }

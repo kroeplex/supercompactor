@@ -137,7 +137,7 @@ pub fn readable<'a>(
         let mut marks = Marks::new(log, &setting);
 
         // What's found is only judged here. A scan records it.
-        let _ = scan::scan(&mut marks, session, history, Moment::now());
+        let _ = scan::scan(&mut marks, session, history, None, Moment::now());
 
         match marks.judge(&name) {
             Verdict::Held {
