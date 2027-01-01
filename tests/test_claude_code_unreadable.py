@@ -13,6 +13,19 @@ from tests._claude_code import write_session
 from tests._claude_code import write_transcript
 
 
+@pytest.mark.parametrize(
+    'text', ['', '{"sessionId": ', '{"sessionId": "local_1", "cliSessionId": "../x"}']
+)
+def test_find_session__a_record_that_isnt_one(tmp_path: Path, text: str) -> None:
+    """Even beside another, as it could be the latest."""
+    write_session(tmp_path, 'broken', sessionId='local_1').write_text(text)
+    with pytest.raises(OSError, match='broken'):
+        claude_code.find_session('local_1', tmp_path)
+    write_session(tmp_path, 'good', sessionId='local_1', lastActivityAt=1)
+    with pytest.raises(OSError, match='broken'):
+        claude_code.find_session('local_1', tmp_path)
+
+
 @pytest.mark.parametrize('name', ['old', 'current'])
 def test_list_transcripts__a_directory_that_cant_be_read(
     tmp_path: Path, name: str
@@ -92,5 +105,16 @@ def test_read_flags__a_link_to_subagents_that_are_gone(
 def test_read_flags__subagents_that_cant_be_listed(tmp_path: Path) -> None:
     path = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
     subagent = write_transcript(tmp_path, 'a/subagents/agent-x', [refusal('r1')])
+    with unreadable(subagent.parent), pytest.raises(PermissionError):
+        claude_code.read_flags([path])
+
+
+def test_read_flags__a_workflow_s_subagents_that_cant_be_listed(
+    tmp_path: Path,
+) -> None:
+    path = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
+    subagent = write_transcript(
+        tmp_path, 'a/subagents/workflows/w1/agent-x', [refusal('r1')]
+    )
     with unreadable(subagent.parent), pytest.raises(PermissionError):
         claude_code.read_flags([path])
