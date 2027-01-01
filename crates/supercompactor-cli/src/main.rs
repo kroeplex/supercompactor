@@ -8,6 +8,7 @@ mod read;
 mod needs_refs;
 mod blank;
 mod claude_code;
+mod contamination;
 
 use std::process::ExitCode;
 
@@ -46,6 +47,14 @@ enum Command {
     /// Read the sessions of Claude Code and its desktop app.
     #[command(subcommand)]
     ClaudeCode(claude_code::Command),
+
+    /// Mark sessions that something was noticed in, such as a stopped reply.
+    #[command(subcommand)]
+    Contamination(contamination::Command),
+
+    /// The same as contamination, by its earlier name.
+    #[command(subcommand)]
+    Flag(contamination::Command),
 }
 
 /// Short records of long agent sessions, for an orchestrator and a dashboard to read.
@@ -71,6 +80,9 @@ fn main() -> ExitCode {
         Command::NeedsRefs(arguments) => needs_refs::run(&arguments, &environment),
         Command::Blank => blank::run(),
         Command::ClaudeCode(command) => claude_code::run(&command, &environment),
+        Command::Contamination(command) | Command::Flag(command) => {
+            contamination::run(&command, &environment)
+        }
     };
 
     done.unwrap_or_else(|error| {
