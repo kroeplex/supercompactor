@@ -1,9 +1,13 @@
 //! How a subject is driven, as its state directory says.
 
+use chrono::DateTime;
+use chrono::Utc;
+
 use crate::drive::state;
 use crate::drive::state::StateDirectory;
 use crate::drive::state::StateError;
 use crate::id::Id;
+use crate::time;
 
 /// The session that a subject is about now.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -50,6 +54,17 @@ pub struct Driving {
 
     /// Why `drive` stopped with it, or else what failed last, if that still does.
     pub error: Option<String>,
+
+    /// Since when nothing drives it, if nothing does and that's known.
+    pub stopped_since: Option<DateTime<Utc>>,
+
+    /// Since when it has failed, if it does and that's known.
+    pub failing_since: Option<DateTime<Utc>>,
+}
+
+/// The time that `text` starts with, if it does.
+fn parse_time(text: Option<&str>) -> Option<DateTime<Utc>> {
+    text?.split_whitespace().next().and_then(time::parse)
 }
 
 /// The ID of the subject's session, as it's written, if any is.
@@ -89,17 +104,25 @@ impl Driving {
         let mut note = |error: StateError| notes.push(error.to_string());
         let mut read = |name| state.read(name).map_err(&mut note).ok().flatten();
 
-        let [cursor, summarizer, failure, why] = [
+        let [cursor, summarizer, failure, failing_since, why] = [
             state::CURSOR,
             state::SUMMARIZER,
             state::ERROR,
+            state::FAILING_SINCE,
             state::STOPPED,
         ]
         .map(&mut read);
 
         let is_running = state.is_driven().map_err(&mut note).unwrap_or_default();
+        let released = (!is_running)
+            .then(|| state.read(state::LOCK).map_err(&mut note).ok().flatten())
+            .flatten();
+
         let mut has = |name| state.has(name).map_err(&mut note).unwrap_or_default();
         let is_driven = is_running || has(state::CONFIG);
+
+        // A person who writes the file may leave the time out.
+        let stopped_since = parse_time(why.as_deref()).or_else(|| parse_time(released.as_deref()));
 
         // The file counts even if nothing could be written to it.
         let stop = has(state::STOPPED).then(|| {
@@ -118,6 +141,8 @@ impl Driving {
             is_driven,
             is_running,
             error: stop.or(failure).filter(|_| is_driven),
+            stopped_since,
+            failing_since: parse_time(failing_since.as_deref()),
         }
     }
 }

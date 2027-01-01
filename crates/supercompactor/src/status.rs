@@ -97,6 +97,9 @@ pub struct Status {
     pub subject: Subject,
     pub condition: Condition,
 
+    /// Since when that's so, if it's anything that needs a person and if that's known.
+    pub since: Option<DateTime<Utc>>,
+
     /// What its state directory says, if it has one.
     pub driving: Option<Driving>,
 
@@ -153,8 +156,12 @@ impl Status {
 }
 
 impl Sources {
-    /// How a subject stands by its state directory and its session's times.
-    fn condition(&self, driving: Option<&Driving>, times: Option<&Times>) -> Condition {
+    /// How a subject stands by its state directory and its session's times, and since when.
+    fn judge_condition(
+        &self,
+        driving: Option<&Driving>,
+        times: Option<&Times>,
+    ) -> (Condition, Option<DateTime<Utc>>) {
         let pending = times.and_then(|times| {
             if times.found {
                 times.oldest_unread
@@ -166,11 +173,14 @@ impl Sources {
         let is_behind = pending.is_some_and(|ended| self.now.time() - ended > self.stale);
 
         match driving {
-            Some(driving) if !driving.is_running => Condition::Stopped,
-            Some(driving) if driving.error.is_some() => Condition::Failing,
-            _ if is_behind => Condition::Behind,
-            _ if times.is_none() => Condition::Unknown,
-            _ => Condition::Ok,
+            Some(driving) if !driving.is_running => (Condition::Stopped, driving.stopped_since),
+            Some(driving) if driving.error.is_some() => (Condition::Failing, driving.failing_since),
+            _ if is_behind => (
+                Condition::Behind,
+                pending.and_then(|ended| ended.checked_add_signed(self.stale)),
+            ),
+            _ if times.is_none() => (Condition::Unknown, None),
+            _ => (Condition::Ok, None),
         }
     }
 
@@ -224,6 +234,8 @@ impl Sources {
         };
         hide(&mut work, is_held == Some(true), judged.cleared);
 
+        let (condition, since) = self.judge_condition(driving.as_ref(), times.as_ref());
+
         // Two things can need the same file.
         let mut seen = BTreeSet::new();
         notes.extend(of_transcripts);
@@ -232,7 +244,8 @@ impl Sources {
 
         Status {
             subject: subject.clone(),
-            condition: self.condition(driving.as_ref(), times.as_ref()),
+            condition,
+            since,
             driving,
             is_held,
             times,
@@ -1299,6 +1312,77 @@ mod tests {
             stopped.starts_with("stopped it failed; remove "),
             "{stopped}"
         );
+    }
+
+    #[test]
+    fn check_says_since_when_a_subject_is_stopped() {
+        let since = |stop: Option<&str>, released: &str| {
+            let computer = Computer::new(&finished());
+            computer.write_state(state::CONFIG, "");
+            computer.write_state(state::LOCK, released);
+            computer.write_state(state::FAILING_SINCE, "2026-12-09T00:00:00Z");
+
+            if let Some(stop) = stop {
+                computer.write_state(state::STOPPED, stop);
+            }
+
+            let status = computer.check();
+
+            assert_eq!(status.condition, Condition::Stopped);
+
+            status.since.map(|time| time.to_rfc3339())
+        };
+
+        let released = "2026-12-10T00:00:00Z\n";
+        let at_release = Some("2026-12-10T00:00:00+00:00".to_owned());
+
+        assert_eq!(since(None, released), at_release);
+        assert_eq!(since(Some("by a person"), released), at_release);
+        assert_eq!(since(Some(""), released), at_release);
+        assert_eq!(
+            since(Some("2026-12-08T00:00:00Z no answer"), released),
+            Some("2026-12-08T00:00:00+00:00".to_owned())
+        );
+
+        // Whoever drove it was killed.
+        assert_eq!(since(None, ""), None);
+        assert_eq!(since(None, "4711"), None);
+    }
+
+    #[test]
+    fn check_says_since_when_a_subject_is_failing_or_behind() {
+        let since = |files: &[(&str, &str)]| {
+            let computer = Computer::new(&finished());
+
+            for (name, text) in files {
+                computer.write_state(name, text);
+            }
+
+            let state = StateDirectory::new(&computer.path("states/alpha")).unwrap();
+            let _locked = state.lock().unwrap();
+            let status = computer.check();
+
+            (status.condition, status.since.map(|time| time.to_rfc3339()))
+        };
+
+        // The turn ended at noon on the second, and can go unread for a quarter of an hour.
+        let unread = (state::CURSOR, "m1");
+        let error = (state::ERROR, "2026-12-09T00:00:00Z no answer");
+        let first = (state::FAILING_SINCE, "2026-12-08T00:00:00Z");
+        let at = |time: &str| Some(time.to_owned());
+
+        assert_eq!(
+            since(&[unread]),
+            (Condition::Behind, at("2026-12-02T12:15:00+00:00"))
+        );
+        assert_eq!(
+            since(&[unread, error, first]),
+            (Condition::Failing, at("2026-12-08T00:00:00+00:00"))
+        );
+
+        // An earlier version only keeps the time of the last failure.
+        assert_eq!(since(&[unread, error]), (Condition::Failing, None));
+        assert_eq!(since(&[(state::CURSOR, "m2")]), (Condition::Ok, None));
     }
 
     #[cfg(unix)]
