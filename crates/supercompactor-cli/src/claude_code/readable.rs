@@ -12,7 +12,7 @@ use supercompactor::history::History;
 use supercompactor::holding::Holding;
 use supercompactor::id::Id;
 use supercompactor::log::AllLogs;
-use supercompactor::marks::FirstStop;
+use supercompactor::marks::Stopped;
 use supercompactor::readable;
 use supercompactor::readable::Readable;
 use supercompactor::secrets;
@@ -50,17 +50,22 @@ fn format(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-/// Why nothing of a session may be read, if this is its first stop.
-fn explain(first: Option<FirstStop>) -> String {
-    let time = first.map(|first| format(first.time)).unwrap_or_default();
-
-    match first {
+/// Why nothing of a session may be read that was stopped then. A clear covers everything, so a
+/// line that could be a stop is only named if there's nothing else.
+fn explain(stopped: Option<Stopped>) -> String {
+    match stopped {
         None => "it's held until a person clears it".to_owned(),
-        Some(FirstStop { is_line: true, .. }) => format!(
-            "a line from about {time} can't be read and could be a stopped reply, and nobody has \
-             cleared that"
+        Some(Stopped {
+            certain: Some(time),
+            ..
+        }) => format!(
+            "it was stopped at {}, and nobody has cleared that",
+            format(time)
         ),
-        Some(_) => format!("it was stopped at {time}, and nobody has cleared that"),
+        Some(Stopped { first, .. }) => format!(
+            "a line from about {} is a stopped reply or could be one, and nobody has cleared that",
+            format(first)
+        ),
     }
 }
 
@@ -68,7 +73,7 @@ impl<'a> Answer<'a> {
     fn of(session: &'a Id, history: &History<'_>, readable: Readable<'_>) -> Self {
         let (reason, since) = match readable {
             Readable::Free(permit) => (None, permit.cleared().map(format)),
-            Readable::Nothing(first) => (Some(explain(first)), None),
+            Readable::Nothing(stopped) => (Some(explain(stopped)), None),
         };
 
         let only_since = since.as_ref().map(|since| {

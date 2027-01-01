@@ -114,8 +114,8 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
             render(&turns::read(permit, &request)?)
         }
         Readable::Nothing(stopped) => {
-            let stopped = stopped.map_or("an unknown time".to_owned(), |first| {
-                first.time.to_rfc3339()
+            let stopped = stopped.map_or("an unknown time".to_owned(), |stopped| {
+                stopped.first.to_rfc3339()
             });
 
             format!(

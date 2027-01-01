@@ -147,8 +147,17 @@ fn readable_says_why_not_all_of_a_session_may_be_read() {
 
         assert_eq!(
             look(),
-            "local_1: no, a line from about 2026-12-01T12:04:00Z can't be read and could be a \
-             stopped reply, and nobody has cleared that"
+            "local_1: no, a line from about 2026-12-01T12:04:00Z is a stopped reply or could be \
+             one, and nobody has cleared that"
+        );
+
+        // A clear covers the reply too, so a person has to hear of that.
+        let stopped = record::lines(&[session::stopped("r2", "12:06")]);
+        computer.write(&format!("{transcript}{{\"type\": \n{stopped}"));
+
+        assert_eq!(
+            look(),
+            "local_1: no, it was stopped at 2026-12-01T12:06:00Z, and nobody has cleared that"
         );
     });
 }
