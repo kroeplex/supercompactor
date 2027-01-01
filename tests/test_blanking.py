@@ -13,6 +13,42 @@ def test_blank(kind: str, token: str) -> None:
     assert _blanking.blank(f'see {token} here') == f'see [redacted {kind}] here'
 
 
+@pytest.mark.parametrize(
+    'token',
+    [
+        # An app's token holds its ID and a JWT, whose own start can be short.
+        'gh' + 's_' + '1234567_' + TOKENS['jwt'],
+        'gh' + 's_' + 'Ab1' * 12,
+        'gh' + 'p_' + 'Ab1' * 120,
+        'github' + '_pat_' + 'Ab1_' * 80,
+    ],
+)
+def test_blank__takes_a_github_token_whole(token: str) -> None:
+    assert _blanking.blank(f'Used {token}.') == 'Used [redacted github_token].'
+
+
+@pytest.mark.parametrize(('kind', 'token'), TOKENS.items())
+def test_blank__finds_a_value_between_letters_that_arent_ascii(
+    kind: str, token: str
+) -> None:
+    assert _blanking.blank(f'密钥{token}。') == f'密钥[redacted {kind}]。'
+    assert _blanking.blank(f'é{token}é') == f'é[redacted {kind}]é'
+
+
+@pytest.mark.parametrize('after', ['\t', '→'])
+def test_blank__a_key_with_line_numbers(after: str) -> None:
+    lines = [BEGIN, 'MIIEvQIBADANBg', 'kqhkiG9w0BAQE', END, 'the rest']
+    shown = '\n'.join(f'{n:6}{after}{line}' for n, line in enumerate(lines, 1))
+    blanked = f'     1{after}[redacted private_key]\n     5{after}the rest'
+    assert _blanking.blank(shown) == blanked
+    assert json.loads(_blanking.blank(json.dumps(shown))) == blanked
+
+
+def test_blank__a_key_with_escaped_slashes() -> None:
+    shown = json.dumps(f'{BEGIN}\nMIIE/vQIB/ADAN').replace('/', '\\/')
+    assert _blanking.blank(shown) == '"[redacted private_key]"'
+
+
 def test_blank__a_key_file_in_json() -> None:
     key_file = json.dumps(
         {
