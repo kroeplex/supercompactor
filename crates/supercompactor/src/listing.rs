@@ -203,8 +203,9 @@ pub fn list_each(
         .into_iter()
         .filter(|overview| session.is_none_or(|session| overview.session == *session))
         .map(|overview| {
+            let holds = marks.holds(&overview.session);
             let (mut transcripts, error) =
-                origin::possible(&overview.session, &origins, marks, sessions);
+                origin::possible(&overview.session, &holds, &origins, marks, sessions);
 
             transcripts.retain(|id| !id.is_unknown());
 

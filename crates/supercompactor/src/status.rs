@@ -217,6 +217,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::DateTime;
+    use chrono::Datelike;
 
     use crate::drive::state;
     use crate::drive::state::Locking;
@@ -235,6 +236,9 @@ mod tests {
 
     /// The transcript of that session.
     const TRANSCRIPT: &str = "projects/p/t1.jsonl";
+
+    /// A subagent's transcript of `t2`.
+    const SUBAGENT: &str = "projects/p/t2/subagents/agent-1.jsonl";
 
     /// A computer on which `alpha` is the subject of the session `local_1`, and a store.
     struct Computer {
@@ -617,17 +621,11 @@ mod tests {
         assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
         assert!(!status.marks[0].overview.is_unreadable);
 
-        // Another subject's mark holds it, and doesn't come into view if its own does.
+        // Another subject's mark holds it.
         let other = [mark(3, "local_2", "contaminated", "m2")];
         let status = computer(&stopped()).with_log("beta", &other).check();
 
-        assert_eq!(
-            marks(&status),
-            [
-                ("local_2", State::Cleared, false, 1),
-                ("local_2", State::Contaminated, true, 1)
-            ]
-        );
+        assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
         assert_eq!(
             status.notes,
             ["no cursor", "local_2 is held by a mark of beta"]
@@ -740,11 +738,123 @@ mod tests {
 
         assert_eq!(
             marks(&held.check()),
+            [("local_1", State::Contaminated, true, 1)]
+        );
+    }
+
+    /// A program that looks for a session goes by the first entry that it finds.
+    #[test]
+    fn check_lists_a_session_once_whoever_holds_it() {
+        let of_other = |day: u32, transcript: &str| {
+            let evidence =
+                format!(r#""time":"2026-12-{day:02}T12:00:00Z","transcript":"{transcript}""#);
+
+            mark(day, "local_1", "contaminated", &format!("m{day}")).replace(
+                r#""time":"2026-12-02T12:00:00Z","transcript":"t1""#,
+                &evidence,
+            )
+        };
+
+        let others = Computer::new(&finished())
+            .with_log("beta", &[of_other(5, "t5")])
+            .with_log("gamma", &[of_other(4, "t4")]);
+
+        let status = others.check();
+        let held = |status: &Status| {
+            let mut marks = status.marks.iter();
+
+            marks.find(|mark| mark.overview.is_held).unwrap().clone()
+        };
+        let holds = |status: &Status| -> Vec<(u32, Option<u32>)> {
+            let holds = held(status).overview.holds;
+
+            holds
+                .iter()
+                .map(|hold| (hold.start.day(), hold.end.map(|end| end.day())))
+                .collect()
+        };
+
+        assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 1)]);
+        assert_eq!(holds(&status), [(4, None), (5, None)]);
+        assert_eq!(transcripts(&held(&status)), ["t1", "t4", "t5"]);
+        assert_eq!(
+            status.notes[1..],
             [
-                ("local_1", State::Cleared, false, 1),
+                "local_1 is held by a mark of beta",
+                "local_1 is held by a mark of gamma"
+            ]
+        );
+
+        // What was recorded before the subject's own clear still isn't to be shown.
+        let cleared = ["local_0", "local_1"].map(|session| mark(3, session, "cleared", "m2"));
+        let status = others.with_log("alpha", &cleared).check();
+
+        assert_eq!(
+            marks(&status),
+            [
+                ("local_0", State::Cleared, false, 1),
                 ("local_1", State::Contaminated, true, 1)
             ]
         );
+        assert_eq!(holds(&status), [(2, Some(3)), (4, None), (5, None)]);
+        assert_eq!(transcripts(&held(&status)), ["t1", "t4", "t5"]);
+        assert!(!held(&status).overview.is_unreadable);
+
+        // One of them may say more than can be read.
+        let status = Computer::new(&finished())
+            .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
+            .with_log("beta", &[of_other(5, "t5").replace("refusal", "1 2")])
+            .check();
+
+        assert!(held(&status).overview.is_unreadable);
+    }
+
+    /// A reader leaves out what was recorded from them during the hold.
+    #[test]
+    fn check_lists_every_transcript_that_could_be_a_held_sessions() {
+        // Only the subject's own log says what this was read from, and not whose that is for `t9`.
+        let nameless = summary("local_1")
+            .replace(r#""session":"local_1","#, "")
+            .replace("t8", "t9");
+        let other = summary("local_3").replace("t8", "t7");
+        let unknown = summary("local_1").replace("t8", "unknown");
+        let log = [summary("local_1"), nameless, other, unknown];
+
+        let computer = || Computer::new(&finished()).with_log("alpha", &log);
+        let listed = |computer: &Computer| -> Vec<String> {
+            let marks = computer.check().marks;
+            let transcripts = marks.iter().flat_map(transcripts);
+
+            transcripts.map(str::to_owned).collect()
+        };
+
+        assert_eq!(marks(&computer().check()), []);
+
+        for of_beta in [
+            mark(3, "local_1", "contaminated", "m2"),
+            "{not json".to_owned(),
+        ] {
+            let held = computer().with_log("beta", &[of_beta]);
+
+            assert_eq!(listed(&held), ["t1", "t8"]);
+        }
+
+        let unreadable = computer();
+        std::fs::remove_file(unreadable.path(TRANSCRIPT)).unwrap();
+        std::fs::create_dir(unreadable.path(TRANSCRIPT)).unwrap();
+
+        assert_eq!(listed(&unreadable), ["t1", "t8"]);
+
+        // Without the app's record, nothing says that `t9` isn't the session's.
+        let unknown = computer();
+        unknown.write(RECORD, "{}");
+
+        assert_eq!(listed(&unknown), ["t8", "t9"]);
+
+        std::fs::remove_file(unknown.path(RECORD)).unwrap();
+        let held = unknown.with_log("beta", &[mark(3, "local_1", "contaminated", "m2")]);
+
+        assert_eq!(listed(&held), ["t1", "t8", "t9"]);
     }
 
     #[test]
@@ -844,6 +954,13 @@ mod tests {
         assert_eq!(marks(&status), [("local_2", State::Cleared, false, 1)]);
         assert!(!transcripts(&status.marks[0]).contains(&"t8"));
 
+        let computer = computer.with_log("beta", &[mark(3, "local_2", "contaminated", "m2")]);
+        let status = computer.check();
+
+        assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
+        assert!(transcripts(&status.marks[0]).contains(&"t8"));
+
+        let computer = computer.with_log("beta", &[]);
         computer.write("sessions/a/b/local_2.json", "{}");
         let status = computer.check();
 
@@ -921,9 +1038,6 @@ mod tests {
         assert_eq!(marks(&status), []);
         assert_eq!(status.notes.len(), 1, "{:?}", status.notes);
     }
-
-    /// A subagent's transcript of `t2`.
-    const SUBAGENT: &str = "projects/p/t2/subagents/agent-1.jsonl";
 
     #[test]
     fn check_goes_by_what_is_there_if_the_current_transcript_isnt() {

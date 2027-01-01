@@ -133,6 +133,18 @@ impl Overview {
         }
     }
 
+    /// The same mark, on a session that `other` holds too, which is another subject's.
+    pub fn joined_with(self, other: &Self) -> Self {
+        let mut holds = [self.holds.as_slice(), &other.holds].concat();
+        holds.sort_by_key(|hold| (hold.start, hold.end));
+
+        Self {
+            holds,
+            is_unreadable: self.is_unreadable || other.is_unreadable,
+            ..self.held_by(other)
+        }
+    }
+
     /// The same mark, if there may be more to it than could be read.
     pub fn in_doubt(self) -> Self {
         Self {
