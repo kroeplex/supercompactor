@@ -7,11 +7,16 @@
 mod scan;
 mod string;
 mod write;
+mod build;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
+pub use crate::json::build::Builder;
+pub use crate::json::build::Json;
 use crate::json::scan::Next;
+use crate::json::write::Style;
 
 /// A JSON value: its text, which has been checked, without white space around it.
 #[derive(Clone, Copy)]
@@ -52,6 +57,15 @@ impl<'a> Value<'a> {
     /// Whether this is `true`.
     pub fn is_true(self) -> bool {
         self.0 == b"true"
+    }
+
+    /// A boolean's value, or `None` for a value that isn't one.
+    pub fn boolean(self) -> Option<bool> {
+        match self.0 {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        }
     }
 
     /// Whether Python takes this as true in a condition: it isn't `false`, `null`, zero or
@@ -95,9 +109,25 @@ impl<'a> Value<'a> {
         Object::parse(self.0)
     }
 
+    /// How deep arrays and objects are nested in this value, itself included.
+    pub fn depth(self) -> usize {
+        scan::depth(self.0)
+    }
+
     /// This value as Python's `json.dumps(value, ensure_ascii=False)` writes it.
     pub fn to_json(self) -> String {
-        write::write(self.0)
+        write::write(self.0, Style::PYTHON)
+    }
+
+    /// This value as a line of a store's log has it, which any program can read: `null` stands
+    /// for a number that JSON doesn't have, or that Python doesn't read.
+    pub fn to_log(self) -> Json {
+        Json::written(write::write(self.0, Style::LOG))
+    }
+
+    /// The JSON that this value was read from.
+    pub fn to_source(self) -> Json {
+        Json::written(String::from_utf8_lossy(self.0).into_owned())
     }
 }
 
@@ -137,6 +167,25 @@ impl<'a> Object<'a> {
             .rev()
             .find(|(name, _)| name.is(key))
             .map(|(_, value)| *value)
+    }
+
+    /// Each member once, in its key's first place, with its last value, as in a Python `dict`.
+    pub fn members(&self) -> Vec<(Cow<'a, str>, Value<'a>)> {
+        let mut members: Vec<(Cow<'a, str>, Value<'a>)> = Vec::new();
+        let mut places = BTreeMap::new();
+
+        for (key, value) in &self.0 {
+            let key = key.text().unwrap_or_default();
+            let place = *places.entry(key.clone()).or_insert(members.len());
+
+            if let Some(member) = members.get_mut(place) {
+                member.1 = *value;
+            } else {
+                members.push((key, *value));
+            }
+        }
+
+        members
     }
 }
 
