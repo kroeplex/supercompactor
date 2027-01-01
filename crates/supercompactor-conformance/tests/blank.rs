@@ -125,6 +125,10 @@ fn blank_ends_a_private_key() {
                 format!("cat key.pem\n{BEGIN}\nMIIEvQIB"),
                 "cat key.pem\n[redacted private_key]",
             ),
+            (
+                format!(r#"{{"text": "{BEGIN}\nMIIEvQIBADANBg\nkqhk", "id": 1}}"#),
+                r#"{"text": "[redacted private_key]", "id": 1}"#,
+            ),
         ];
 
         for (text, expected) in cases {
@@ -157,6 +161,7 @@ fn blank_leaves_lookalikes() {
             "https://host:443?to=sam@example.com",
             "npm_config_cache",
             "hf_hub_download",
+            "task-proj-migrate-the-database-schema",
             r#"{"first":"see http://host:80","second":"@ops"}"#,
         ]
         .join("\n");

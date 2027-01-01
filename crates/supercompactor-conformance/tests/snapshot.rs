@@ -158,15 +158,14 @@ fn snapshot_blanks_keys() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         let (kind, secret) = secrets::samples().swap_remove(0);
-        let printed =
-            record::record(&serde_json::json!({"text": format!("Used {secret} to test.")}));
-        store.commit_log("alpha", &record::lines(&[printed]));
-        let expected = format!("Used [redacted {kind}] to test.");
+        store.commit_log("alpha", &record::lines(&[secrets::ask(&secret)]));
+        let snapshot = store.succeed(&["snapshot"], &[]);
 
-        assert!(store.succeed(&["snapshot"], &[]).text().contains(&expected));
+        assert!(snapshot.text().contains(&format!("[redacted {kind}]")));
+        assert!(!snapshot.text().contains(&secret));
         assert_eq!(
-            store.succeed(&["snapshot"], &["--json"]).json()[0]["topics"][0]["record"]["text"],
-            expected
+            store.succeed(&["snapshot"], &["--json"]).json()[0]["topics"][0]["record"],
+            secrets::ask(&format!("[redacted {kind}]"))
         );
     });
 }

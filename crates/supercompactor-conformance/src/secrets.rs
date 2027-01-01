@@ -1,5 +1,7 @@
 //! Made-up keys and tokens, each built from parts, so that no whole one is in the source.
 
+use crate::record;
+
 /// Opens a private key.
 pub const BEGIN: &str = concat!("-----BEGIN ", "PRIVATE KEY-----");
 
@@ -18,6 +20,23 @@ fn private_key(r#type: &str, block: &str) -> String {
         line("BEGIN"),
         line("END")
     )
+}
+
+/// An ask with `key` in every field that can hold one: those with free text, and those that
+/// this version doesn't know.
+pub fn ask(key: &str) -> serde_json::Value {
+    record::record(&serde_json::json!({
+        "type": "needs_user",
+        "title": format!("Rotate {key}"),
+        "text": format!("Used {key} to test."),
+        "audience": format!("team {key}"),
+        "status": format!("waits on {key}"),
+        "action": format!("Revoke {key}"),
+        "refused": format!("curl -H 'Authorization: {key}'"),
+        "links": [format!("https://example.com/?key={key}")],
+        "source": {"transcript": "t1", "note": key},
+        "mood": {"new": [key]},
+    }))
 }
 
 /// A value of each kind that's known by its own shape, in every form it comes in, with the

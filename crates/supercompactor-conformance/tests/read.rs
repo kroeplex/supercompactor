@@ -2,6 +2,7 @@
 
 use supercompactor_conformance::harness::Harness;
 use supercompactor_conformance::record;
+use supercompactor_conformance::secrets;
 use supercompactor_conformance::secrets::BEGIN;
 use supercompactor_conformance::store::Store;
 
@@ -131,6 +132,22 @@ fn read_prints_a_record_as_stored() {
     });
 }
 
+/// A key that another program wrote to a log is blanked, whichever field it's in.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn read_blanks_keys() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let (kind, secret) = secrets::samples().swap_remove(0);
+        store.commit_log("alpha", &record::lines(&[secrets::ask(&secret)]));
+
+        assert_eq!(
+            store.read(&[])[0]["record"],
+            secrets::ask(&format!("[redacted {kind}]"))
+        );
+    });
+}
+
 /// A record is one line of output, even if it holds the start of a key, which is blanked up
 /// to where a key could end.
 #[test]
@@ -169,36 +186,50 @@ fn read_ignores_other_files() {
     });
 }
 
-/// A log that was rewritten, whatever its new length, or that has a line that isn't a JSON
-/// object, fails the read rather than hiding records.
+/// A log that was rewritten, whatever its new length, or deleted, fails the read rather than
+/// hiding records. That's so from a cursor too, and in a store that was read before.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn read_fails_on_a_damaged_log() {
-    let rewritten: [&[&str]; 4] = [
+fn read_fails_on_a_rewritten_log() {
+    let rewritten: [&[&str]; 5] = [
         &["Two."],
         &["Won.", "Two."],
         &["One, and more.", "Two."],
         &["Two.", "One.", "Three."],
+        &[],
     ];
 
     for texts in rewritten {
         Harness::test(|harness| {
             let store = Store::new(harness);
-            let of = |texts: &[&str]| -> Vec<serde_json::Value> {
-                texts
-                    .iter()
-                    .map(|text| record::record(&serde_json::json!({"text": text})))
-                    .collect()
-            };
-            store.append(&of(&["One.", "Two."]));
-            store.commit_log("alpha", &record::lines(&of(texts)));
+            let of = |text: &str| record::record(&serde_json::json!({"text": text}));
+            let first = store.append(&[of("One.")]);
+            store.append(&[of("Two.")]);
 
-            let finished = store.run(&["read"], &[]);
+            assert_eq!(store.read(&[]).len(), 2);
 
-            assert_eq!(finished.code, 1, "{texts:?}: {}", finished.stderr);
+            if texts.is_empty() {
+                store.git(&["rm", "-q", "-r", "alpha"]);
+                store.git(&["commit", "-q", "-m", "Delete a log"]);
+            } else {
+                let records: Vec<_> = texts.iter().map(|text| of(text)).collect();
+
+                store.commit_log("alpha", &record::lines(&records));
+            }
+
+            for extra in [&[][..], &["--since", &first]] {
+                let finished = store.run(&["read"], extra);
+
+                assert_eq!(finished.code, 1, "{texts:?}: {}", finished.stderr);
+            }
         });
     }
+}
 
+/// So does a line that isn't a JSON object.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn read_fails_on_a_damaged_log() {
     for line in ["{\"not json", "[1, 2]", "\"text\""] {
         Harness::test(|harness| {
             let store = Store::new(harness);

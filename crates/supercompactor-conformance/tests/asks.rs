@@ -174,32 +174,39 @@ fn append_repeats_an_ask_on_a_new_branch() {
     });
 }
 
-/// A chain from when a store had one branch names its commits in `Main:` lines, and goes on
-/// from there, with each ask since.
+/// A chain from when a store had one branch goes on from there, with each ask since. It names
+/// its commits in `Main:` lines, or in the oldest form, is a commit of the branch itself.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_extends_an_older_chain() {
-    Harness::test(|harness| {
-        let store = Store::new(harness);
-        let cursor = store.append(&[on("deploy", "needs_user")]);
-        store.append(&[on("handoff", "needs_user")]);
-        let tree = store.git(&["mktree"]);
-        let older = store.git(&[
-            "commit-tree",
-            &tree,
-            "-m",
-            "alpha: needs_user deploy",
-            "-m",
-            &format!("Main: {cursor}"),
-        ]);
-        store.git(&["update-ref", "refs/needs/main", &older]);
-        store.append(&[on("name", "needs_user")]);
+    for names_commits in [true, false] {
+        Harness::test(|harness| {
+            let store = Store::new(harness);
+            let cursor = store.append(&[on("deploy", "needs_user")]);
+            store.append(&[on("handoff", "needs_user")]);
+            let older = if names_commits {
+                let tree = store.git(&["mktree"]);
 
-        assert_eq!(
-            store.git(&["log", "--format=%s", "refs/needs/main"]),
-            "alpha: needs_user name\nalpha: needs_user handoff\nalpha: needs_user deploy"
-        );
-    });
+                store.git(&[
+                    "commit-tree",
+                    &tree,
+                    "-m",
+                    "alpha: needs_user deploy",
+                    "-m",
+                    &format!("Main: {cursor}"),
+                ])
+            } else {
+                cursor
+            };
+            store.git(&["update-ref", "refs/needs/main", &older]);
+            store.append(&[on("name", "needs_user")]);
+
+            assert_eq!(
+                store.git(&["log", "--format=%s", "refs/needs/main"]),
+                "alpha: needs_user name\nalpha: needs_user handoff\nalpha: needs_user deploy"
+            );
+        });
+    }
 }
 
 /// A chain that was deleted starts again from the latest ask, without replaying older ones.

@@ -53,9 +53,9 @@ this one. A cursor is opaque to readers.
 - **Layout:** `<subject>/log.jsonl`, one record per line. Other files in the
   repo are ignored.
 - **Branches:** each branch under `refs/heads/` is one writer's, such as one
-  machine's, and a store appends to the branch checked out: `init --branch`
-  names it, `main` by default, and refuses an existing store that writes
-  another. A writer's branch is only appended to, never rebased or merged, so a
+  machine's, and a store appends to the branch checked out, or fails if there
+  is none: `init --branch` names it, `main` by default, and refuses an existing
+  store that writes another. A writer's branch is only appended to, never rebased or merged, so a
   reader that keeps a commit can read the branch from there. Copying branches
   between stores is left to the caller: since each branch has one writer,
   pushing one's own and fetching the others' never conflicts. A store can't see

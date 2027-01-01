@@ -233,6 +233,34 @@ fn append_refuses_an_invalid_record() {
     });
 }
 
+/// A subject's name can have capitals, digits, `_` and `-`, a topic's digits and `_`, and
+/// both 64 characters.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_takes_every_valid_name() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let batch = [
+            record::record(
+                &serde_json::json!({"subject": "Docs_site-2", "topic": "release_2_notes"}),
+            ),
+            record::record(
+                &serde_json::json!({"subject": "a".repeat(64), "topic": "b".repeat(64)}),
+            ),
+        ];
+        store.append(&batch);
+
+        assert_eq!(
+            store
+                .read(&[])
+                .iter()
+                .map(|entry| entry["record"].clone())
+                .collect::<Vec<_>>(),
+            batch
+        );
+    });
+}
+
 /// Input that isn't records of the subject that's given is refused, and so is none at all.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -258,20 +286,19 @@ fn append_refuses_what_isnt_a_record() {
     });
 }
 
-/// A key in a record never reaches the store.
+/// A key never reaches the store, whichever field of a record it's in.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_blanks_keys() {
     Harness::test(|harness| {
         let store = Store::new(harness);
         let (kind, secret) = secrets::samples().swap_remove(0);
-        store.append(&[record::record(
-            &serde_json::json!({"text": format!("Used {secret} to test.")}),
-        )]);
+        store.append(&[secrets::ask(&secret)]);
+        let log = std::fs::read_to_string(store.log("alpha")).expect("reading a log");
 
         assert_eq!(
-            store.read_field("text", &[]),
-            [format!("Used [redacted {kind}] to test.")]
+            serde_json::from_str::<serde_json::Value>(&log).expect("a log's line is JSON"),
+            secrets::ask(&format!("[redacted {kind}]"))
         );
         assert!(!store.git(&["log", "-p", "--all"]).contains(&secret));
     });
@@ -342,8 +369,9 @@ fn append_waits_for_the_lock() {
     });
 }
 
-/// What a writer that crashed left uncommitted isn't in the store: no reader shows it, and
-/// the next append to the same log drops it, whole lines too.
+/// What a writer that crashed left uncommitted isn't in the store, even if git already has it
+/// staged: no reader shows it, an append to another subject leaves it out, and the next one
+/// to the same log drops it, whole lines too.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_drops_a_crashed_writers_lines() {
@@ -371,9 +399,17 @@ fn append_drops_a_crashed_writers_lines() {
         assert_eq!(store.read_field("text", &[]), ["Kept."]);
         assert!(!store.succeed(&["snapshot"], &[]).text().contains("Left."));
 
+        store.git(&["add", "--force", "beta"]);
+        store.append(&[of("gamma", "Other.")]);
+
+        assert_eq!(store.read_field("text", &[]), ["Kept.", "Other."]);
+
         store.append(&[of("alpha", "Next."), of("beta", "First.")]);
 
-        assert_eq!(store.read_field("text", &[]), ["Kept.", "Next.", "First."]);
+        assert_eq!(
+            store.read_field("text", &[]),
+            ["Kept.", "Other.", "Next.", "First."]
+        );
         assert_eq!(store.git(&["status", "--porcelain"]), "");
     });
 }
@@ -407,22 +443,24 @@ fn append_clears_a_dead_git_lock() {
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_respects_a_live_git_lock() {
-    Harness::test(|harness| {
-        let store = Store::new(harness);
-        store.append(&[record::record(&serde_json::json!({}))]);
-        let lock = store.path().join(".git/index.lock");
-        File::create(&lock).expect("creating a git lock");
+    for name in ["index.lock", "refs/heads/main.lock"] {
+        Harness::test(|harness| {
+            let store = Store::new(harness);
+            store.append(&[record::record(&serde_json::json!({}))]);
+            let lock = store.path().join(".git").join(name);
+            File::create(&lock).expect("creating a git lock");
 
-        store
-            .append_input(
-                &record::lines(&[record::record(&serde_json::json!({}))]),
-                &[],
-            )
-            .assert_code(1);
+            store
+                .append_input(
+                    &record::lines(&[record::record(&serde_json::json!({}))]),
+                    &[],
+                )
+                .assert_code(1);
 
-        assert!(lock.exists());
-        assert_eq!(store.read(&[]).len(), 1);
-    });
+            assert!(lock.exists(), "{name}");
+            assert_eq!(store.read(&[]).len(), 1, "{name}");
+        });
+    }
 }
 
 /// With no branch checked out, a commit would be on none, and so never read.
@@ -467,7 +505,64 @@ fn append_refuses_a_log_cut_short() {
     });
 }
 
-/// The user's git config and hooks, and variables that point git at another repo, change nothing.
+/// Writes a hook for each event that a commit has to `directory`, and returns the events. Each
+/// hook fails, and leaves a file that says it ran.
+fn write_hooks(harness: &Harness, directory: &str) -> [&'static str; 8] {
+    let events = [
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "post-checkout",
+        "post-index-change",
+        "pre-auto-gc",
+        "reference-transaction",
+    ];
+
+    for event in events {
+        let hook = harness.write(
+            &format!("{directory}/{event}"),
+            "#!/bin/sh\ntouch ~/ran\nexit 1\n",
+        );
+
+        std::fs::set_permissions(hook, Permissions::from_mode(0o755))
+            .expect("making a hook executable");
+    }
+
+    events
+}
+
+/// No git hook runs, whether it's in the user's own directory, git's config, or the repo: it
+/// could stop an append or wait for an answer, and nobody is there to give one.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_runs_no_hooks() {
+    let ask = record::record(&serde_json::json!({"type": "needs_user"}));
+
+    Harness::test(|harness| {
+        let events = write_hooks(harness, "hooks").join("\n\tevent = ");
+        harness.write(
+            ".gitconfig",
+            format!(
+                "[core]\n\thooksPath = ~/hooks\n\
+                 [hook \"mine\"]\n\tcommand = touch ~/ran\n\tevent = {events}\n"
+            ),
+        );
+        Store::new(harness).append(std::slice::from_ref(&ask));
+
+        assert!(!harness.path("ran").exists());
+    });
+
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        write_hooks(harness, "store/.git/hooks");
+        store.append(std::slice::from_ref(&ask));
+
+        assert!(!harness.path("ran").exists());
+    });
+}
+
+/// The user's git config, and variables that point git at another repo, change nothing.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_ignores_the_users_git_settings() {
@@ -476,20 +571,13 @@ fn append_ignores_the_users_git_settings() {
             ".gitconfig",
             "[commit]\n\tgpgsign = true\n\
              [gpg]\n\tprogram = false\n\
-             [core]\n\thooksPath = ~/hooks\n\texcludesFile = ~/ignored\n\
+             [core]\n\texcludesFile = ~/ignored\n\
              [color]\n\tui = always\n\
              [diff]\n\tnoprefix = true\n\texternal = false\n\
              [log]\n\tshowSignature = true\n\
              [trailer]\n\tseparators = \"=\"\n",
         );
         harness.write("ignored", "*.jsonl\n");
-
-        for hook in ["pre-commit", "commit-msg"] {
-            let path = harness.write(&format!("hooks/{hook}"), "#!/bin/sh\nexit 1\n");
-
-            std::fs::set_permissions(path, Permissions::from_mode(0o755))
-                .expect("making a hook executable");
-        }
 
         harness.set_env("GIT_DIR", "elsewhere");
         harness.set_env("GIT_INDEX_FILE", "elsewhere/index");

@@ -30,7 +30,6 @@ is written in Rust yet but the suite itself. From here to 1.0:
 - **The suite for transcripts:** `claude-code transcript`, `turns` and `stops`, and
   `status`.
 - **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
-  The Python first needs its retry delays to be settings.
 - **What the rest shares:** the record's types, finding a session and its
   transcripts, what a transcript's line means, and whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
