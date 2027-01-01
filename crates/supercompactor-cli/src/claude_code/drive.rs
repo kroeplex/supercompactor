@@ -169,15 +169,7 @@ impl DriveArguments {
 }
 
 pub fn run(arguments: &DriveArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    log::set_logger(&Lines).context("setting up the log")?;
-    log::set_max_level(LevelFilter::Info);
-
-    let options = arguments.options(environment)?;
-
-    if arguments.botwatch.is_some() {
-        log::info!("--botwatch isn't used any more");
-    }
-
+    // First of all, so that a signal never ends this in any other way.
     let shutdown = Arc::new(Shutdown::new(arguments.stop_timeout));
     let asked = Arc::clone(&shutdown);
     let mut signals = Signals::new([SIGINT, SIGTERM]).context("listening for signals")?;
@@ -187,6 +179,15 @@ pub fn run(arguments: &DriveArguments, environment: &Environment) -> anyhow::Res
             asked.ask();
         }
     });
+
+    log::set_logger(&Lines).context("setting up the log")?;
+    log::set_max_level(LevelFilter::Info);
+
+    let options = arguments.options(environment)?;
+
+    if arguments.botwatch.is_some() {
+        log::info!("--botwatch isn't used any more");
+    }
 
     driver::run(&options, &shutdown);
 
