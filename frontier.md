@@ -32,7 +32,8 @@ to 1.0:
 - **What the rest shares:** whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
-- **Writing:** `init`, `append`, and scanning, clearing and holding marks.
+- **Writing:** `init`, `append`, and scanning, clearing and holding marks. `init` has to
+  keep git's refs in files, whatever git's default is.
 - **`drive`** and its model call, then a beta.
 - **A week on a real fleet,** then the switch and 1.0.0.
 
@@ -60,3 +61,4 @@ to 1.0:
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
+- It reads a subject's log from every branch of a store, and says what of it can't be read.

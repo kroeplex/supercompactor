@@ -1,0 +1,477 @@
+//! Runs the `git` command on one repo, whatever repo the environment points it at.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io;
+use std::io::Write as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+
+use crate::files::Place;
+use crate::files::Unreadable;
+
+/// The variables that would point git at another repo or index.
+pub(crate) const REPO_VARIABLES: [&str; 8] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_WORK_TREE",
+];
+
+/// Git's file for the refs that have no file of their own.
+const PACKED: &str = "packed-refs";
+
+/// A git command that didn't work.
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    #[error("running git: {0}")]
+    Unstarted(#[from] io::Error),
+
+    /// It failed, with this on its stderr.
+    #[error("git failed: {0}")]
+    Failed(String),
+}
+
+/// The names of the refs that have a file of their own in the directory `place`, which is
+/// called `name` in git.
+fn with_file(place: &Place, name: &str) -> Result<Vec<String>, Unreadable> {
+    let mut names = Vec::new();
+
+    for entry in place.inside()? {
+        let file = entry.name().to_string_lossy();
+        let name = format!("{name}/{file}");
+
+        if file.starts_with('.') || file.ends_with(".lock") {
+            // Git passes over these.
+        } else if entry.path().is_dir() {
+            names.extend(with_file(&entry, &name)?);
+        } else {
+            names.push(name);
+        }
+    }
+
+    Ok(names)
+}
+
+/// The names of the refs in a `packed-refs` with these contents, and what of it can't be read.
+fn packed(contents: &str) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut broken = Vec::new();
+
+    if !contents.starts_with('#') {
+        broken.push(format!("{PACKED}: its start is missing"));
+    }
+
+    for (i, line) in contents.lines().enumerate() {
+        // The others are the start, and what a tag leads to.
+        if !line.starts_with(['#', '^']) {
+            match line.split_once(' ') {
+                Some((_, name)) if name.starts_with("refs/") => names.push(name.to_owned()),
+                _ => broken.push(format!("{PACKED}: line {} isn't a ref", i + 1)),
+            }
+        }
+    }
+
+    (names, broken)
+}
+
+/// The refs in one of git's directories.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Refs {
+    /// Each ref's whole name, and the commit that it's at, sorted by name.
+    pub tips: BTreeMap<String, String>,
+
+    /// What git can't read, and so leaves out: a ref, or a directory with any number of them.
+    pub broken: Vec<String>,
+}
+
+/// The file that `printed`, from `git cat-file --batch`, starts with, or `None` in place of one
+/// that isn't there, and what comes after it. There's nothing if it was cut short.
+fn split_file(printed: &[u8]) -> Option<(Option<Vec<u8>>, &[u8])> {
+    let end = printed.iter().position(|&byte| byte == b'\n')?;
+    let (header, rest) = (&printed[..end], &printed[end + 1..]);
+
+    if header.ends_with(b" missing") {
+        Some((None, rest))
+    } else {
+        let size = str::from_utf8(header).ok()?.rsplit(' ').next()?;
+        let size: usize = size.parse().ok()?;
+
+        Some((Some(rest.get(..size)?.to_vec()), rest.get(size + 1..)?))
+    }
+}
+
+/// A repo, as the `git` command works on it.
+#[derive(Clone, Debug)]
+pub struct Git {
+    repo: PathBuf,
+}
+
+impl Git {
+    /// The repo whose working tree is at `repo`, an absolute path.
+    pub fn new(repo: &Path) -> Self {
+        Self {
+            repo: repo.to_path_buf(),
+        }
+    }
+
+    /// A command that runs git on this repo and no other.
+    fn command(&self) -> Command {
+        let option = |name: &str, path: &Path| {
+            let mut option = OsString::from(name);
+            option.push(path);
+
+            option
+        };
+
+        let mut command = Command::new("git");
+        command
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(&self.repo)
+            .arg(option("--git-dir=", &self.repo.join(".git")))
+            .arg(option("--work-tree=", &self.repo));
+
+        for variable in REPO_VARIABLES {
+            command.env_remove(variable);
+        }
+
+        command
+    }
+
+    /// What git prints for these arguments and `stdin`.
+    fn run(&self, arguments: &[&str], stdin: &[u8]) -> Result<Vec<u8>, GitError> {
+        let mut child = self
+            .command()
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let pipe = child.stdin.take();
+
+        // Written beside the read, as git prints before it has read everything.
+        let output = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // It fails if git stops reading, and then git says why.
+                pipe.map(|mut pipe| pipe.write_all(stdin))
+            });
+
+            child.wait_with_output()
+        })?;
+
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let why = String::from_utf8_lossy(&output.stderr);
+
+            Err(GitError::Failed(why.trim().to_owned()))
+        }
+    }
+
+    /// The names of the refs in `directory` that git's own files have, and what of those files
+    /// can't be read.
+    fn named(&self, directory: &str) -> Result<(BTreeSet<String>, Vec<String>), Unreadable> {
+        let in_git = Place::new(&self.repo.join(".git"));
+        let with_file = with_file(&in_git.join(directory), directory)?;
+
+        let (packed, broken) = in_git
+            .join(PACKED)
+            .read()?
+            .map_or_else(Default::default, |contents| {
+                packed(&String::from_utf8_lossy(&contents))
+            });
+
+        let prefix = format!("{directory}/");
+        let packed = packed.into_iter().filter(|name| name.starts_with(&prefix));
+
+        Ok((with_file.into_iter().chain(packed).collect(), broken))
+    }
+
+    /// The refs in `directory`, such as `refs/heads`.
+    pub fn refs(&self, directory: &str) -> Result<Refs, GitError> {
+        // Before git is asked, as a ref that's made in between would seem to be one that it
+        // can't read.
+        let named = self.named(directory);
+
+        let format = "--format=%(objectname) %(refname)";
+        let printed = self.run(&["for-each-ref", format, directory], b"")?;
+
+        let tips: BTreeMap<String, String> = String::from_utf8_lossy(&printed)
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(commit, name)| (name.to_owned(), commit.to_owned()))
+            .collect();
+
+        let broken = match named {
+            Ok((names, broken)) => names
+                .into_iter()
+                .filter(|name| !tips.contains_key(name))
+                .chain(broken)
+                .collect(),
+
+            Err(unreadable) => vec![unreadable.to_string()],
+        };
+
+        Ok(Refs { tips, broken })
+    }
+
+    /// The path of each file in `commit`.
+    pub fn files(&self, commit: &str) -> Result<Vec<Vec<u8>>, GitError> {
+        let printed = self.run(&["ls-tree", "-r", "-z", "--name-only", commit], b"")?;
+
+        Ok(printed
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    /// What the file at each of `names` holds, such as `COMMIT:PATH`, or `None` for one that
+    /// isn't there or has been lost. No name has a newline.
+    pub fn files_at(&self, names: &[String]) -> Result<Vec<Option<Vec<u8>>>, GitError> {
+        let mut stdin = names.join("\n").into_bytes();
+        stdin.push(b'\n');
+
+        let printed = self.run(&["cat-file", "--batch"], &stdin)?;
+        let mut rest = &printed[..];
+
+        names
+            .iter()
+            .map(|name| {
+                let (file, after) = split_file(rest)
+                    .ok_or_else(|| GitError::Failed(format!("it didn't print {name} whole")))?;
+
+                rest = after;
+
+                Ok(file)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testing;
+    use crate::testing::Repo;
+
+    /// A repo whose branches `main` and `team/laptop` are at this commit.
+    fn with_branches() -> (Repo, String) {
+        let repo = Repo::new();
+        let commit = repo.commit("notes.txt", "Notes");
+        repo.git(&["branch", "team/laptop"]);
+
+        (repo, commit)
+    }
+
+    /// The names of a repo's branches, and what's broken.
+    fn branches(repo: &Repo) -> (Vec<String>, Vec<String>) {
+        let refs = Git::new(repo.path()).refs("refs/heads").unwrap();
+
+        (refs.tips.into_keys().collect(), refs.broken)
+    }
+
+    #[test]
+    fn refs_gives_those_in_the_directory() {
+        let (repo, commit) = with_branches();
+        repo.git(&["update-ref", "refs/needs/main", "HEAD"]);
+
+        let git = Git::new(repo.path());
+        let names = ["refs/heads/main", "refs/heads/team/laptop"];
+        let tips = names.map(|name| (name.to_owned(), commit.clone()));
+
+        let refs = Refs {
+            tips: tips.into(),
+            broken: Vec::new(),
+        };
+
+        assert_eq!(git.refs("refs/heads").unwrap(), refs);
+        assert_eq!(git.refs("refs/none").unwrap(), Refs::default());
+
+        // What git is about to write is no ref yet, and nor is what the system left there.
+        for file in ["main.lock", "team/.DS_Store", ".Trashes/file"] {
+            testing::write(&repo.path().join(".git/refs/heads").join(file), "");
+        }
+
+        assert_eq!(git.refs("refs/heads").unwrap(), refs);
+
+        repo.git(&["pack-refs", "--all"]);
+
+        assert_eq!(git.refs("refs/heads").unwrap(), refs);
+    }
+
+    #[test]
+    fn refs_tells_of_each_that_git_leaves_out() {
+        let zeros = "0".repeat(40);
+
+        for (name, contents) in [
+            ("laptop", "?"),
+            ("laptop", ""),
+            ("laptop", &zeros),
+            ("laptop", "ref: refs/heads/gone"),
+            ("laptop 2", ""),
+            ("team/other", "?"),
+        ] {
+            let (repo, commit) = with_branches();
+            let contents = if name == "laptop 2" {
+                &commit
+            } else {
+                contents
+            };
+            testing::write(&repo.path().join(".git/refs/heads").join(name), contents);
+
+            let (branches, broken) = branches(&repo);
+
+            assert_eq!(branches, ["refs/heads/main", "refs/heads/team/laptop"]);
+            assert_eq!(broken, [format!("refs/heads/{name}")], "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn refs_tells_of_what_git_leaves_out_of_its_packed_refs() {
+        let (repo, commit) = with_branches();
+        repo.git(&["tag", "-a", "-m", "A tag", "first"]);
+        repo.git(&["pack-refs", "--all"]);
+
+        let packed = repo.path().join(".git/packed-refs");
+        let whole = std::fs::read_to_string(&packed).unwrap();
+
+        assert_eq!(branches(&repo).1, [] as [&str; 0]);
+
+        let name = "refs/heads/team/laptop";
+        let line = format!("{commit} {name}");
+        let not_a_ref = "packed-refs: line 3 isn't a ref";
+
+        for (damaged, expected) in [
+            (line.split_at(1).1.to_owned(), name),
+            (line.replace(name, &"\0".repeat(name.len())), not_a_ref),
+            (line.replace(' ', ""), not_a_ref),
+            ("\0".repeat(line.len()), not_a_ref),
+            (line.replace("laptop", "lap top"), "refs/heads/team/lap top"),
+        ] {
+            std::fs::write(&packed, whole.replace(&line, &damaged)).unwrap();
+
+            let (_, broken) = branches(&repo);
+
+            assert!(
+                broken.iter().any(|what| what == expected),
+                "{damaged:?}: {broken:?}"
+            );
+        }
+
+        std::fs::write(&packed, "").unwrap();
+
+        assert_eq!(
+            branches(&repo),
+            (
+                Vec::new(),
+                vec!["packed-refs: its start is missing".to_owned()]
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refs_tells_of_a_directory_that_cant_be_read() {
+        for directory in ["refs/heads/team", "refs/heads"] {
+            let (repo, _) = with_branches();
+            let directory = repo.path().join(".git").join(directory);
+
+            if let Some(_locked) = testing::Locked::new(&directory) {
+                let (_, broken) = branches(&repo);
+
+                let start = format!("reading {}: ", directory.display());
+
+                assert_eq!(broken.len(), 1);
+                assert!(broken[0].starts_with(&start), "{broken:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn files_gives_each_path_as_it_is() {
+        let repo = Repo::new();
+        let names = ["a b/log.jsonl", "alpha/log.jsonl", "caf\u{e9}/new\nline"];
+
+        for name in names {
+            repo.commit(name, "");
+        }
+
+        let files = Git::new(repo.path()).files("main").unwrap();
+
+        assert_eq!(files, names.map(|name| name.as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn files_at_gives_whole_contents() {
+        let repo = Repo::new();
+        let text = "{}\n\nalpha missing\n\u{e9}";
+        repo.commit("alpha/log.jsonl", text);
+        repo.commit("empty", "");
+        repo.commit("lost", "Lost");
+        repo.lose("main:lost");
+
+        let git = Git::new(repo.path());
+        let names = ["alpha/log.jsonl", "empty", "gone", "lost", "empty"];
+        let files = git.files_at(&names.map(|name| format!("main:{name}")));
+
+        assert_eq!(
+            files.unwrap(),
+            [Some(text), Some(""), None, None, Some("")].map(|file| file.map(Vec::from))
+        );
+        assert_eq!(git.files_at(&[]).unwrap(), [] as [Option<Vec<u8>>; 0]);
+    }
+
+    /// Git prints while it's still being told what to read, and both ways can fill up.
+    #[test]
+    fn files_at_reads_more_than_a_pipe_holds() {
+        let repo = Repo::new();
+        let text = "A line of a log.\n".repeat(100);
+        repo.commit("alpha/log.jsonl", &text);
+
+        let names = vec!["main:alpha/log.jsonl".to_owned(); 20_000];
+        let files = Git::new(repo.path()).files_at(&names).unwrap();
+
+        assert_eq!(files.len(), names.len());
+        assert!(
+            files
+                .iter()
+                .all(|file| file.as_deref() == Some(text.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn run_tells_why_git_failed() {
+        let repo = Repo::new();
+        let git = Git::new(repo.path());
+
+        let failed = git.files("gone").unwrap_err().to_string();
+
+        assert!(failed.starts_with("git failed: fatal: "), "{failed}");
+
+        repo.commit_damaged("alpha/log.jsonl");
+
+        assert!(git.files_at(&["main:alpha/log.jsonl".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn run_works_on_no_repo_but_its_own() {
+        let outer = Repo::new();
+        outer.commit("alpha/log.jsonl", "{}\n");
+
+        let inner = outer.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+
+        assert!(Git::new(&inner).refs("refs/heads").is_err());
+    }
+}
