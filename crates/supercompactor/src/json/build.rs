@@ -11,16 +11,17 @@ use crate::json::write;
 pub struct Json(String);
 
 impl Json {
+    /// The JSON of nothing.
+    pub fn null() -> Self {
+        Self("null".to_owned())
+    }
+
     /// A string's JSON.
     pub fn text(text: &str) -> Self {
         let mut json = String::new();
         write::write_string(&mut json, text);
 
         Self(json)
-    }
-
-    pub fn null() -> Self {
-        Self("null".to_owned())
     }
 
     /// A number's JSON.

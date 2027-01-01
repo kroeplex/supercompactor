@@ -4,6 +4,7 @@
 //! Whatever can't be read counts as what holds a session longer.
 
 mod stops;
+mod overview;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -17,6 +18,8 @@ use crate::holding::Setting;
 use crate::holding::Unsure;
 use crate::log::Log;
 use crate::log::UnreadableLog;
+pub use crate::marks::overview::Overview;
+pub use crate::marks::overview::Step;
 use crate::marks::stops::Known;
 use crate::marks::stops::Stop;
 use crate::name::Slug;
@@ -238,6 +241,12 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// One over everything that a session ever did.
+    const WHOLE: Self = Self {
+        start: DateTime::UNIX_EPOCH,
+        end: None,
+    };
+
     /// Whether `time` is in it.
     pub fn covers(&self, time: DateTime<Utc>) -> bool {
         self.start <= time && self.end.is_none_or(|end| time < end)
@@ -542,14 +551,31 @@ impl<'a> Marks<'a> {
                 .flat_map(|entries| holds(entries, self.switched_on()))
                 .collect()
         } else {
-            vec![Hold {
-                start: DateTime::UNIX_EPOCH,
-                end: None,
-            }]
+            vec![Hold::WHOLE]
         };
 
         holds.sort_by_key(|hold| hold.start);
         holds
+    }
+
+    /// How each mark stands, the one with the latest record first.
+    pub fn overviews(&self) -> Vec<Overview> {
+        let mut overviews: Vec<Overview> = self
+            .histories
+            .values()
+            .filter_map(|entries| Overview::of(entries, self.switched_on()))
+            .map(|overview| match self.unreadable {
+                Some(_) => overview.in_doubt(),
+                None => overview,
+            })
+            .collect();
+
+        overviews.sort_by(|left, right| {
+            let by_name = || (&left.session, &left.reason).cmp(&(&right.session, &right.reason));
+
+            right.since.cmp(&left.since).then_with(by_name)
+        });
+        overviews
     }
 
     /// When the first stop on `session` was that nobody cleared, as far as that can be read.

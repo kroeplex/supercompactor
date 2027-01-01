@@ -6,11 +6,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use chrono::DateTime;
-use chrono::Utc;
-
 use crate::holding::Setting;
-use crate::id::Id;
 use crate::json::Object;
 use crate::log::Log;
 use crate::log::LogLine;
@@ -18,6 +14,8 @@ use crate::log::UnreadableLog;
 use crate::marks::Marks;
 use crate::name::Slug;
 use crate::name::Subject;
+use crate::origin;
+use crate::origin::Origin;
 use crate::record::Kind;
 use crate::record::LegibleMark;
 use crate::record::Record;
@@ -26,57 +24,11 @@ use crate::record::Text;
 use crate::record::UnreadableRecord;
 use crate::session::Records;
 use crate::session::SessionError;
-use crate::time;
 use crate::time::Moment;
 
 /// The text of a mark whose record can't be read.
 const UNREADABLE: &str = "This mark can't be read. It may be from a newer version of \
                           supercompactor. It stands until a person clears it.";
-
-/// Where a line's record says that it was read from.
-struct Origin {
-    /// The line's number among those of the log.
-    index: usize,
-
-    transcript: Text,
-    session: Option<Text>,
-
-    /// When the record was written, if that can be read.
-    written: Option<DateTime<Utc>>,
-}
-
-impl Origin {
-    /// Where the line at `index` was read from, if its record says so, even one that isn't valid.
-    fn of(index: usize, line: &LogLine) -> Option<Self> {
-        let record = Object::parse(&line.text)?;
-        let source = record.get("source")?.object()?;
-        let text = |name| Text::parse(&source.get(name)?.text()?);
-
-        Some(Self {
-            index,
-            transcript: text("transcript")?,
-            session: text("session"),
-            written: record
-                .get("time")
-                .and_then(|time| time::parse(&time.text()?)),
-        })
-    }
-}
-
-/// The IDs of a session's transcripts, as the app's records of it on this computer have them.
-fn recorded(sessions: &Records, session: &Text) -> Result<Vec<Text>, SessionError> {
-    // The app never made one with a name that isn't an ID.
-    let records = match Id::parse(session.as_str()) {
-        Ok(id) => sessions.all(&id)?,
-        Err(_) => Vec::new(),
-    };
-
-    Ok(records
-        .iter()
-        .flat_map(|record| record.transcript_ids())
-        .filter_map(|id| Text::parse(id.as_str()))
-        .collect())
-}
 
 /// Which of `origins`' lines were read from `session` while it was held. That goes by the
 /// transcript, as two sessions can have one in common.
@@ -89,45 +41,15 @@ fn hidden(
     let holds = marks.holds(session);
     let over_a_hold: Vec<&Origin> = origins
         .iter()
-        .filter(|origin| {
-            let written = origin.written;
-
-            written.is_some_and(|time| holds.iter().any(|hold| hold.covers(time)))
-        })
+        .filter(|origin| origin.is_during(&holds))
         .collect();
 
-    let named = origins
-        .iter()
-        .filter(|origin| origin.session.as_ref() == Some(session))
-        .map(|origin| &origin.transcript);
-
-    let mut transcripts: BTreeSet<Text> =
-        marks.transcripts(session).chain(named).cloned().collect();
-
+    let mut transcripts = origin::named(session, origins, marks);
     let is_known = |origin: &&Origin| transcripts.contains(&origin.transcript);
 
     // If the app's records can't be read, that only matters where they could tell something.
     if !over_a_hold.iter().all(is_known) {
-        let recorded = recorded(sessions, session)?;
-
-        // Without one, as on a computer that the session never ran on, any transcript could be its
-        // own that no line says is another session's.
-        if recorded.is_empty() {
-            let of_others: BTreeSet<&Text> = origins
-                .iter()
-                .filter(|origin| origin.session.is_some())
-                .map(|origin| &origin.transcript)
-                .collect();
-
-            let others = over_a_hold
-                .iter()
-                .map(|origin| &origin.transcript)
-                .filter(|transcript| !of_others.contains(transcript));
-
-            transcripts.extend(others.cloned());
-        }
-
-        transcripts.extend(recorded);
+        transcripts = origin::possible(session, origins, marks, sessions)?;
     }
 
     Ok(over_a_hold
@@ -245,12 +167,7 @@ impl View {
         let lines = log.whole()?;
         let marks = Marks::new(log, setting);
 
-        let origins: Vec<Origin> = lines
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| Origin::of(index, line))
-            .collect();
-
+        let origins = Origin::of(lines);
         let mut hidden = BTreeSet::new();
 
         for session in marks.sessions() {
@@ -282,6 +199,8 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use chrono::DateTime;
 
     use crate::log::OfBranch;
     use crate::testing;

@@ -55,3 +55,22 @@ impl StoreArguments {
         Ok(store.ok_or_else(|| UsageError(format!("no store: pass --store or set ${STORE}")))?)
     }
 }
+
+/// Which subjects.
+#[derive(Args, Debug)]
+pub struct SubjectArguments {
+    /// A subject to show (repeatable) [default: all].
+    #[arg(long, value_parser = parse_subject)]
+    subject: Vec<Subject>,
+}
+
+impl SubjectArguments {
+    /// The subjects that were asked for, or else all of `store`'s.
+    pub fn of(&self, store: &Store) -> anyhow::Result<Vec<Subject>> {
+        Ok(if self.subject.is_empty() {
+            store.subjects()?.into_iter().collect()
+        } else {
+            self.subject.clone()
+        })
+    }
+}

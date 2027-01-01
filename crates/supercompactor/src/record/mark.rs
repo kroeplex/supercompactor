@@ -11,15 +11,18 @@ use crate::record::Text;
 use crate::time::Moment;
 
 impl Mark {
-    /// What the mark is for, as a title.
-    pub fn title(&self) -> Text {
-        let title = if self.reason == Slug::REFUSAL {
+    /// What a mark for this reason is called, for a person.
+    pub fn label(reason: &Slug) -> &str {
+        if *reason == Slug::REFUSAL {
             "Stopped by the model's safeguards"
         } else {
-            self.reason.as_str()
-        };
+            reason.as_str()
+        }
+    }
 
-        Text::parse(title).unwrap_or_else(Text::unknown)
+    /// What the mark is for, as a title.
+    pub fn title(&self) -> Text {
+        Text::parse(Self::label(&self.reason)).unwrap_or_else(Text::unknown)
     }
 
     /// What's known of why the session is marked, for whoever has to decide about it.

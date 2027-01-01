@@ -7,16 +7,18 @@ mod append;
 mod read;
 mod needs_refs;
 mod snapshot;
+mod contamination;
 mod blank;
 mod claude_code;
-mod contamination;
 
 use std::process::ExitCode;
 
 use clap::Parser;
 use clap::Subcommand;
 use supercompactor::environment::Environment;
+use supercompactor::listing::Names;
 
+use crate::contamination::ContaminationCommand;
 use crate::usage::UsageError;
 
 /// The exit status if a command is used wrongly, as clap has it.
@@ -44,6 +46,14 @@ enum Command {
     /// Show each subject's topics as they stand, as Markdown.
     Snapshot(snapshot::SnapshotArguments),
 
+    /// Act on the marks of sessions, such as those in which a reply was stopped.
+    #[command(subcommand)]
+    Contamination(ContaminationCommand),
+
+    /// The contamination commands, by their earlier name.
+    #[command(subcommand)]
+    Flag(ContaminationCommand),
+
     /// Copy stdin to stdout with keys and tokens blanked.
     #[command(long_about = blank::description())]
     Blank,
@@ -51,14 +61,6 @@ enum Command {
     /// Read the sessions of Claude Code and its desktop app.
     #[command(subcommand)]
     ClaudeCode(claude_code::Command),
-
-    /// Mark sessions that something was noticed in, such as a stopped reply.
-    #[command(subcommand)]
-    Contamination(contamination::Command),
-
-    /// The same as contamination, by its earlier name.
-    #[command(subcommand)]
-    Flag(contamination::Command),
 }
 
 /// Short records of long agent sessions, for an orchestrator and a dashboard to read.
@@ -83,11 +85,12 @@ fn main() -> ExitCode {
         Command::Read(arguments) => read::run(&arguments, &environment),
         Command::NeedsRefs(arguments) => needs_refs::run(&arguments, &environment),
         Command::Snapshot(arguments) => snapshot::run(&arguments, &environment),
+        Command::Contamination(command) => {
+            contamination::run(&command, Names::Current, &environment)
+        }
+        Command::Flag(command) => contamination::run(&command, Names::Early, &environment),
         Command::Blank => blank::run(),
         Command::ClaudeCode(command) => claude_code::run(&command, &environment),
-        Command::Contamination(command) | Command::Flag(command) => {
-            contamination::run(&command, &environment)
-        }
     };
 
     done.unwrap_or_else(|error| {
