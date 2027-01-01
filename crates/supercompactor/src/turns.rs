@@ -70,9 +70,12 @@ pub struct Turns {
     pub stamps: Vec<Stamp>,
 
     /// The last message that was read, to go on after the next time. `None` if none ever was.
+    /// To go on after a read with an `until`, give the same one again: later messages can be
+    /// before this one, as the transcripts aren't always in the order of their times.
     pub cursor: Option<MessageId>,
 
-    /// Whether the limit left some to be read.
+    /// Whether the limit left some to be read. That can be so even if nothing is printed, where
+    /// a turn ended without a word and the next one didn't fit.
     pub more: bool,
 }
 
@@ -96,8 +99,9 @@ impl Window {
     /// Takes in a message, or if it doesn't fit, ends the window after the last turn that's
     /// whole, or else before the message. The first one that prints anything always fits. Gives
     /// whether it did.
-    fn add(&mut self, unread: Unread<'_>, id: &MessageId, printed: Printed) -> bool {
+    fn add(&mut self, unread: Unread<'_>, printed: Printed) -> bool {
         let transcript = unread.index.id();
+        let id = unread.id;
         let is_printed = !printed.texts.is_empty();
         let is_first = is_printed && self.transcript.as_ref() != Some(transcript);
 
@@ -185,17 +189,13 @@ pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError
     {
         let printed = files.read(unread.index, |file| {
             again::entry(file, unread.message.place, |entry| {
-                Some(Printed::of(entry, &agent_calls))
+                let is_same = MessageId::of_entry(entry).as_ref() == Some(unread.id);
+
+                is_same.then(|| Printed::of(entry, &agent_calls))
             })
         })?;
 
-        let fits = unread
-            .message
-            .id
-            .as_ref()
-            .is_none_or(|id| window.add(unread, id, printed));
-
-        if !fits {
+        if !window.add(unread, printed) {
             break;
         }
     }
@@ -397,6 +397,65 @@ mod tests {
             }
 
             assert_eq!(stamps, whole.stamps, "{max_chars}");
+        }
+    }
+
+    #[test]
+    fn read_doesnt_go_past_a_message_that_doesnt_fit() {
+        let long = prompt("m2", 1).replace("This", &"long ".repeat(99));
+        let session = Session::new(&[&[prompt("m1", 1), long, prompt("m3", 1)]]);
+        let limited = Request {
+            max_chars: Some(200),
+            ..Request::default()
+        };
+
+        assert_eq!(turns(&session, &limited).cursor, Some(MessageId::of("m1")));
+    }
+
+    #[test]
+    fn read_ends_a_turn_only_at_its_final_reply() {
+        let partial = reply("m3", 1).replace("end_turn", "tool_use");
+        let lines = [prompt("m1", 1), reply("m2", 1), partial, prompt("m4", 1)];
+        let session = Session::new(&[&lines]);
+        let size = message::size(&turns(&session, &Request::default()).texts);
+        let limited = Request {
+            max_chars: Some(size - 1),
+            ..Request::default()
+        };
+
+        assert_eq!(turns(&session, &limited).cursor, Some(MessageId::of("m2")));
+    }
+
+    #[test]
+    fn read_stamps_only_what_it_prints() {
+        let note = prompt("m2", 2).replace("\"user\"", "\"system\"");
+        let session = Session::new(&[&[note.replace("m2", "m0"), prompt("m1", 1), note]]);
+        let turns = turns(&session, &Request::default());
+
+        assert_eq!(stamped(&turns), ["t1 m1"]);
+        assert_eq!(turns.texts[0], "--- transcript t1 ---");
+        assert_eq!(turns.cursor, Some(MessageId::of("m2")));
+    }
+
+    #[test]
+    fn read_cuts_a_subagents_report_later_though_its_call_was_read_before() {
+        let call = testing::call("m1", "1", "Agent", "");
+        let report = testing::result("m2", "1", 1, &"a".repeat(3000));
+        let session = Session::new(&[&[call, report]]);
+
+        assert!(message::size(&turns(&session, &after("m1")).texts) > 3000);
+    }
+
+    #[test]
+    fn read_fails_if_another_message_is_in_its_place() {
+        for other in [prompt("m2", 1), "{}".to_owned()] {
+            let session = Session::new(&[&[prompt("m1", 1)]]);
+            testing::write(session.indexes[0].path().unwrap(), &(other + "\n"));
+
+            assert!(matches!(
+                read(&session.history(), &Request::default()),
+                Err(ReadError::Unreadable(_))
+            ));
         }
     }
 

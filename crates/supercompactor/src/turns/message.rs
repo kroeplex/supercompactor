@@ -39,11 +39,9 @@ fn shorten(text: &str, limit: usize) -> String {
     )
 }
 
-/// A prompt's words and the results in it, a text each.
-fn describe_prompt(prompt: &Prompt<'_>, agent_calls: &BTreeSet<&str>) -> Vec<String> {
-    let speaker = secrets::blank(&prompt.speaker.to_string());
-
-    let describe = |part: &Part<'_>| match part {
+/// What's printed of a part of a prompt from this speaker.
+fn describe_prompt_part(part: &Part<'_>, speaker: &str, agent_calls: &BTreeSet<&str>) -> String {
+    match part {
         Part::Words(words) => format!("{speaker}: {}", shorten(words, WORDS)),
         Part::Result(result) => {
             let is_report = agent_calls.contains(&*result.call);
@@ -51,23 +49,30 @@ fn describe_prompt(prompt: &Prompt<'_>, agent_calls: &BTreeSet<&str>) -> Vec<Str
 
             format!("  ← {}", shorten(&result.text(), limit))
         }
-    };
-
-    prompt.parts.iter().map(describe).collect()
+    }
 }
 
-/// A reply's words and the calls it makes, a text each.
-fn describe_reply(parts: &[ReplyPart<'_>]) -> Vec<String> {
-    let describe = |part: &ReplyPart<'_>| match part {
+/// A prompt's words and the results in it, a text each.
+fn describe_prompt(prompt: &Prompt<'_>, agent_calls: &BTreeSet<&str>) -> Vec<String> {
+    let speaker = secrets::blank(&prompt.speaker.to_string());
+
+    prompt
+        .parts
+        .iter()
+        .map(|part| describe_prompt_part(part, &speaker, agent_calls))
+        .collect()
+}
+
+/// What's printed of a part of a reply: its words, or a call that it makes.
+fn describe_reply_part(part: &ReplyPart<'_>) -> String {
+    match part {
         ReplyPart::Text(words) => format!("assistant: {}", shorten(words, WORDS)),
         ReplyPart::Call(call) => {
             let name = secrets::blank(&call.name);
 
             format!("  → {name} {}", shorten(&call.input(), TOOL))
         }
-    };
-
-    parts.iter().map(describe).collect()
+    }
 }
 
 /// What's printed of a message.
@@ -88,7 +93,7 @@ impl Printed {
         let time = entry.time().and(entry.timestamp());
 
         let mut texts = match entry.reply() {
-            Some(parts) => describe_reply(&parts),
+            Some(parts) => parts.iter().map(describe_reply_part).collect(),
             None => entry
                 .prompt()
                 .map(|prompt| describe_prompt(&prompt, agent_calls))
@@ -155,6 +160,22 @@ mod tests {
             }
         );
         assert_eq!(printed(results).texts, ["  \u{2190} ok", "user: Go on"]);
+    }
+
+    #[test]
+    fn of_cuts_words_later_than_what_a_tool_was_given() {
+        let long = "a".repeat(5000);
+        let prompt = format!(r#"{{"type": "user", "message": {{"content": "{long}"}}}}"#);
+        let reply = format!(
+            r#"{{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "{long}"}}]}}}}"#
+        );
+        let call = testing::call("m1", "1", "Bash", &format!(r#""command": "{long}""#));
+
+        for (line, more) in [(prompt, 1000), (reply, 1000), (call, 5000 + 15 - 300)] {
+            let text = printed(&line).texts.concat();
+
+            assert!(text.ends_with(&format!("\u{2026} [{more} more]")), "{text}");
+        }
     }
 
     #[test]
