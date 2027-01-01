@@ -161,28 +161,15 @@ pub struct StopsByTurn {
     pub delegated: Vec<StopIn>,
 }
 
-/// Whether a session's stops are still in what the model reads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum State {
-    /// One is in the session's context or in a subagent's, or that can't be told.
-    Contaminated,
-
-    /// A rewind undid every one.
-    LooksClean,
-}
-
-/// A session's stops, and where that leaves it.
+/// A session's stops, and whether that's still the case.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionStops {
     /// Each stop in the session's transcripts, those that a rewind undid included, and then
     /// each in its subagents'.
     pub stops: Vec<StopIn>,
 
-    /// `None` without a stop.
-    pub state: Option<State>,
-
-    /// Whether that's for a reply that's still in what a model reads, and not only for a line
-    /// that could be hiding one.
+    /// Whether one is a reply that's still in what a model reads: in the session's context, or in
+    /// a subagent's. That's not known of a line.
     pub is_reply_live: bool,
 }
 
@@ -222,7 +209,7 @@ impl History<'_> {
             .any(|id| ids.contains(id))
     }
 
-    /// Every stop, and whether any is still in what the model reads.
+    /// Every stop, and whether any is a reply that's still in what the model reads.
     pub fn stops(&self) -> SessionStops {
         let own = self.own_stops();
         let delegated = self.delegated_stops();
@@ -230,19 +217,8 @@ impl History<'_> {
         let is_line = |stop: &StopIn| stop.stop.id.is_none();
         let is_reply_live = self.has_live_reply(&own) || !delegated.iter().all(is_line);
 
-        let stops: Vec<StopIn> = own.into_iter().chain(delegated).collect();
-
-        // A line counts wherever it is: it could be hiding the very message that tells how far a
-        // rewind went.
-        let state = if is_reply_live || stops.iter().any(is_line) {
-            State::Contaminated
-        } else {
-            State::LooksClean
-        };
-
         SessionStops {
-            state: (!stops.is_empty()).then_some(state),
-            stops,
+            stops: own.into_iter().chain(delegated).collect(),
             is_reply_live,
         }
     }
@@ -299,10 +275,10 @@ mod tests {
             .collect()
     }
 
-    fn stops(session: &Session) -> (Vec<String>, Option<State>) {
+    fn stops(session: &Session) -> (Vec<String>, bool) {
         let stops = session.history().stops();
 
-        (names(&stops.stops), stops.state)
+        (names(&stops.stops), stops.is_reply_live)
     }
 
     /// The last turns' stops, and whether the model replied in each.
@@ -322,8 +298,8 @@ mod tests {
     fn stops_are_none_without_a_stop() {
         let session = Session::new(&[&[testing::prompt("m1", 1), testing::last_reply("m2", 1)]]);
 
-        assert_eq!(stops(&session), (Vec::new(), None));
-        assert_eq!(stops(&Session::new(&[])), (Vec::new(), None));
+        assert_eq!(stops(&session), (Vec::new(), false));
+        assert_eq!(stops(&Session::new(&[])), (Vec::new(), false));
     }
 
     #[test]
@@ -345,8 +321,8 @@ mod tests {
 
         let stop = vec!["t1 m2".to_owned()];
 
-        assert_eq!(stops(&undone), (stop.clone(), Some(State::LooksClean)));
-        assert_eq!(stops(&standing), (stop, Some(State::Contaminated)));
+        assert_eq!(stops(&undone), (stop.clone(), false));
+        assert_eq!(stops(&standing), (stop, true));
     }
 
     #[test]
@@ -372,7 +348,7 @@ mod tests {
                     .chain(&delegated)
                     .map(ToString::to_string)
                     .collect(),
-                Some(State::Contaminated)
+                true
             )
         );
         assert_eq!(
@@ -388,10 +364,7 @@ mod tests {
             &[&[testing::stopped_reply("s1", 1)]],
         )]);
 
-        assert_eq!(
-            stops(&session),
-            (vec!["t1-1 s1".to_owned()], Some(State::Contaminated))
-        );
+        assert_eq!(stops(&session), (vec!["t1-1 s1".to_owned()], true));
     }
 
     #[test]
@@ -405,7 +378,7 @@ mod tests {
 
         let broken = vec![format!("t1 t1:{place}")];
 
-        assert_eq!(stops(&session), (broken.clone(), Some(State::Contaminated)));
+        assert_eq!(stops(&session), (broken.clone(), false));
         assert_eq!(turns(&session, 9), [(broken, true), (Vec::new(), false)]);
     }
 
@@ -501,7 +474,7 @@ mod tests {
 
         let stop = vec!["t1 m2".to_owned()];
 
-        assert_eq!(stops(&session), (stop.clone(), Some(State::Contaminated)));
+        assert_eq!(stops(&session), (stop.clone(), true));
         assert_eq!(turns(&session, 9), [(stop, true), (Vec::new(), false)]);
     }
 
@@ -530,8 +503,8 @@ mod tests {
         let followed = Session::new(&[&first, &second]);
         let stop = vec![format!("t1 t1:{}", start.len() + 1)];
 
-        assert_eq!(stops(&alone), (Vec::new(), None));
-        assert_eq!(stops(&followed), (stop.clone(), Some(State::Contaminated)));
+        assert_eq!(stops(&alone), (Vec::new(), false));
+        assert_eq!(stops(&followed), (stop.clone(), false));
         assert_eq!(turns(&followed, 9), [(stop, true), (Vec::new(), false)]);
     }
 

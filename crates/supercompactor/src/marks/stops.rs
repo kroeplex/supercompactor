@@ -24,8 +24,8 @@ pub struct Stop<'a> {
     /// as nothing else tells them apart.
     number: Option<usize>,
 
-    /// Whether it's a line that can't be read. Its name is always known, and its time is only the
-    /// earliest that it can be from, so that it can be another stop's.
+    /// Whether it's a line that can't be read, and its name is known. Its time is another
+    /// message's then, or the switch-on's, and tells it from nothing.
     is_line: bool,
 }
 
@@ -52,7 +52,7 @@ pub fn read(evidence: &[Evidence]) -> Vec<Stop<'_>> {
                 transcript,
                 time,
                 number,
-                is_line: stop.kind == Slug::LINE,
+                is_line: stop.kind == Slug::LINE && message.is_some(),
             }
         })
         .collect()

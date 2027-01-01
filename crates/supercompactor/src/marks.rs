@@ -27,6 +27,7 @@ use crate::record::Record;
 use crate::record::State;
 use crate::record::Text;
 use crate::record::UnreadableRecord;
+use crate::time;
 use crate::time::Moment;
 
 /// How long before its first stop a hold starts.
@@ -95,6 +96,28 @@ fn listed(entries: &[Entry]) -> Vec<Evidence> {
     }
 
     stops
+}
+
+/// The time in `found` of a line that `listed` is, if that's later. Whoever listed it may not have
+/// known yet since when marked sessions are held. But no line is from after the first record of it.
+fn later_time<'a>(listed: &Evidence, found: &'a [Evidence], entries: &[Entry]) -> Option<&'a Text> {
+    let read = |stop: &Evidence| time::parse_as_utc(stop.time.as_str());
+    let is_it = |stop: &Evidence| stop.message == listed.message;
+
+    let found = found
+        .iter()
+        .find(|stop| stop.kind == Slug::LINE && is_it(stop))?;
+    let first = entries
+        .iter()
+        .find(|entry| entry.mark.evidence.iter().any(is_it))?;
+
+    let is_later = read(listed)
+        .zip(read(found))
+        .is_some_and(|(listed, found)| {
+            listed < found && first.written.is_none_or(|written| found <= written)
+        });
+
+    is_later.then_some(&found.time)
 }
 
 /// What stands of a mark, by its records so far.
@@ -542,7 +565,16 @@ impl<'a> Marks<'a> {
             .get(&(session.clone(), Slug::REFUSAL))
             .map_or(&[][..], Vec::as_slice);
 
-        let known = listed(entries);
+        let mut known = listed(entries);
+        let mut is_corrected = false;
+
+        for stop in &mut known {
+            if let Some(time) = later_time(stop, found, entries) {
+                stop.time = time.clone();
+                is_corrected = true;
+            }
+        }
+
         let new = stops::missing(found, &known);
         let has_new_stop = !new.is_empty();
         let latest = entries.last().map(|entry| &entry.mark);
@@ -569,10 +601,11 @@ impl<'a> Marks<'a> {
             State::LooksClean
         };
 
-        // Older versions go by the latest record alone, so it has to have every stop.
+        // Older versions go by the latest record alone, so it has to have every stop, and a line's
+        // right time.
         let is_behind = latest.is_some_and(|latest| match latest.state {
             State::Cleared => !Standing::of(entries).stops.is_empty(),
-            _ => !stops::missing(&known, &latest.evidence).is_empty(),
+            _ => is_corrected || !stops::missing(&known, &latest.evidence).is_empty(),
         });
 
         let is_changed = latest.is_some_and(|latest| {
@@ -1456,6 +1489,22 @@ mod tests {
             ]
             .concat()
         ));
+    }
+
+    #[test]
+    fn update_knows_a_line_without_a_name_by_its_time() {
+        let nameless = stop("unknown", &at(12));
+        let line = nameless.replace("reply", "line");
+        let marked = [mark(14, "contaminated", &[&line], "")];
+
+        assert_eq!(update(&marked, &[], false), None);
+        assert!(is_held(&marked));
+
+        for clear in [&line, &nameless] {
+            let cleared = [&marked[..], &[mark(15, "cleared", &[clear], "")]].concat();
+
+            assert!(!is_held(&cleared), "{clear}");
+        }
     }
 
     #[test]

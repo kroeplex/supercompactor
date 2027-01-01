@@ -23,18 +23,19 @@ fn known(text: &str) -> Text {
     Text::parse(text).unwrap_or_else(Text::unknown)
 }
 
-/// When a stop counts as from, if marked sessions are held since `switched_on`. One that has no
-/// time of its own can be from any time between two messages. If that can be after the switch-on,
-/// it counts as from then on, so that it holds its session, and no more of that than it has to.
-fn time(stop: &Stop, switched_on: Option<DateTime<Utc>>) -> Text {
+/// When a stop counts as from that's found at `now`, if marked sessions are held since
+/// `switched_on`. One with no ID and no time can be from any time between two messages. If that can
+/// be after the switch-on, it counts as from then on, so that it holds its session, and no more of
+/// that than it has to.
+fn time(stop: &Stop, switched_on: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Text {
     let parse = |text: &Option<String>| time::parse_as_utc(text.as_deref()?);
     let (after, before) = (parse(&stop.after), parse(&stop.before));
 
     let counts_from = switched_on
-        .filter(|_| stop.time.is_none())
+        .filter(|_| stop.id.is_none() && stop.time.is_none())
         .filter(|on| *on > DateTime::<Utc>::MIN_UTC)
         .filter(|on| after.is_none_or(|after| after < *on))
-        .filter(|on| before.is_none_or(|before| before >= *on));
+        .filter(|on| before.unwrap_or(now) >= *on);
 
     counts_from.map_or_else(
         || {
@@ -48,11 +49,12 @@ fn time(stop: &Stop, switched_on: Option<DateTime<Utc>>) -> Text {
     )
 }
 
-/// What a mark lists of a stop, if marked sessions are held since `switched_on`.
-fn evidence(stop: &StopIn, switched_on: Option<DateTime<Utc>>) -> Evidence {
+/// What a mark lists of a stop that's found at `now`, if marked sessions are held since
+/// `switched_on`.
+fn evidence(stop: &StopIn, switched_on: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Evidence {
     Evidence {
         message: known(&stop.name().to_string()),
-        time: time(&stop.stop, switched_on),
+        time: time(&stop.stop, switched_on, now),
         transcript: known(&stop.transcript),
         kind: match stop.stop.id {
             Some(_) => Slug::REPLY,
@@ -67,14 +69,18 @@ pub fn name(session: &Id) -> Text {
     known(session.as_str())
 }
 
-/// Each stop in a session's transcripts, as a mark lists it if marked sessions are held since
-/// `switched_on`.
-pub fn find(history: &History<'_>, switched_on: Option<DateTime<Utc>>) -> Vec<Evidence> {
+/// Each stop that's in a session's transcripts at `now`, as a mark lists it if marked sessions are
+/// held since `switched_on`.
+pub fn find(
+    history: &History<'_>,
+    switched_on: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Vec<Evidence> {
     let stops = history.stops().stops;
 
     stops
         .iter()
-        .map(|stop| evidence(stop, switched_on))
+        .map(|stop| evidence(stop, switched_on, now))
         .collect()
 }
 
@@ -86,7 +92,7 @@ pub fn scan(
     history: &History<'_>,
     now: Moment,
 ) -> Option<Change> {
-    let found = find(history, marks.switched_on());
+    let found = find(history, marks.switched_on(), now.time());
 
     marks.update(&name(session), &found, history.stops().is_reply_live, now)
 }
@@ -246,7 +252,8 @@ mod tests {
         let timeless = testing::stopped_reply("m1", 2).replace("timestamp", "written");
         let session = Session::new(&[&[timeless]]);
         let stops = session.history().stops().stops;
-        let evidence = evidence(&stops[0], None);
+        let switched_on = time::parse_as_utc("2026-12-01T12:00:00Z");
+        let evidence = evidence(&stops[0], switched_on, Utc::now());
 
         assert_eq!(evidence.time, Text::unknown());
         assert_eq!(evidence.transcript.as_str(), "t1");
@@ -258,7 +265,7 @@ mod tests {
         let broken = r#"{"type": "assis"#.to_owned();
         let session = Session::new(&[&[testing::prompt("m1", 2), broken]]);
         let stops = session.history().stops().stops;
-        let evidence = evidence(&stops[0], None);
+        let evidence = evidence(&stops[0], None, Utc::now());
 
         assert_eq!(evidence.kind, Slug::LINE);
         assert_eq!(
@@ -334,6 +341,104 @@ mod tests {
                 "{lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn scan_holds_a_session_over_a_line_once_its_known_since_when_it_has_to() {
+        let at =
+            |id: &str, hour: u32| testing::prompt(id, 1).replace("T12:00", &format!("T{hour}:00"));
+        let broken = r#"{"type": "assis"#.to_owned();
+        let session = Session::new(&[&[at("m1", 11), broken, at("m3", 13)]]);
+        let id = Id::parse("local_1").unwrap();
+        let noon: Setting = Ok(time::parse("2026-12-01T12:00:00Z"));
+
+        // The first scan is at `hour`, by another setting, and then somebody made this record.
+        let scan_twice = |first: &Setting, hour: u32, then: &str| {
+            let now = |hour| {
+                let time = time::parse(&format!("2026-12-01T{hour}:00:00Z"));
+
+                Moment::new(time.unwrap()).unwrap()
+            };
+            let alpha = Subject::parse("alpha").unwrap();
+            let log = Log::default();
+            let mut marks = Marks::new(&log, first);
+            let change = scan(&mut marks, &id, &session.history(), now(hour)).unwrap();
+            let record = change.mark.to_record(&alpha, &Text::unknown(), now(hour));
+            let line = record.to_json().as_str().to_owned();
+
+            let log = Log::new(vec![OfBranch {
+                name: "main".into(),
+                contents: Ok(format!("{line}{then}").into()),
+            }]);
+            let mut marks = Marks::new(&log, &noon);
+            let change = scan(&mut marks, &id, &session.history(), now(20));
+            let is_held = matches!(marks.judge(&name(&id)), Verdict::Held { .. });
+
+            // It's said only once.
+            assert_eq!(
+                scan(&mut marks, &id, &session.history(), now(21)),
+                None,
+                "{first:?}"
+            );
+
+            let changed = change.map(|change| {
+                let [line] = &change.mark.evidence[..] else {
+                    panic!("{change:?}");
+                };
+
+                (line.time.as_str().to_owned(), change.has_new_stop)
+            });
+
+            (changed, is_held)
+        };
+        let corrected = (Some(("2026-12-01T12:00:00Z".to_owned(), false)), true);
+
+        for first in [
+            Ok(None),
+            Err(NoHome.into()),
+            Ok(time::parse("2026-12-01T13:30:00Z")),
+        ] {
+            assert_eq!(scan_twice(&first, 14, ""), corrected, "{first:?}");
+        }
+
+        // Nothing changes if it's known already, and a clear stands.
+        let clear = format!(
+            concat!(
+                "\n",
+                r#"{{"time":"2026-12-01T15:00:00Z","subject":"alpha","type":"contaminated""#,
+                r#","topic":"stopped","title":"Cleared","text":"A line.","audience":"team""#,
+                r#","session":"local_1","reason":"refusal","state":"cleared","by":"Ada""#,
+                r#","evidence":[{{"message":"t1:{}","time":"2026-12-01T11:00:00Z""#,
+                r#","transcript":"t1","kind":"line"}}]}}"#
+            ),
+            at("m1", 11).len() + 1
+        );
+
+        assert_eq!(scan_twice(&noon, 14, ""), (None, true));
+        assert_eq!(scan_twice(&Ok(None), 14, &clear), (None, false));
+    }
+
+    #[test]
+    fn scan_takes_no_line_for_later_than_when_it_was_found() {
+        let broken = r#"{"type": "assis"#.to_owned();
+        let session = Session::new(&[&[testing::prompt("m1", 1), broken]]);
+        let id = Id::parse("local_1").unwrap();
+        let day = |day: u32| {
+            Moment::new(time::parse(&format!("2026-12-{day:02}T00:00:00Z")).unwrap()).unwrap()
+        };
+
+        // Holding is on from the third, and the first scan is before that.
+        let setting: Setting = Ok(Some(day(3).time()));
+        let log = Log::default();
+        let mut marks = Marks::new(&log, &setting);
+        let change = scan(&mut marks, &id, &session.history(), day(2)).unwrap();
+
+        assert_eq!(
+            change.mark.evidence[0].time.as_str(),
+            "2026-12-01T12:00:00Z"
+        );
+        assert_eq!(scan(&mut marks, &id, &session.history(), day(4)), None);
+        assert!(matches!(marks.judge(&name(&id)), Verdict::Free { .. }));
     }
 
     #[test]
