@@ -44,10 +44,7 @@ impl Records {
                 Some(directory) => directory,
                 None => environment.home()?.join("AppData").join("Roaming"),
             },
-            System::Other => match environment.path("XDG_CONFIG_HOME") {
-                Some(directory) => directory,
-                None => environment.home()?.join(".config"),
-            },
+            System::Other => environment.settings()?,
         };
 
         Ok(Self::Profiles(directory))

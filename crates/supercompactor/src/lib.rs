@@ -15,6 +15,7 @@ pub mod git;
 pub mod log;
 pub mod store;
 pub mod marks;
+pub mod holding;
 
 #[cfg(test)]
 mod testing;

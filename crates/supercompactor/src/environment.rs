@@ -56,6 +56,14 @@ impl Environment {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     }
+
+    /// The directory that programs keep a user's settings in, on macOS too.
+    pub fn settings(&self) -> Result<PathBuf, NoHome> {
+        match self.path("XDG_CONFIG_HOME") {
+            Some(directory) => Ok(directory),
+            None => Ok(self.home()?.join(".config")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -80,6 +88,10 @@ mod tests {
         );
         assert_eq!(environment.path("CLAUDE_CONFIG_DIR"), None);
         assert_eq!(environment.path("APPDATA"), None);
+        assert_eq!(
+            environment.settings().unwrap(),
+            PathBuf::from("/srv/config")
+        );
         assert!(environment.home().is_err());
     }
 }
