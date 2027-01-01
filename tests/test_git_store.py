@@ -4,6 +4,7 @@ import os
 import pytest
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from supercompactor import NEEDS_PREFIX
@@ -425,6 +426,51 @@ async def test_GitStore__append__continues_a_needs_ref_on_main(
     new = await store.append([make_record(type='needs_user', topic='second')])
     assert _git(store_dir, 'rev-list', '--count', f'{old}..{NEEDS_REF}').strip() == '1'
     assert _read_asks(store_dir) == [('alpha: needs_user second', new)]
+
+
+_SLOW_GIT = f"""#!/bin/sh
+case " $* " in
+  *" commit "*) ;;
+  *) exec '{shutil.which('git')}' "$@" ;;
+esac
+touch "${{0%/*}}/started"
+sleep 1
+'{shutil.which('git')}' "$@"
+touch "${{0%/*}}/ended"
+"""
+"""A git that takes a second before it commits, and leaves a file before that and
+after."""
+
+
+async def test_GitStore__append__waits_for_a_killed_writer_s_commit(
+    store_dir: Path,
+    tmp_path: Path,
+) -> None:
+    store = await GitStore.init(store_dir)
+    slow = tmp_path / 'slow'
+    slow.mkdir()
+    (slow / 'git').write_text(_SLOW_GIT)
+    (slow / 'git').chmod(0o755)
+
+    with subprocess.Popen(
+        [
+            *(sys.executable, '-c', 'from supercompactor._cli import main; main()'),
+            *('append', '--store', str(store_dir)),
+        ],
+        stdin=subprocess.PIPE,
+        env={**os.environ, 'PATH': f'{slow}:{os.environ['PATH']}'},
+    ) as killed:
+        assert killed.stdin is not None
+        killed.stdin.write(make_record(text='One.').to_json().encode())
+        killed.stdin.close()
+        async with asyncio.timeout(60):
+            while not (slow / 'started').exists():
+                await asyncio.sleep(0.01)
+        killed.kill()
+
+    await store.append([make_record(text='Two.')])
+    assert (slow / 'ended').exists()
+    assert [entry.record['text'] for entry in await store.read()] == ['One.', 'Two.']
 
 
 async def test_GitStore__append__clears_a_dead_writer_s_needs_lock(
