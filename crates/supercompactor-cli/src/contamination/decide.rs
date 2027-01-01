@@ -110,6 +110,9 @@ pub fn run(
         since: arguments.since,
     };
 
+    // Until the decision is in the store, nothing else can come in that it doesn't know of.
+    let locked = store.lock()?;
+
     let subjects = [target.subject.clone()].into();
     let log = store.logs(&subjects)?.into_values().next();
     let log = log.unwrap_or_default();
@@ -126,7 +129,7 @@ pub fn run(
 
     let marks = Marks::new(&log, &setting);
     let records = marks.decide(&target, decision, signature)?;
-    let appended = store.append(&records)?;
+    let appended = locked.append(&records)?;
 
     if decision == Decision::Hold && marks.switched_on().is_none() {
         eprintln!("supercompactor: nothing is held yet, as no setting says since when to");

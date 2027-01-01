@@ -2,6 +2,7 @@
 //! ask for it, or where the suite's tests need a command that the program doesn't have yet.
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Child;
 use std::process::Command;
@@ -545,6 +546,39 @@ fn hold_names_the_branch_it_is_on() {
     let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
 
     assert!(log.contains(r#" Ada on laptop","time":"#), "{log}");
+}
+
+/// Two with one name would be one hold, which a clear that knows of the first then ends too.
+#[test]
+fn hold_differs_from_one_that_is_just_being_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+
+    install_slow_git(directory);
+    make_store(directory);
+    commit_log(directory, &format!("{}\n", mark("refusal")));
+
+    let mut first = decide(directory, "hold", &[]);
+    first.env(SLOW, "update-ref").stdout(Stdio::null());
+    let mut first = process::start(&mut first).unwrap();
+
+    wait_for(directory, "started");
+
+    let second = run(decide(directory, "hold", &[]));
+
+    assert!(first.wait().unwrap().success());
+    assert!(second.status.success(), "{second:?}");
+
+    let log = std::fs::read_to_string(directory.join("store/alpha/log.jsonl")).unwrap();
+    let holds: BTreeSet<&str> = log
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.rsplit_once(r#""message":""#))
+        .filter_map(|(_, rest)| rest.split_once(" Ada on "))
+        .map(|(time, _)| time)
+        .collect();
+
+    assert_eq!(holds.len(), 2, "{log}");
 }
 
 /// A person who holds a session expects it to be held.
