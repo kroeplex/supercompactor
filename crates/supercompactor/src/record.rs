@@ -73,7 +73,8 @@ pub struct Evidence {
     pub transcript: Text,
 
     /// What it is, in the reason's words: for a stop, a `reply`, a `line` that could be hiding
-    /// one, or a `call` of `drive`'s, which goes by the first message that it was given.
+    /// one, or a `call` of `drive`'s, which goes by the first message that it was given. A `hold`
+    /// and a `mark` are no stops, but what else a clear has to end.
     pub kind: Slug,
 
     pub extra: Extra,

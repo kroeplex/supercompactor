@@ -191,6 +191,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Git's own directory in the store, where programs keep what isn't for other machines.
+    pub fn directory(&self) -> PathBuf {
+        self.git.directory()
+    }
+
     /// The store at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let path = absolute(path)?;

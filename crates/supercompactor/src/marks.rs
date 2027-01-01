@@ -487,6 +487,13 @@ impl<'a> Marks<'a> {
         self.of(session).next().is_some()
     }
 
+    /// What the latest record of the mark on `session` for a stopped reply says.
+    pub fn latest(&self, session: &Text) -> Option<&Mark> {
+        let entries = self.histories.get(&(session.clone(), Slug::REFUSAL))?;
+
+        entries.last().map(|entry| &entry.mark)
+    }
+
     /// Since when marked sessions are held, by the setting alone. If nobody can tell, that's
     /// before every stop.
     fn set(&self) -> Option<DateTime<Utc>> {
