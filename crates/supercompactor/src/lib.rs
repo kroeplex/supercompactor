@@ -4,3 +4,7 @@
 pub mod json;
 pub mod time;
 pub mod line;
+pub mod files;
+
+#[cfg(test)]
+mod testing;
