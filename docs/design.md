@@ -489,10 +489,9 @@ with none of its text. Otherwise it takes the output from the result envelope's
 usage onto the contract's. Any exit other than 0 is a failure. An error result,
 or the stderr of a failure that printed nothing, that names authentication,
 OAuth, a login, an API key, a quota, a usage or rate limit, a credit balance
-or an overload, a dropped connection, or `API Error:` 401, 403, 429, 500, 502,
-503, 504 or 529, exits 75; the model's
-output is never matched. `SIGTERM` or `SIGINT` ends `claude` and removes the
-working directory before it exits.
+or an overload, a dropped connection, or `API Error:` 401, 403, 429, 502, 503
+or 529, exits 75; the model's output is never matched. `SIGTERM` or `SIGINT`
+ends `claude` and removes the working directory before it exits.
 
 ### The prompt and the batch
 

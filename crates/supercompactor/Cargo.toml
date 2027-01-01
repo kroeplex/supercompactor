@@ -25,12 +25,16 @@ sha2 = "0.11"
 # What keys and tokens look like.
 regex = "1"
 
+# An empty directory for each model call.
+tempfile = "3.27.0"
+
 # The error types, as the style guide has them in a library.
 thiserror = "2"
+
+# Ending a program with all that it started.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 # Made-up keys and tokens.
 supercompactor-conformance = { path = "../supercompactor-conformance" }
-
-# Made-up trees of records and transcripts.
-tempfile = "3.27.0"

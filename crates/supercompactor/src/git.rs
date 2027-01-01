@@ -18,6 +18,7 @@ use sha2::Sha256;
 
 use crate::files::Place;
 use crate::files::Unreadable;
+use crate::process;
 
 /// The variables that would point git at another repo or index, or change which files a path
 /// stands for.
@@ -258,13 +259,15 @@ impl Git {
 
     /// What becomes of git with these arguments and `stdin`.
     fn output(&self, arguments: &[&str], stdin: &[u8]) -> Result<Output, GitError> {
-        let mut child = self
-            .command()
+        let mut command = self.command();
+
+        command
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+
+        let mut child = process::start(&mut command)?;
 
         let pipe = child.stdin.take();
 
