@@ -12,6 +12,7 @@ use supercompactor::record::Text;
 use supercompactor::secrets;
 use supercompactor::session::Records;
 use supercompactor::snapshot::Snapshot;
+use supercompactor::snapshot::TopicState;
 use supercompactor::store::Store;
 use supercompactor::view::View;
 
@@ -41,7 +42,7 @@ pub struct SnapshotArguments {
     json: bool,
 }
 
-/// What may be shown of each of these subjects, or else of all.
+/// Reads what may be shown of each of these subjects, or else of all.
 fn read_views(
     store: &Store,
     subjects: &[Subject],
@@ -72,14 +73,19 @@ fn warn(view: &View, snapshot: Option<&Snapshot<'_>>, audiences: Option<&BTreeSe
     } = view;
 
     if snapshot.is_none() && *skipped > 0 {
-        eprintln!("supercompactor: {subject}: {skipped} unknown or invalid records, and no others");
+        eprintln!("supercompactor: {subject}: skipped {skipped} unknown or invalid records");
     }
 
-    for record in &view.records {
-        let is_missing = record.audience.is_unknown()
-            && audiences.is_some_and(|audiences| !audiences.contains(&record.audience));
+    let whole = Snapshot::new(view, None);
 
-        if let Kind::Contaminated(mark) = &record.kind
+    for topic in whole.iter().flat_map(|whole| &whole.topics) {
+        let audience = &topic.latest.audience;
+
+        let is_missing = topic.state == TopicState::NeedsUser
+            && audience.is_unknown()
+            && audiences.is_some_and(|audiences| !audiences.contains(audience));
+
+        if let Kind::Contaminated(mark) = &topic.latest.kind
             && is_missing
         {
             eprintln!(
@@ -101,6 +107,7 @@ pub fn run(arguments: &SnapshotArguments, environment: &Environment) -> anyhow::
 
     for view in &views {
         let snapshot = Snapshot::new(view, audiences);
+
         warn(view, snapshot.as_ref(), audiences);
 
         snapshots.extend(snapshot);

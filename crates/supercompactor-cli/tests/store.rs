@@ -196,11 +196,14 @@ fn snapshot_says_what_it_leaves_out() {
     let unknown = r#"{"subject":"alpha","type":"from_the_future"}"#;
     let record = |audience: &str, fields: &str| {
         format!(
-            r#"{{"subject":"alpha","topic":"notes","title":"Notes","text":"Text","time":"2026-12-01T12:00:00Z","audience":{audience},{fields}}}"#
+            r#"{{"subject":"alpha","title":"Notes","text":"Text","time":"2026-12-01T12:00:00Z","audience":{audience},{fields}}}"#
         )
     };
-    let summary = record(r#""team""#, r#""type":"summary""#);
-    let mark = r#""type":"contaminated","session":"local_1","state":"contaminated""#;
+    let summary = record(r#""team""#, r#""type":"summary","topic":"notes""#);
+    let mark = concat!(
+        r#""type":"contaminated","topic":"contaminated_refusal_local_1""#,
+        r#","session":"local_1","reason":"refusal","state":"contaminated""#,
+    );
 
     make_store(directory);
     commit_log(directory, &format!("{unknown}\n"));
@@ -209,7 +212,7 @@ fn snapshot_says_what_it_leaves_out() {
         snapshot(&team),
         (
             String::new(),
-            "supercompactor: alpha: 1 unknown or invalid records, and no others\n".to_owned()
+            "supercompactor: alpha: skipped 1 unknown or invalid records\n".to_owned()
         )
     );
 
@@ -221,16 +224,45 @@ fn snapshot_says_what_it_leaves_out() {
 
     // This one can't be told to be for somebody else, unlike a mark for `others`.
     let unreadable = record("7", mark);
+
     commit_log(directory, &format!("{unreadable}\n{summary}\n"));
 
     assert_eq!(
         snapshot(&team).1,
         "supercompactor: alpha: the mark on local_1 isn't shown, as its audience can't be read\n"
     );
+    assert_eq!(
+        snapshot(&[&team[..], &["--json"]].concat()).1,
+        snapshot(&team).1
+    );
     assert!(snapshot(&[]).0.contains("local_1"));
     assert_eq!(snapshot(&[]).1, "");
 
+    // A later record of the mark can be read, or a person cleared it.
+    let cleared = mark.replace(r#""state":"contaminated""#, r#""state":"cleared""#);
+
+    for later in [
+        record(r#""team""#, mark),
+        record(r#""others""#, mark),
+        record(r#""unknown""#, &cleared),
+    ] {
+        commit_log(
+            directory,
+            &format!("{unreadable}\n{unreadable}\n{later}\n{summary}\n"),
+        );
+
+        assert_eq!(snapshot(&team).1, "", "{later}");
+    }
+
+    let key = format!("AKIA{}", "A".repeat(16));
+    let named = unreadable.replace("local_1", &key);
+
+    commit_log(directory, &format!("{named}\n{summary}\n"));
+
+    assert!(snapshot(&team).1.contains("[redacted aws_key]"));
+
     let of_others = record(r#""others""#, mark);
+
     commit_log(directory, &format!("{of_others}\n{summary}\n"));
 
     assert_eq!(snapshot(&team).1, "");

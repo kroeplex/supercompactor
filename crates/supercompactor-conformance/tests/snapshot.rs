@@ -160,8 +160,8 @@ fn snapshot_shows_the_subjects_asked_for() {
         assert!(beta.starts_with("# beta\n"), "{beta}");
         assert_eq!(print(&[]), format!("{alpha}{beta}"));
         assert_eq!(
-            print(&["--subject", "alpha", "--subject", "beta"]),
-            format!("{alpha}{beta}")
+            print(&["--subject", "beta", "--subject", "alpha"]),
+            format!("{beta}{alpha}")
         );
     });
 }

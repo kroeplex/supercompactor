@@ -16,27 +16,44 @@ use crate::record::Text;
 use crate::time::Moment;
 use crate::view::View;
 
+/// Whether the record is a mark, and whether that stands.
+fn is_standing(record: &Record) -> Option<bool> {
+    match &record.kind {
+        Kind::Contaminated(mark) => Some(mark.state != State::Cleared),
+        _ => None,
+    }
+}
+
 /// The latest record on each topic, the latest first. That goes by when what they're about
 /// happened, and of two at once, by which was written later. Marks go by their order in the log,
-/// whatever the clocks say, and only another mark follows one: a model can write a record on any
-/// topic, and that mustn't hide that a session is marked.
+/// whatever the clocks say. A topic has both its latest mark and its latest other record while the
+/// mark stands, as neither may hide the other: a model can write on any topic, and ask for
+/// something there.
 fn latest(records: &[Record]) -> Vec<&Record> {
-    let mut by_topic: BTreeMap<&Slug, (Moment, usize, &Record)> = BTreeMap::new();
+    let mut by_topic: BTreeMap<(&Slug, bool), (Moment, usize, &Record)> = BTreeMap::new();
 
     for (index, record) in records.iter().enumerate() {
         let happened = record.happened();
-        let is_mark = matches!(record.kind, Kind::Contaminated(_));
+        let is_mark = is_standing(record).is_some();
+        let place = (&record.topic, is_mark);
 
-        let is_latest = by_topic.get(&record.topic).is_none_or(|(latest, _, last)| {
-            is_mark || !matches!(last.kind, Kind::Contaminated(_)) && happened >= *latest
-        });
+        let is_latest = by_topic
+            .get(&place)
+            .is_none_or(|(latest, ..)| is_mark || happened >= *latest);
 
         if is_latest {
-            by_topic.insert(&record.topic, (happened, index, record));
+            by_topic.insert(place, (happened, index, record));
         }
     }
 
-    let mut latest: Vec<(Moment, usize, &Record)> = by_topic.into_values().collect();
+    let mut latest: Vec<(Moment, usize, &Record)> = by_topic
+        .iter()
+        .filter(|((topic, _), (.., record))| {
+            is_standing(record) != Some(false) || !by_topic.contains_key(&(*topic, false))
+        })
+        .map(|(_, latest)| *latest)
+        .collect();
+
     latest.sort_by_key(|(happened, index, _)| Reverse((*happened, *index)));
 
     latest.into_iter().map(|(.., record)| record).collect()
@@ -415,25 +432,41 @@ mod tests {
         }
     }
 
+    /// An ask on a mark's topic needs the user as much as the mark does.
     #[test]
-    fn new_lets_no_other_record_take_a_marks_place() {
-        let mark =
-            r#","session":"local_1","reason":"refusal","state":"contaminated","evidence":[]"#;
+    fn new_shows_a_standing_mark_beside_what_else_is_on_its_topic() {
+        // Whether each of the topic's places has the mark, where asks came at these minutes.
+        let places = |state: &str, asks: &[u32]| -> Vec<bool> {
+            let mark = format!(
+                r#","session":"local_1","reason":"refusal","state":"{state}","evidence":[]"#
+            );
 
-        for other in ["topic_dormant", "summary", "needs_user"] {
-            let view = view(&[
-                ("mark", other, 10, ""),
-                ("mark", "contaminated", 20, mark),
-                ("mark", other, 30, ""),
-            ]);
+            let mut records: Vec<(&str, &str, u32, &str)> = asks
+                .iter()
+                .map(|minute| ("mark", "needs_user", *minute, ""))
+                .chain([("mark", "contaminated", 20, mark.as_str())])
+                .collect();
+            records.sort_by_key(|(_, _, minute, _)| *minute);
+
+            let view = view(&records);
             let snapshot = Snapshot::new(&view, None).unwrap();
 
-            assert_eq!(snapshot.topics.len(), 1);
-            assert!(
-                matches!(snapshot.topics[0].latest.kind, Kind::Contaminated(_)),
-                "{other}"
-            );
+            snapshot
+                .topics
+                .iter()
+                .map(|topic| matches!(topic.latest.kind, Kind::Contaminated(_)))
+                .collect()
+        };
+
+        for state in ["contaminated", "looks_clean"] {
+            assert_eq!(places(state, &[]), [true]);
+            assert_eq!(places(state, &[10]), [true, false]);
+            assert_eq!(places(state, &[10, 30]), [false, true]);
         }
+
+        assert_eq!(places("cleared", &[]), [true]);
+        assert_eq!(places("cleared", &[10]), [false]);
+        assert_eq!(places("cleared", &[30]), [false]);
     }
 
     #[test]

@@ -21,8 +21,8 @@ pub fn parse_subject(text: &str) -> Result<Subject, &'static str> {
     Subject::parse(text).ok_or("not a subject's ID")
 }
 
-/// Since when marked sessions are held on this computer. If there's no telling, it says on stderr
-/// what that means.
+/// Reads since when marked sessions are held on this computer. If there's no telling, it says on
+/// stderr what that means.
 pub fn read_setting(environment: &Environment) -> Setting {
     let setting = holding::setting(environment);
 
