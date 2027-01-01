@@ -78,14 +78,21 @@ impl Store<'_> {
         self.run(&["contamination", decision], &[&arguments, extra].concat())
     }
 
-    /// Each mark that `contamination list` shows.
+    /// Each mark that `list` shows with these arguments, under this name of the command:
+    /// `contamination`, or `flag`.
     #[track_caller]
-    pub fn marks(&self) -> Vec<serde_json::Value> {
-        self.succeed(&["contamination", "list"], &["--json"])
+    pub fn list(&self, command: &str, extra: &[&str]) -> Vec<serde_json::Value> {
+        self.succeed(&[command, "list"], &[&["--json"], extra].concat())
             .json()
             .as_array()
             .expect("the list is an array")
             .clone()
+    }
+
+    /// Each mark that `contamination list` shows.
+    #[track_caller]
+    pub fn marks(&self) -> Vec<serde_json::Value> {
+        self.list("contamination", &[])
     }
 
     /// The state of `local_1`'s mark, and whether it holds the session.

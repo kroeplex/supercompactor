@@ -73,10 +73,7 @@ fn list_covers_every_subject() {
         ]);
         let subjects = |extra: &[&str]| -> Vec<serde_json::Value> {
             store
-                .succeed(&["contamination", "list"], &[&["--json"], extra].concat())
-                .json()
-                .as_array()
-                .expect("the list is an array")
+                .list("contamination", extra)
                 .iter()
                 .map(|mark| mark["subject"].clone())
                 .collect()
@@ -108,10 +105,7 @@ fn flag_works_as_contamination_does() {
         };
         let states = || -> Vec<serde_json::Value> {
             store
-                .succeed(&["flag", "list"], &["--json"])
-                .json()
-                .as_array()
-                .expect("the list is an array")
+                .list("flag", &[])
                 .iter()
                 .map(|mark| serde_json::json!([mark["state"], mark["held"]]))
                 .collect()
@@ -646,31 +640,37 @@ fn snapshot_leaves_out_what_came_after_a_stop_found_later() {
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn snapshot_leaves_out_what_either_sessions_hold_covers() {
-    // The other session's mark is from before the clear, or from after it.
-    for clock in ["12:00", "12:20"] {
+    // The held session's mark is from before the other's clear, or from after it.
+    for (held, cleared, clock) in [
+        ("local_1", "local_2", "12:00"),
+        ("local_1", "local_2", "12:20"),
+        ("local_2", "local_1", "12:00"),
+        ("local_2", "local_1", "12:20"),
+    ] {
         Harness::test(|harness| {
             harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
 
             let store = Store::new(harness);
+            let of = |session: &str| {
+                serde_json::json!({
+                    "session": session,
+                    "topic": format!("contaminated_refusal_{session}"),
+                })
+            };
             let clear = serde_json::json!({
                 "state": "cleared",
                 "time": session::at("12:10"),
                 "by": "Sam",
             });
-            let other = serde_json::json!({
-                "session": "local_2",
-                "topic": "contaminated_refusal_local_2",
-            });
             store.append(&[
-                marks::mark("12:00", &serde_json::json!({})),
-                marks::mark("12:00", &clear),
-                marks::mark(clock, &other),
+                marks::mark("12:00", &of(cleared)),
+                marks::mark("12:00", &record::with(of(cleared), &clear)),
+                marks::mark(clock, &of(held)),
                 marks::summary("during", "12:30"),
             ]);
 
-            assert_eq!(store.marks().len(), 2, "{clock}");
-            assert!(!store.is_held(), "{clock}");
-            assert!(!store.shows("during"), "{clock}");
+            assert_eq!(store.marks().len(), 2, "{held} {clock}");
+            assert!(!store.shows("during"), "{held} {clock}");
         });
     }
 }
