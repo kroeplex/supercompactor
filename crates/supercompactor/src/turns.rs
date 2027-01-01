@@ -3,6 +3,10 @@
 //! rewind undid is left out, and a message that comes twice is read once.
 
 pub mod message;
+pub mod recent;
+pub mod routine;
+
+use std::collections::BTreeSet;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -84,6 +88,11 @@ pub struct Turns {
     pub more: bool,
 }
 
+/// What's printed before the first text from a transcript.
+fn header(transcript: &Id) -> String {
+    format!("--- transcript {transcript} ---")
+}
+
 /// What's kept of what's read, up to the limit.
 #[derive(Default)]
 struct Window {
@@ -110,7 +119,7 @@ impl Window {
         let is_printed = !printed.texts.is_empty();
         let is_first = is_printed && self.transcript.as_ref() != Some(transcript);
 
-        let header = is_first.then(|| format!("--- transcript {transcript} ---"));
+        let header = is_first.then(|| header(transcript));
         let texts: Vec<String> = header.into_iter().chain(printed.texts).collect();
         let size = message::size(&texts);
 
@@ -162,6 +171,34 @@ fn written(unread: Unread<'_>) -> Option<DateTime<Utc>> {
         .find_map(|message| message.time)
 }
 
+/// Prints a session's messages, which it reads again from their transcripts.
+struct Printer<'a> {
+    files: Files<'a>,
+    agent_calls: BTreeSet<&'a str>,
+
+    /// Whether a person cleared the session, so that a compaction's summary is left out.
+    is_cleared: bool,
+}
+
+impl<'a> Printer<'a> {
+    fn new(history: &History<'a>, is_cleared: bool) -> Self {
+        Self {
+            files: Files::default(),
+            agent_calls: history.agent_calls(),
+            is_cleared,
+        }
+    }
+
+    /// The message as it's printed. It's an error if its line has become another message.
+    fn print(&mut self, unread: Unread<'a>) -> Result<Printed, Unreadable> {
+        self.files.read(unread.index, |file| {
+            again::message(file, unread.message.place, unread.id, |entry| {
+                Printed::of(entry, &self.agent_calls, self.is_cleared)
+            })
+        })
+    }
+}
+
 /// Why a session's turns can't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
@@ -179,8 +216,7 @@ pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError
     let current = (!is_bounded).then(|| history.current());
     let history = current.as_ref().unwrap_or(history);
 
-    let agent_calls = history.agent_calls();
-    let mut files = Files::default();
+    let mut printer = Printer::new(history, request.cleared.is_some());
     let mut window = Window {
         max_chars: request.max_chars,
         ..Window::default()
@@ -192,13 +228,7 @@ pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError
         .into_iter()
         .filter(|unread| request.takes(written(*unread)))
     {
-        let printed = files.read(unread.index, |file| {
-            again::entry(file, unread.message.place, |entry| {
-                let is_same = MessageId::of_entry(entry).as_ref() == Some(unread.id);
-
-                is_same.then(|| Printed::of(entry, &agent_calls, request.cleared.is_some()))
-            })
-        })?;
+        let printed = printer.print(unread)?;
 
         if !window.add(unread, printed) {
             break;

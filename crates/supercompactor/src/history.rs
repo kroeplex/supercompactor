@@ -124,32 +124,37 @@ impl<'a> History<'a> {
         Self(current.into_iter().collect())
     }
 
-    /// The messages to read after this one, or all of them without one, in order: the first
-    /// copy of each that no rewind undid.
-    pub fn unread(&self, after: Option<&MessageId>) -> Result<Vec<Unread<'a>>, UnknownMessage> {
+    /// Every message to read, in order: the first copy of each that no rewind undid.
+    pub fn all(&self) -> Vec<Unread<'a>> {
         let mut seen = BTreeSet::new();
-        let mut unread = Vec::new();
-        let mut is_found = after.is_none();
+        let mut all = Vec::new();
 
         for part in &self.0 {
             for message in part.live_messages() {
-                let id = message.id.as_ref().filter(|id| seen.insert(*id));
-
-                if let Some(id) = id.filter(|_| is_found) {
-                    unread.push(Unread {
+                if let Some(id) = message.id.as_ref().filter(|id| seen.insert(*id)) {
+                    all.push(Unread {
                         index: part.index,
                         message,
                         id,
                     });
                 }
-
-                is_found = is_found || (id.is_some() && id == after);
             }
         }
 
+        all
+    }
+
+    /// The messages to read after this one, or all of them without one.
+    pub fn unread(&self, after: Option<&MessageId>) -> Result<Vec<Unread<'a>>, UnknownMessage> {
+        let mut all = self.all();
+
         match after {
-            Some(after) if !is_found => Err(UnknownMessage(after.clone())),
-            _ => Ok(unread),
+            Some(after) => all
+                .iter()
+                .position(|unread| unread.id == after)
+                .map(|number| all.split_off(number + 1))
+                .ok_or_else(|| UnknownMessage(after.clone())),
+            None => Ok(all),
         }
     }
 

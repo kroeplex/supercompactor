@@ -11,6 +11,7 @@ use std::io::SeekFrom;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::index::message::MessageId;
 use crate::line::Entry;
 use crate::line::Line;
 use crate::line::Lines;
@@ -59,6 +60,21 @@ pub fn entry<T>(
             ErrorKind::InvalidData,
             format!("the line at byte {place} isn't the one that was there"),
         )
+    })
+}
+
+/// What `read` gives for the message with this ID on the line that starts at byte `place`. It's
+/// an error if another is there now.
+pub fn message<T>(
+    file: &File,
+    place: u64,
+    id: &MessageId,
+    read: impl FnOnce(&Entry<'_>) -> T,
+) -> io::Result<T> {
+    entry(file, place, |entry| {
+        let is_same = MessageId::of_entry(entry).as_ref() == Some(id);
+
+        is_same.then(|| read(entry))
     })
 }
 

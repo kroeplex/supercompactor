@@ -72,3 +72,5 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
 - The `supercompactor-cli` crate has the commands `blank`, and `claude-code`'s
   `transcript`, `stops` and `turns`, which hold back a session that was stopped. The suite
   also runs against `blank`.
+- It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
+  it tells whether all that came since is routine.
