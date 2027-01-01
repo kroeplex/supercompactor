@@ -13,15 +13,14 @@ and when anything about a stopped session is in doubt, it holds the session.
 
 ## In view
 
-**The conformance suite, last part: `drive` and `claude-code call`,** with a stand-in
-for the model. What a window holds, what's asked of the model and what becomes of its
-answer, a call that's stopped or fails, a turn that ends during one, and restarting.
-What 1.0 changes, such as `driver-stopped` after a restart, stays out.
+**The commands that read and write a store:** `init`, `append`, `read` and `needs-refs`,
+then `snapshot`, and then those for marks. Both versions write to the same store for a
+while, so each has to read what the other wrote, and take the same locks.
 
 ## Next
 
-The suite covers everything but `drive` and `claude-code call`. Besides the suite, the
-Rust finds a session and indexes its transcripts. From here to 1.0:
+The suite covers every command, and the library can read all that they need. What's left
+is mostly to write to a store, and `drive`. From here to 1.0:
 
 - **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
   go into a file of their own in the suite, which the job that runs it against the
@@ -52,7 +51,7 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
 ## Done
 
 - The conformance suite runs any `supercompactor` command from outside, and passes
-  against the Python for all but `drive` and `claude-code call`.
+  against the Python for every command.
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
@@ -74,7 +73,7 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
 - The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
   `snapshot` and `blank`, and `claude-code`'s `transcript`, `stops`, `turns` and `call`.
   `turns` holds back a session that was stopped. The suite also runs against all of them but
-  `transcript`, `turns` and `call`.
+  `transcript` and `turns`.
 - It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
   it tells whether all that came since is routine.
 - It tells the model what a window is about, with the subject's topics, makes the call by

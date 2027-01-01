@@ -15,6 +15,9 @@ use crate::process::Running;
 /// The variable naming the command under test.
 const BINARY: &str = "SUPERCOMPACTOR_BIN";
 
+/// The directory for temporary files, in the scratch directory.
+const TEMPORARY: &str = "tmp";
+
 /// The path that `SUPERCOMPACTOR_BIN` names, a relative one being taken from the workspace's
 /// root, or `None` when it's unset.
 fn binary() -> Option<PathBuf> {
@@ -38,6 +41,7 @@ impl Harness {
     fn new(binary: PathBuf) -> Self {
         let scratch = tempfile::tempdir().expect("creating a scratch directory");
         let root = std::fs::canonicalize(scratch.path()).expect("resolving the scratch path");
+        std::fs::create_dir(root.join(TEMPORARY)).expect("creating a directory in it");
 
         Self {
             binary,
@@ -87,6 +91,7 @@ impl Harness {
             .env_clear()
             .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .env("HOME", &self.root)
+            .env("TMPDIR", self.root.join(TEMPORARY))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Sam Writer")
             .env("GIT_AUTHOR_EMAIL", "sam@example.com")
