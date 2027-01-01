@@ -3,6 +3,10 @@
 //! rewind undid is left out, and a message that comes twice is read once.
 
 pub mod message;
+pub(crate) mod recent;
+pub mod routine;
+
+use std::collections::BTreeSet;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -15,6 +19,7 @@ use crate::history::files::Files;
 use crate::id::Id;
 use crate::index::again;
 use crate::index::message::MessageId;
+use crate::readable::Permit;
 use crate::turns::message::Printed;
 
 /// Which messages to read.
@@ -30,27 +35,20 @@ pub struct Request {
     /// Only messages from before this time, or from an unknown one.
     pub until: Option<DateTime<Utc>>,
 
-    /// When a person last cleared the session, if that was ever held. Nothing from before is
-    /// read, and a compaction's summary is left out, as it can retell that.
-    pub cleared: Option<DateTime<Utc>>,
-
     /// How many characters may be printed, newlines included.
     pub max_chars: Option<usize>,
 }
 
-impl Request {
-    /// Whether a message from this time is to be read.
-    fn takes(&self, time: Option<DateTime<Utc>>) -> bool {
-        let is_late_enough = self
-            .since
-            .max(self.cleared)
-            .is_none_or(|since| time.is_some_and(|time| time >= since));
-        let is_early_enough = self
-            .until
-            .is_none_or(|until| time.is_none_or(|time| time < until));
+/// Whether a message from this time is from `since` on, and from before `until`.
+fn is_within(
+    time: Option<DateTime<Utc>>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> bool {
+    let is_late_enough = since.is_none_or(|since| time.is_some_and(|time| time >= since));
+    let is_early_enough = until.is_none_or(|until| time.is_none_or(|time| time < until));
 
-        is_late_enough && is_early_enough
-    }
+    is_late_enough && is_early_enough
 }
 
 /// A printed message that has a time.
@@ -84,6 +82,11 @@ pub struct Turns {
     pub more: bool,
 }
 
+/// What's printed before the first text from a transcript.
+fn header(transcript: &Id) -> String {
+    format!("--- transcript {transcript} ---")
+}
+
 /// What's kept of what's read, up to the limit.
 #[derive(Default)]
 struct Window {
@@ -110,7 +113,7 @@ impl Window {
         let is_printed = !printed.texts.is_empty();
         let is_first = is_printed && self.transcript.as_ref() != Some(transcript);
 
-        let header = is_first.then(|| format!("--- transcript {transcript} ---"));
+        let header = is_first.then(|| header(transcript));
         let texts: Vec<String> = header.into_iter().chain(printed.texts).collect();
         let size = message::size(&texts);
 
@@ -162,6 +165,34 @@ fn written(unread: Unread<'_>) -> Option<DateTime<Utc>> {
         .find_map(|message| message.time)
 }
 
+/// Prints a session's messages, which it reads again from their transcripts.
+struct Printer<'a> {
+    files: Files<'a>,
+    agent_calls: BTreeSet<&'a str>,
+
+    /// Whether a person cleared the session, so that a compaction's summary is left out.
+    is_cleared: bool,
+}
+
+impl<'a> Printer<'a> {
+    fn new(history: &History<'a>, is_cleared: bool) -> Self {
+        Self {
+            files: Files::default(),
+            agent_calls: history.agent_calls(),
+            is_cleared,
+        }
+    }
+
+    /// The message as it's printed. It's an error if its line has become another message.
+    fn print(&mut self, unread: Unread<'a>) -> Result<Printed, Unreadable> {
+        self.files.read(unread.index, |file| {
+            again::message(file, unread.message.place, unread.id, |entry| {
+                Printed::of(entry, &self.agent_calls, self.is_cleared)
+            })
+        })
+    }
+}
+
 /// Why a session's turns can't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
@@ -174,13 +205,16 @@ pub enum ReadError {
 
 /// Reads the messages that are asked for. Each is filtered by its own time, since a session's
 /// transcripts aren't always in the order of their times.
-pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError> {
-    let is_bounded = request.after.is_some() || request.since.max(request.cleared).is_some();
-    let current = (!is_bounded).then(|| history.current());
-    let history = current.as_ref().unwrap_or(history);
+///
+/// If a person cleared the session, nothing from before that is read, and a compaction's summary
+/// is left out, as it can retell it.
+pub fn read(permit: Permit<'_>, request: &Request) -> Result<Turns, ReadError> {
+    let since = request.since.max(permit.cleared());
+    let is_bounded = request.after.is_some() || since.is_some();
+    let current = (!is_bounded).then(|| permit.history().current());
+    let history = current.as_ref().unwrap_or(permit.history());
 
-    let agent_calls = history.agent_calls();
-    let mut files = Files::default();
+    let mut printer = Printer::new(history, permit.cleared().is_some());
     let mut window = Window {
         max_chars: request.max_chars,
         ..Window::default()
@@ -190,15 +224,9 @@ pub fn read(history: &History<'_>, request: &Request) -> Result<Turns, ReadError
 
     for unread in unread
         .into_iter()
-        .filter(|unread| request.takes(written(*unread)))
+        .filter(|unread| is_within(written(*unread), since, request.until))
     {
-        let printed = files.read(unread.index, |file| {
-            again::entry(file, unread.message.place, |entry| {
-                let is_same = MessageId::of_entry(entry).as_ref() == Some(unread.id);
-
-                is_same.then(|| Printed::of(entry, &agent_calls, request.cleared.is_some()))
-            })
-        })?;
+        let printed = printer.print(unread)?;
 
         if !window.add(unread, printed) {
             break;
@@ -236,8 +264,13 @@ mod tests {
         time::parse_as_utc(&format!("2026-12-{day:02}T12:00:00Z")).unwrap()
     }
 
+    /// What's read of a session that was never held.
+    fn try_read(session: &Session, request: &Request) -> Result<Turns, ReadError> {
+        read(Permit::new(&session.history(), None), request)
+    }
+
     fn turns(session: &Session, request: &Request) -> Turns {
-        read(&session.history(), request).unwrap()
+        try_read(session, request).unwrap()
     }
 
     fn after(id: &str) -> Request {
@@ -290,7 +323,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            read(&session.history(), &after("m9")),
+            try_read(&session, &after("m9")),
             Err(ReadError::UnknownMessage(_))
         ));
     }
@@ -345,47 +378,34 @@ mod tests {
             &[prompt("m4", 1), summary, prompt("m5", 4)],
         ]);
 
-        let printed = |request: Request| {
-            let turns = turns(&session, &request);
+        let history = session.history();
+        let read = |cleared, request| {
+            let turns = read(Permit::new(&history, cleared), &request).unwrap();
 
             (stamped(&turns), turns.texts.concat())
         };
-        let cleared = |day, request| Request {
-            cleared: Some(noon(day)),
-            ..request
+        let from = |day| Request {
+            since: Some(noon(day)),
+            ..Request::default()
         };
 
         // The later of the two counts, and earlier transcripts do too.
-        for request in [
-            cleared(2, Request::default()),
-            cleared(2, after("m1")),
-            cleared(
-                2,
-                Request {
-                    since: Some(noon(1)),
-                    ..Request::default()
-                },
-            ),
-            cleared(
-                1,
-                Request {
-                    since: Some(noon(2)),
-                    ..Request::default()
-                },
-            ),
+        for (cleared, request) in [
+            (2, Request::default()),
+            (2, after("m1")),
+            (2, from(1)),
+            (1, from(2)),
         ] {
-            let (stamps, texts) = printed(request);
+            let (stamps, texts) = read(Some(noon(cleared)), request);
 
             assert_eq!(stamps, ["t1 m2", "t2 m3", "t2 m5"]);
             assert!(texts.contains("compacted: [left out,"), "{texts}");
             assert!(!texts.contains("This is m3"), "{texts}");
         }
 
-        assert!(
-            printed(Request::default())
-                .1
-                .contains("compacted: This is m3.")
-        );
+        let (_, whole) = read(None, Request::default());
+
+        assert!(whole.contains("compacted: This is m3."));
     }
 
     #[test]
@@ -509,7 +529,7 @@ mod tests {
             testing::write(session.indexes[0].path().unwrap(), &(other + "\n"));
 
             assert!(matches!(
-                read(&session.history(), &Request::default()),
+                try_read(&session, &Request::default()),
                 Err(ReadError::Unreadable(_))
             ));
         }
@@ -522,7 +542,7 @@ mod tests {
         testing::write(path, "{}\n");
 
         assert!(matches!(
-            read(&session.history(), &Request::default()),
+            try_read(&session, &Request::default()),
             Err(ReadError::Unreadable(error)) if error.path == path
         ));
     }

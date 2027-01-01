@@ -63,11 +63,37 @@ impl<'a> Logs<'a> {
     }
 }
 
+/// That a session may be read, as it's in this history. Only [`readable`] gives one, so that
+/// nothing is read of a session that wasn't judged, or that changed since.
+#[derive(Clone, Copy, Debug)]
+pub struct Permit<'a> {
+    history: &'a History<'a>,
+    cleared: Option<DateTime<Utc>>,
+}
+
+impl<'a> Permit<'a> {
+    /// The history that was judged.
+    pub fn history(self) -> &'a History<'a> {
+        self.history
+    }
+
+    /// When a person last cleared the session, if it was ever held. Nothing from before may be
+    /// read.
+    pub fn cleared(self) -> Option<DateTime<Utc>> {
+        self.cleared
+    }
+
+    #[cfg(test)]
+    pub fn new(history: &'a History<'a>, cleared: Option<DateTime<Utc>>) -> Self {
+        Self { history, cleared }
+    }
+}
+
 /// What may be read of a session.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Readable {
-    /// What came from this time on, when a person last cleared it, or all of it without one.
-    From(Option<DateTime<Utc>>),
+#[derive(Clone, Copy, Debug)]
+pub enum Readable<'a> {
+    /// All that came since a person last cleared it, if that was ever needed.
+    Free(Permit<'a>),
 
     /// Nothing, as it's held. The time is that of its first stop, if it's known.
     Nothing(Option<DateTime<Utc>>),
@@ -80,12 +106,12 @@ pub struct Untold(String);
 
 /// What may be read of a session, by the logs of a store, or without one, by its transcripts
 /// alone. A stop in those counts also if nothing has recorded it.
-pub fn readable(
+pub fn readable<'a>(
     logs: Option<&Logs<'_>>,
     setting: &Setting,
     session: &Id,
-    history: &History<'_>,
-) -> Result<Readable, Untold> {
+    history: &'a History<'a>,
+) -> Result<Readable<'a>, Untold> {
     let nothing_known = Log::default();
     let name = scan::name(session);
 
@@ -100,7 +126,7 @@ pub fn readable(
 
     let mut stopped = None;
     let mut is_held = false;
-    let mut from = None;
+    let mut cleared = None;
 
     let logs = match logs {
         Some(logs) if !logs.judging.is_empty() => logs.judging.as_slice(),
@@ -121,14 +147,14 @@ pub fn readable(
                 is_held = true;
                 stopped = stopped.into_iter().chain(marks.first_stop(&name)).min();
             }
-            Verdict::Free { from: cleared } => from = from.max(cleared),
+            Verdict::Free { from } => cleared = cleared.max(from),
         }
     }
 
     Ok(if is_held {
         Readable::Nothing(stopped)
     } else {
-        Readable::From(from)
+        Readable::Free(Permit { history, cleared })
     })
 }
 
@@ -150,6 +176,9 @@ mod tests {
         LazyLock::new(|| ["alpha", "beta", "gamma"].map(|name| Subject::parse(name).unwrap()));
 
     type Store = BTreeMap<&'static Subject, Log>;
+
+    /// From when on a session may be read, or if it's held, when it was first stopped.
+    type Read = Result<Option<DateTime<Utc>>, Option<DateTime<Utc>>>;
 
     /// A store with these logs, of `alpha`, `beta` and `gamma`. Each is its lines, or `None` if it
     /// can't be read.
@@ -220,24 +249,27 @@ mod tests {
         store: Option<&Store>,
         setting: &Setting,
         session: &Session,
-    ) -> Result<Readable, Untold> {
+    ) -> Result<Read, Untold> {
         let id = Id::parse("local_1").unwrap();
         let subject = subject.map(|name| Subject::parse(name).unwrap());
         let logs = store.map(|store| Logs::of(&id, store, subject.as_ref()));
 
-        readable(logs.as_ref(), setting, &id, &session.history())
+        match readable(logs.as_ref(), setting, &id, &session.history())? {
+            Readable::Free(permit) => Ok(Ok(permit.cleared())),
+            Readable::Nothing(stopped) => Ok(Err(stopped)),
+        }
     }
 
     /// The same for the subject `alpha`.
-    fn read(store: Option<&Store>, setting: &Setting, session: &Session) -> Readable {
+    fn read(store: Option<&Store>, setting: &Setting, session: &Session) -> Read {
         read_as(Some("alpha"), store, setting, session).unwrap()
     }
 
     #[test]
     fn readable_is_nothing_after_any_stop_without_a_store_if_holding_is_on() {
         let (stopped, other) = (stopped_on(&[2]), stopped_on(&[]));
-        let nothing = Readable::Nothing(Some(day(2)));
-        let all = Readable::From(None);
+        let nothing = Err(Some(day(2)));
+        let all = Ok(None);
 
         // Also if it's on only since after the stop, or if there's no telling.
         for setting in [Ok(Some(day(1))), Ok(Some(day(9))), Err(NoHome.into())] {
@@ -254,27 +286,21 @@ mod tests {
         let held = store(&[Some(&[switch_on(1), mark(2, "contaminated")])]);
         let cleared = store(&[Some(&cleared_on(3))]);
 
-        assert_eq!(
-            read(Some(&held), &Ok(None), &session),
-            Readable::Nothing(Some(day(2)))
-        );
-        assert_eq!(
-            read(Some(&cleared), &Ok(None), &session),
-            Readable::From(Some(day(3)))
-        );
+        assert_eq!(read(Some(&held), &Ok(None), &session), Err(Some(day(2))));
+        assert_eq!(read(Some(&cleared), &Ok(None), &session), Ok(Some(day(3))));
 
         // A new stop, which nothing has recorded.
         assert_eq!(
             read(Some(&cleared), &Ok(None), &stopped_on(&[2, 4])),
-            Readable::Nothing(Some(day(4)))
+            Err(Some(day(4)))
         );
 
         // A store that has nothing of it, with a switch-on here after the stop, and before it.
         for store in [store(&[Some(&[])]), store(&[])] {
             let read = |day_on| read(Some(&store), &Ok(Some(day(day_on))), &session);
 
-            assert_eq!(read(9), Readable::From(None));
-            assert_eq!(read(1), Readable::Nothing(Some(day(2))));
+            assert_eq!(read(9), Ok(None));
+            assert_eq!(read(1), Err(Some(day(2))));
         }
 
         // If the setting can't be read, a stop could be from after it.
@@ -282,7 +308,7 @@ mod tests {
 
         assert_eq!(
             read(Some(&empty), &Err(NoHome.into()), &session),
-            Readable::Nothing(Some(day(2)))
+            Err(Some(day(2)))
         );
     }
 
@@ -304,7 +330,7 @@ mod tests {
             ] {
                 assert_eq!(
                     read_as(subject, Some(&store), &Ok(None), &stopped_on(&[2])).unwrap(),
-                    Readable::Nothing(Some(day(2)))
+                    Err(Some(day(2)))
                 );
             }
         }
@@ -323,7 +349,7 @@ mod tests {
         ] {
             assert_eq!(
                 read_as(None, Some(&store), &setting, &stopped_on(&[2, 4])).unwrap(),
-                Readable::Nothing(Some(day(4)))
+                Err(Some(day(4)))
             );
         }
     }
@@ -336,7 +362,7 @@ mod tests {
 
             assert_eq!(
                 read(Some(&store), &Ok(None), &stopped_on(&[2])),
-                Readable::From(Some(day(5)))
+                Ok(Some(day(5)))
             );
         }
     }
@@ -348,11 +374,11 @@ mod tests {
             |subject| read_as(subject, Some(&store), &Ok(None), &stopped_on(&[2, 4])).unwrap();
 
         for subject in [None, Some("alpha"), Some("gamma")] {
-            assert_eq!(read(subject), Readable::Nothing(Some(day(4))));
+            assert_eq!(read(subject), Err(Some(day(4))));
         }
 
         // For this one, it was never switched on.
-        assert_eq!(read(Some("beta")), Readable::From(None));
+        assert_eq!(read(Some("beta")), Ok(None));
     }
 
     #[test]
