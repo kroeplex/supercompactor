@@ -448,7 +448,7 @@ fn legible_mark(object: &Object<'_>) -> Option<LegibleMark> {
                 .into_iter()
                 .map(legible_evidence)
                 .collect(),
-            by: None,
+            by: legible(object, "by", line),
         },
     })
 }
