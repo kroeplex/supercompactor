@@ -109,10 +109,7 @@ fn stops_starts_a_turn_only_at_a_prompt() {
             session::prompt("p3", "12:05", "A skill's text"),
             &serde_json::json!({"isMeta": true}),
         ),
-        record::with(
-            session::prompt("p4", "12:06", "To a subagent"),
-            &serde_json::json!({"isSidechain": true}),
-        ),
+        session::of_subagent(session::prompt("p4", "12:06", "To a subagent")),
         session::prompt("p5", "12:07", reminder),
         session::stopped("r1", "12:08"),
         record::with(
@@ -120,10 +117,7 @@ fn stops_starts_a_turn_only_at_a_prompt() {
             &serde_json::json!({"turnOrigin": "scheduled"}),
         ),
         session::prompt("p7", "12:10", "Seven"),
-        record::with(
-            session::reply("a2", "12:11", "A subagent's"),
-            &serde_json::json!({"isSidechain": true}),
-        ),
+        session::of_subagent(session::reply("a2", "12:11", "A subagent's")),
     ];
 
     assert_eq!(
@@ -134,6 +128,35 @@ fn stops_starts_a_turn_only_at_a_prompt() {
             (serde_json::json!([]), false)
         ]
     );
+}
+
+/// A prompt starts a turn whoever it's from, and whatever it's made of.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn stops_starts_a_turn_at_any_prompt() {
+    let from = |id: &str, kind: &str| {
+        let origin = serde_json::json!({"origin": {"kind": kind}});
+
+        record::with(session::prompt(id, "12:01", "Go on"), &origin)
+    };
+    let blocks = serde_json::json!([
+        {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        {"type": "text", "text": "What's this?"},
+    ]);
+    let with_picture = session::entry(
+        "user",
+        "p4",
+        "12:03",
+        &serde_json::json!({"message": {"role": "user", "content": blocks}}),
+    );
+    let entries = [
+        session::prompt("p1", "12:00", "One"),
+        from("p2", "peer"),
+        from("p3", "task-notification"),
+        with_picture,
+    ];
+
+    assert_eq!(split(&entries).len(), 4);
 }
 
 /// What comes before the first prompt is a turn only if the model replied in it.
@@ -158,6 +181,63 @@ fn stops_counts_a_reply_without_a_prompt() {
         ]
     );
     assert_eq!(split(&[]), []);
+}
+
+/// No stop is lost for where in its transcript it is: before any prompt, or in a subagent's part.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn stops_lists_a_stop_anywhere() {
+    let entries = [
+        session::rerun("r1", "12:00"),
+        session::prompt("p1", "12:01", "One"),
+        session::of_subagent(session::stopped("r2", "12:02")),
+    ];
+
+    assert_eq!(
+        split(&entries),
+        [
+            (serde_json::json!(["r1"]), true),
+            (serde_json::json!(["r2"]), true)
+        ]
+    );
+}
+
+/// A session goes on in a new transcript, and what was stopped before still counts.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn stops_goes_through_every_transcript() {
+    Harness::test(|harness| {
+        let entries = [
+            session::prompt("p1", "12:00", "One"),
+            session::stopped("r1", "12:01"),
+        ];
+        let mut session = Session::new(harness, "local_1", &entries);
+        session.write_subagent("workflows/w1/agent-1", &[session::stopped("r2", "12:02")]);
+        session.start_transcript("second", &[session::prompt("p2", "12:04", "Two")]);
+
+        assert_eq!(
+            stops(harness, &[]),
+            serde_json::json!({
+                "turns": [turn(&["r1"], true, true), turn(&[], false, false)],
+                "delegated": [{
+                    "message": "r2",
+                    "time": session::at("12:02"),
+                    "transcript": "agent-1",
+                }],
+            })
+        );
+    });
+}
+
+/// Unless it's told how many, it gives the last 100 turns.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn stops_lists_a_hundred_turns() {
+    let entries: Vec<serde_json::Value> = (0..101)
+        .map(|i| session::prompt(&format!("p{i}"), "12:00", "Again"))
+        .collect();
+
+    assert_eq!(split(&entries).len(), 100);
 }
 
 /// A stop counts as a reply even if only the note that it was run again is left of it.

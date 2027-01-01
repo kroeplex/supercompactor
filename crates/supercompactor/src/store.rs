@@ -268,7 +268,7 @@ mod tests {
             .into_values()
             .map(|log| {
                 let (lines, unreadable) = log.legible();
-                let texts: Vec<Vec<u8>> = lines.into_iter().map(|line| line.text).collect();
+                let texts: Vec<&[u8]> = lines.iter().map(|line| &line.text[..]).collect();
                 let error = unreadable.map_or(String::new(), |error| format!("!{error}"));
 
                 format!("{}{error}", String::from_utf8(texts.concat()).unwrap())

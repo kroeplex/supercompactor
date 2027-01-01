@@ -3,6 +3,11 @@
 //!
 //! What `turns` prints goes into a model's prompt, so it's compared as it stands.
 
+use std::fs::File;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -13,6 +18,9 @@ use supercompactor_conformance::secrets;
 use supercompactor_conformance::session;
 use supercompactor_conformance::session::Session;
 use supercompactor_conformance::store::Store;
+
+/// A time after any clear that a test makes.
+const LATER: &str = "2100-01-01T00:00:00Z";
 
 /// The lines that `turns` prints of `local_1`, with `extra` arguments.
 #[track_caller]
@@ -61,7 +69,7 @@ fn transcripts(harness: &Harness, extra: &[&str]) -> Vec<String> {
         .text()
         .lines()
         .map(|line| {
-            let path = std::path::Path::new(line);
+            let path = Path::new(line);
 
             assert!(path.is_file(), "{line}");
 
@@ -71,6 +79,22 @@ fn transcripts(harness: &Harness, extra: &[&str]) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+/// Checks that each of these commands of `claude-code` fails on `local_1`, and prints nothing.
+#[track_caller]
+fn assert_fail(harness: &Harness, commands: &[&[&str]]) {
+    for command in commands {
+        let finished = harness.run(&[&["claude-code"], *command].concat());
+
+        assert_eq!(finished.code, 1, "{command:?}: {}", finished.stderr);
+        assert_eq!(finished.text(), "", "{command:?}");
+    }
+}
+
+/// Makes a link at `path` to what isn't there, as on a disk that's gone for now.
+fn link_to_nothing(harness: &Harness, path: &Path) {
+    std::os::unix::fs::symlink(harness.path("unmounted"), path).expect("making a link");
 }
 
 /// The current transcript, or every one that's left, oldest first.
@@ -95,10 +119,10 @@ fn transcript_prefers_the_latest_copy() {
     Harness::test(|harness| {
         Session::with_transcript(harness, "local_1", "t1", &[]);
         let copy = harness.write(".claude/projects/another/t1.jsonl", "");
-        let set_age = |path: &std::path::Path, seconds: u64| {
+        let set_age = |path: &Path, seconds: u64| {
             let time = SystemTime::now() - Duration::from_secs(seconds);
 
-            std::fs::File::options()
+            File::options()
                 .write(true)
                 .open(path)
                 .and_then(|file| file.set_modified(time))
@@ -107,7 +131,7 @@ fn transcript_prefers_the_latest_copy() {
         let print = || {
             let finished = harness.succeed(&["claude-code", "transcript", "local_1"]);
 
-            std::path::PathBuf::from(finished.text().trim_end())
+            PathBuf::from(finished.text().trim_end())
         };
 
         set_age(&copy, 60);
@@ -120,13 +144,13 @@ fn transcript_prefers_the_latest_copy() {
     });
 }
 
-/// A transcript that was deleted is left out. One that could be in a directory that isn't
-/// there just now, or is a link to a file that isn't, may not be deleted, so what needs every
-/// transcript fails. What needs only the current one goes on.
+/// A transcript that was deleted is left out. One that could be in a directory that can't be
+/// read, or is a link to a file that isn't there just now, may not be deleted. So what needs
+/// every transcript fails.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn transcript_fails_when_it_may_be_elsewhere() {
-    for link in ["another", "-home-sam-service/t1.jsonl"] {
+    for case in ["a gone directory", "a closed directory", "a gone file"] {
         Harness::test(|harness| {
             let mut session = Session::with_transcript(harness, "local_1", "t1", &[]);
             session.start_transcript("t2", &[session::prompt("p1", "12:00", "Hi")]);
@@ -135,24 +159,70 @@ fn transcript_fails_when_it_may_be_elsewhere() {
             assert_eq!(transcripts(harness, &["--all"]), ["t2"]);
             assert_eq!(turns(harness, &["--after", "p1"]), ["next: --after p1"]);
 
-            std::os::unix::fs::symlink(
-                harness.path("unmounted"),
-                harness.path(&format!(".claude/projects/{link}")),
-            )
-            .expect("making a link");
+            let another = harness.path(".claude/projects/another");
+            let set_mode = |mode| {
+                std::fs::set_permissions(&another, Permissions::from_mode(mode))
+                    .expect("setting who can read a directory");
+            };
 
-            for command in [
-                &["transcript", "local_1", "--all"][..],
-                &["turns", "local_1", "--after", "p1"],
-                &["stops", "local_1"],
-            ] {
-                let finished = harness.run(&[&["claude-code"], command].concat());
-
-                assert_eq!(finished.code, 1, "{command:?}: {}", finished.stderr);
-                assert_eq!(finished.text(), "", "{command:?}");
+            match case {
+                "a gone directory" => link_to_nothing(harness, &another),
+                "a closed directory" => {
+                    std::fs::create_dir(&another).expect("making a directory");
+                    set_mode(0);
+                }
+                _ => link_to_nothing(harness, &harness.transcript_path("t1")),
             }
 
-            assert_eq!(transcripts(harness, &[]), ["t2"]);
+            // Root can read every directory.
+            if case != "a closed directory" || std::fs::read_dir(&another).is_err() {
+                assert_fail(
+                    harness,
+                    &[
+                        &["transcript", "local_1", "--all"],
+                        &["turns", "local_1", "--after", "p1"],
+                        &["stops", "local_1"],
+                    ],
+                );
+            }
+
+            match case {
+                "a closed directory" => set_mode(0o755),
+
+                // The current one is known to be there, and is enough.
+                "a gone file" => assert_eq!(transcripts(harness, &[]), ["t2"]),
+                _ => {}
+            }
+        });
+    }
+}
+
+/// A subagent may have been stopped, so what can't read one's transcript can't tell.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_fails_on_a_subagent_it_cant_read() {
+    let commands: [&[&str]; 2] = [&["turns", "local_1"], &["stops", "local_1"]];
+
+    for gone in [
+        "subagents",
+        "subagents/workflows",
+        "subagents/agent-1.jsonl",
+    ] {
+        Harness::test(|harness| {
+            harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+            let start = [session::prompt("p1", "12:00", "Hi")];
+            let mut session = Session::with_transcript(harness, "local_1", "t1", &start);
+            let path = session.path().with_extension("").join(gone);
+            session.start_transcript("t2", &start);
+
+            assert_eq!(turns(harness, &[]).len(), 3);
+
+            std::fs::create_dir_all(path.parent().expect("it's in a directory"))
+                .expect("making a directory");
+            link_to_nothing(harness, &path);
+
+            assert_fail(harness, &commands);
         });
     }
 }
@@ -163,32 +233,26 @@ fn transcript_fails_when_it_may_be_elsewhere() {
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn transcript_goes_by_the_latest_record() {
     Harness::test(|harness| {
-        for name in ["t1", "t2"] {
-            harness.write_transcript(name, &[]);
-        }
-
-        harness.write_session(
-            "Claude",
-            "one",
-            &serde_json::json!({
+        let write = |profile: &str, transcript: &str, time: u64| {
+            let record = serde_json::json!({
                 "sessionId": "local_1",
-                "cliSessionId": "t1",
-                "lastActivityAt": 1_000,
-            }),
-        );
+                "cliSessionId": transcript,
+                "lastActivityAt": time,
+                "title": "A field that isn't read",
+            });
+            harness.write_transcript(transcript, &[]);
+            harness.write_session(profile, "account", &record);
+        };
+
+        write("Claude-Home", "t1", 2_000);
 
         assert_eq!(transcripts(harness, &[]), ["t1"]);
 
-        harness.write_session(
-            "Claude-Work",
-            "two",
-            &serde_json::json!({
-                "sessionId": "local_1",
-                "cliSessionId": "t2",
-                "lastActivityAt": 2_000,
-                "title": "A field that isn't read",
-            }),
-        );
+        write("Claude", "t2", 3_000);
+
+        assert_eq!(transcripts(harness, &[]), ["t2"]);
+
+        write("Claude-Work", "t3", 1_000);
 
         assert_eq!(transcripts(harness, &[]), ["t2"]);
     });
@@ -336,7 +400,9 @@ fn turns_says_who_a_prompt_is_from() {
             "user",
         ),
         (
-            from(serde_json::json!({"origin": {"kind": "peer", "name": "Scout"}})),
+            from(serde_json::json!({
+                "origin": {"kind": "peer", "name": "Scout", "from": "local_7"},
+            })),
             "peer Scout",
         ),
         (
@@ -405,14 +471,8 @@ fn turns_leaves_out_what_nobody_said() {
             session::prompt("p3", "12:02", "A skill's text"),
             &serde_json::json!({"isMeta": true}),
         ),
-        record::with(
-            session::prompt("p4", "12:03", "For a subagent"),
-            &serde_json::json!({"isSidechain": true}),
-        ),
-        record::with(
-            session::reply("a1", "12:04", "From a subagent"),
-            &serde_json::json!({"isSidechain": true}),
-        ),
+        session::of_subagent(session::prompt("p4", "12:03", "For a subagent")),
+        session::of_subagent(session::reply("a1", "12:04", "From a subagent")),
         session::entry(
             "attachment",
             "n1",
@@ -433,12 +493,63 @@ fn turns_leaves_out_what_nobody_said() {
         ),
         serde_json::json!({"type": "summary", "summary": "x"}),
         serde_json::json!(["not", "an", "object"]),
+        session::tool_result(
+            "u1",
+            "12:08",
+            "c1",
+            &serde_json::json!(format!("All green{reminder}")),
+        ),
     ];
 
     assert_eq!(
         describe(&entries),
-        ["[2026-12-01T12:01:00.000Z] user: Ship it"]
+        [
+            "[2026-12-01T12:01:00.000Z] user: Ship it",
+            "[2026-12-01T12:08:00.000Z]   ← All green",
+        ]
     );
+}
+
+/// A prompt with a picture is a list of blocks, as is one that arrives while a turn is running.
+/// Its words are printed.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_prints_the_words_of_a_prompt_with_a_picture() {
+    let blocks = serde_json::json!([
+        {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        {"type": "text", "text": "What's this?"},
+    ]);
+    let message = serde_json::json!({"message": {"role": "user", "content": blocks}});
+    let entries = [
+        session::entry("user", "p1", "12:00", &message),
+        session::queued("q1", "12:01", "", &serde_json::json!({ "prompt": blocks })),
+    ];
+    let printed = describe(&entries);
+
+    assert_eq!(printed.len(), 2, "{printed:?}");
+    assert!(
+        printed.iter().all(|line| line.ends_with("What's this?")),
+        "{printed:?}"
+    );
+}
+
+/// The cursor is past what was read, also if that printed nothing.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_goes_on_past_what_it_doesnt_print() {
+    Harness::test(|harness| {
+        let entries = [
+            session::prompt("p1", "12:00", "Hi"),
+            session::of_subagent(session::reply("a1", "12:01", "From a subagent")),
+        ];
+        Session::with_transcript(harness, "local_1", "t1", &entries);
+
+        assert_eq!(
+            turns(harness, &[]).last().map(String::as_str),
+            Some("next: --after a1")
+        );
+        assert_eq!(turns(harness, &["--after", "p1"]), ["next: --after a1"]);
+    });
 }
 
 /// What a tool was given is printed as Python's `json.dumps` writes it, in its own order.
@@ -458,11 +569,8 @@ fn turns_prints_a_tools_input_as_python_does() {
     .replace('\n', " ");
 
     Harness::test(|harness| {
-        Session::with_transcript(harness, "local_1", "t1", &[]);
-        harness.write(
-            ".claude/projects/-home-sam-service/t1.jsonl",
-            format!("{call}\n"),
-        );
+        let session = Session::with_transcript(harness, "local_1", "t1", &[]);
+        std::fs::write(session.path(), format!("{call}\n")).expect("writing a transcript");
 
         assert_eq!(
             turns(harness, &[])[1],
@@ -551,18 +659,19 @@ fn turns_cuts_a_result_by_its_earlier_call() {
 fn turns_blanks_keys() {
     let (kind, key) = secrets::samples().swap_remove(0);
     let blanked = format!("[redacted {kind}]");
-    let padding = "x".repeat(3_990);
+
+    // A text with 20 characters of the key before the cut at `limit`.
+    let across = |limit: usize| format!("{} {key} and on", "x".repeat(limit - 21));
+
+    let input = |command: String| serde_json::json!({ "command": command });
+    let cut_input = across(300 - r#"{"command": ""#.len());
     let entries = [
         session::prompt("p1", "12:00", &format!("Use {key}")),
-        session::reply("a1", "12:01", &format!("{padding} {key} and on")),
-        session::tool_call(
-            "a2",
-            "12:02",
-            "c1",
-            "Bash",
-            &serde_json::json!({"command": key}),
-        ),
+        session::reply("a1", "12:01", &across(4_000)),
+        session::tool_call("a2", "12:02", "c1", "Bash", &input(key.clone())),
         session::tool_result("u2", "12:03", "c1", &serde_json::json!(key)),
+        session::tool_call("a3", "12:04", "c2", "Bash", &input(cut_input)),
+        session::tool_result("u3", "12:05", "c2", &serde_json::json!(across(300))),
     ];
     let printed = describe(&entries).join("\n");
 
@@ -575,7 +684,7 @@ fn turns_blanks_keys() {
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn turns_replaces_half_a_character() {
     Harness::test(|harness| {
-        Session::with_transcript(harness, "local_1", "t1", &[]);
+        let session = Session::with_transcript(harness, "local_1", "t1", &[]);
         let text = record::lines(&[
             session::prompt("p1", "12:00", "HIGH and LOW, whole 😀"),
             session::tool_call(
@@ -586,10 +695,8 @@ fn turns_replaces_half_a_character() {
                 &serde_json::json!({"command": "HIGH"}),
             ),
         ]);
-        harness.write(
-            ".claude/projects/-home-sam-service/t1.jsonl",
-            text.replace("HIGH", "\\ud83d").replace("LOW", "\\uDE00"),
-        );
+        let text = text.replace("HIGH", "\\ud83d").replace("LOW", "\\uDE00");
+        std::fs::write(session.path(), text).expect("writing a transcript");
         let printed = turns(harness, &[]);
 
         assert!(printed[1].ends_with("user: \u{fffd} and \u{fffd}, whole 😀"));
@@ -602,12 +709,12 @@ fn turns_replaces_half_a_character() {
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn turns_replaces_a_byte_that_isnt_text() {
     Harness::test(|harness| {
-        Session::with_transcript(harness, "local_1", "t1", &[]);
+        let session = Session::with_transcript(harness, "local_1", "t1", &[]);
         let line = record::lines(&[session::prompt("p1", "12:00", "A caf?, please")])
             .bytes()
             .map(|byte| if byte == b'?' { 0xe9 } else { byte })
             .collect::<Vec<_>>();
-        harness.write(".claude/projects/-home-sam-service/t1.jsonl", line);
+        std::fs::write(session.path(), line).expect("writing a transcript");
         let printed = turns(harness, &[]);
 
         assert!(
@@ -617,8 +724,8 @@ fn turns_replaces_a_byte_that_isnt_text() {
     });
 }
 
-/// A line that can't be parsed, or the last one while it's still being written, is left for
-/// a later read: the cursor stays before it.
+/// The last line, while it's still being written, is left for a later read: the cursor stays
+/// before it.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn turns_waits_for_the_end_of_a_line() {
@@ -725,6 +832,9 @@ fn turns_leaves_out_what_a_rewind_undid() {
             "next: --after p3",
         ];
 
+        // Whoever read up to there has to start over.
+        assert_fail(harness, &[&["turns", "local_1", "--after", "a2"]]);
+
         assert_eq!(turns(harness, &["--after", "a1"]), instead);
         assert_eq!(
             turns(harness, &["--from", "2026-12-01T00:00:00Z"]),
@@ -735,6 +845,34 @@ fn turns_leaves_out_what_a_rewind_undid() {
                 instead[0],
                 instead[1],
                 instead[2],
+            ]
+        );
+    });
+}
+
+/// A session can go back to before it went on in another transcript, which copied nothing. What
+/// that one holds was said, and what the first one held after the rewind's point was undone.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_leaves_out_what_a_rewind_undid_in_an_older_transcript() {
+    Harness::test(|harness| {
+        let kept = session::prompt("p1", "12:00", "One");
+        let undone = session::prompt("p2", "12:01", "Undone");
+        let mut session =
+            Session::with_transcript(harness, "local_1", "t1", &[kept.clone(), undone]);
+        session.start_transcript("t2", &[session::prompt("p3", "12:02", "Two")]);
+        session.start_transcript("t3", &[kept, session::prompt("p4", "12:03", "Three")]);
+
+        assert_eq!(
+            turns(harness, &["--from", "2026-12-01T00:00:00Z"]),
+            [
+                "--- transcript t1 ---",
+                "[2026-12-01T12:00:00.000Z] user: One",
+                "--- transcript t2 ---",
+                "[2026-12-01T12:02:00.000Z] user: Two",
+                "--- transcript t3 ---",
+                "[2026-12-01T12:03:00.000Z] user: Three",
+                "next: --after p4",
             ]
         );
     });
@@ -782,19 +920,20 @@ fn turns_keeps_a_time_range() {
             "local_1",
             "t1",
             &[
-                session::prompt("p1", "12:10", "Late"),
-                session::prompt("p2", "12:30", "Later"),
+                session::prompt("p8", "12:05", "Too early"),
+                session::prompt("p2", "12:30", "Too late"),
+                session::prompt("p1", "12:10", "Start"),
             ],
         );
-        let no_offset = serde_json::json!({"timestamp": "2026-12-01T12:15:00"});
-        let no_time = serde_json::json!({"timestamp": null});
+        let no_offset = Some("2026-12-01T12:15:00");
         session.start_transcript(
             "t2",
             &[
+                session::written_at(session::prompt("p0", "12:00", "No telling"), None),
                 session::prompt("p3", "12:00", "Early"),
-                record::with(session::prompt("p4", "12:15", "Early too"), &no_time),
-                record::with(session::prompt("p5", "12:15", "No offset"), &no_offset),
-                record::with(session::prompt("p6", "12:00", "No time"), &no_time),
+                session::written_at(session::prompt("p4", "12:15", "Early too"), None),
+                session::written_at(session::prompt("p5", "12:15", "No offset"), no_offset),
+                session::written_at(session::prompt("p6", "12:00", "No time"), None),
                 session::prompt("p7", "12:20", "End"),
             ],
         );
@@ -809,11 +948,23 @@ fn turns_keeps_a_time_range() {
             turns(harness, &arguments),
             [
                 "--- transcript t1 ---",
-                "[2026-12-01T12:10:00.000Z] user: Late",
+                "[2026-12-01T12:10:00.000Z] user: Start",
                 "--- transcript t2 ---",
                 "[2026-12-01T12:15:00] user: No offset",
                 "user: No time",
                 "next: --after p6",
+            ]
+        );
+
+        // Without a start, it's only the current transcript.
+        assert_eq!(
+            turns(harness, &["--until", "2026-12-01T12:10:00Z"]),
+            [
+                "--- transcript t2 ---",
+                "user: No telling",
+                "[2026-12-01T12:00:00.000Z] user: Early",
+                "user: Early too",
+                "next: --after p4",
             ]
         );
 
@@ -829,14 +980,12 @@ fn turns_keeps_a_time_range() {
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn turns_keeps_a_message_from_an_unknown_time_only_without_a_start() {
     Harness::test(|harness| {
-        let no_time = serde_json::json!({"timestamp": null});
-
         Session::with_transcript(
             harness,
             "local_1",
             "t1",
             &[
-                record::with(session::prompt("p1", "12:00", "No time"), &no_time),
+                session::written_at(session::prompt("p1", "12:00", "No time"), None),
                 session::prompt("p2", "12:10", "Go."),
             ],
         );
@@ -897,8 +1046,35 @@ fn turns_stops_at_a_limit() {
     });
 }
 
-/// While a mark holds the session, nothing of it is printed but when it was stopped. After a
-/// clear, what came before it still isn't.
+/// A subagent's reply ends no turn, so a limit doesn't cut there.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_takes_no_subagents_reply_for_a_turns_end() {
+    Harness::test(|harness| {
+        let entries = [
+            session::prompt("p1", "12:00", "One"),
+            session::of_subagent(session::reply("s1", "12:01", "Found it")),
+            session::tool_call("a1", "12:02", "c1", "Read", &serde_json::json!({})),
+            session::reply("a2", "12:03", &"Two".repeat(100)),
+        ];
+        Session::with_transcript(harness, "local_1", "t1", &entries);
+        let all = turns(harness, &[]);
+
+        assert_eq!(
+            turns(harness, &["--max-chars", "200"]),
+            [
+                &all[0],
+                &all[1],
+                &all[2],
+                "[--max-chars reached; more to read]",
+                "next: --after a1"
+            ]
+        );
+    });
+}
+
+/// While a mark holds the session, nothing of it is printed but when it was first stopped. After
+/// a clear, what came before it still isn't.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn turns_prints_nothing_of_a_held_session() {
@@ -906,6 +1082,7 @@ fn turns_prints_nothing_of_a_held_session() {
         let entries = [
             session::prompt("p1", "12:00", "Secret plans"),
             session::stopped("r1", "12:01"),
+            session::stopped("r2", "12:02"),
         ];
         let session = Session::with_transcript(harness, "local_1", "t1", &entries);
         let store = Store::new(harness);
@@ -915,7 +1092,7 @@ fn turns_prints_nothing_of_a_held_session() {
 
             assert_ne!(
                 printed.contains("Secret"),
-                printed.contains("2026-12-01T12:01")
+                printed.contains("2026-12-01T12:01") && !printed.contains("2026-12-01T12:02")
             );
 
             !printed.contains("Secret")
@@ -932,35 +1109,13 @@ fn turns_prints_nothing_of_a_held_session() {
 
         // Without the store, there's no telling whether a person held it.
         assert!(is_held(&[]));
-        assert!(!turns(harness, &of_subject).join("\n").contains("flagged"));
+        assert!(turns(harness, &of_subject).join("\n").contains("Secret"));
 
         harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
-        store.succeed(
-            &["contamination", "scan"],
-            &["--subject", "alpha", "--session", session.id()],
-        );
-        store.succeed(
-            &["contamination", "clear"],
-            &[
-                "--subject",
-                "alpha",
-                "--session",
-                session.id(),
-                "--by",
-                "Sam",
-            ],
-        );
-        let after = serde_json::json!({"timestamp": "2100-01-01T00:00:00Z"});
-        session.write(
-            &[
-                &entries[..],
-                &[record::with(
-                    session::prompt("p2", "12:02", "Go on"),
-                    &after,
-                )],
-            ]
-            .concat(),
-        );
+        store.scan(session.id(), &[]).assert_code(0);
+        store.decide("clear", &[]).assert_code(0);
+        let next = session::written_at(session::prompt("p2", "12:03", "Go on"), Some(LATER));
+        session.write(&[&entries[..], &[next]].concat());
 
         assert_eq!(
             turns(harness, &of_subject),
@@ -974,6 +1129,159 @@ fn turns_prints_nothing_of_a_held_session() {
     });
 }
 
+/// It counts as held whatever holds it: any stop in its transcripts or the store, whoever
+/// decided it, and what can't be read.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_prints_nothing_whatever_holds_the_session() {
+    let secret = || session::prompt("p1", "12:00", "Secret plans");
+    let stop = || session::stopped("r1", "12:01");
+    let mark = |fields: serde_json::Value| record::lines(&[marks::mark("12:01", &fields)]);
+    let switch_on = || marks::switch_on("2026-12-01T00:00:00Z");
+
+    for case in [
+        "a stop before a handoff",
+        "a stop that was undone",
+        "a subagent's stop",
+        "a stop in a workflow",
+        "a mark without its stop",
+        "a person's decision",
+        "a mark that can't be read",
+        "a setting in the store",
+        "a new stop after a clear",
+    ] {
+        Harness::test(|harness| {
+            let store = Store::new(harness);
+            harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+            let mut session = Session::with_transcript(harness, "local_1", "t1", &[secret()]);
+
+            match case {
+                "a stop before a handoff" => {
+                    session.write(&[stop()]);
+                    session.start_transcript("t2", &[secret()]);
+                }
+                "a stop that was undone" => {
+                    session.write(&[secret(), stop()]);
+                    session.start_transcript("t2", &[secret()]);
+                }
+                "a subagent's stop" => session.write_subagent("agent-1", &[stop()]),
+                "a stop in a workflow" => {
+                    session.write_subagent("workflows/w1/agent-1", &[stop()]);
+                }
+                "a mark without its stop" => {
+                    store.commit_log("alpha", &mark(serde_json::json!({})));
+                }
+                "a person's decision" => {
+                    harness.set_env(marks::HOLDING, "2026-12-01T12:30:00Z");
+                    store.commit_log("alpha", &mark(serde_json::json!({})));
+                    store.decide("hold", &[]).assert_code(0);
+                }
+                "a mark that can't be read" => {
+                    let newer = serde_json::json!({"state": "quarantined"});
+                    store.commit_log("alpha", &mark(newer));
+                }
+                "a setting in the store" => {
+                    harness.set_env(marks::HOLDING, "");
+                    session.write(&[secret(), stop()]);
+                    store.append(&[switch_on()]);
+                }
+                _ => {
+                    session.write(&[secret(), stop()]);
+                    store.scan(session.id(), &[]).assert_code(0);
+                    store.decide("clear", &[]).assert_code(0);
+
+                    let later = |entry| session::written_at(entry, Some(LATER));
+                    let next = session::prompt("p2", "12:02", "Secret too");
+                    session.write(&[
+                        secret(),
+                        stop(),
+                        later(next),
+                        later(session::stopped("r2", "12:03")),
+                    ]);
+                }
+            }
+
+            let printed =
+                turns(harness, &["--store", store.name(), "--subject", "alpha"]).join("\n");
+
+            assert!(!printed.contains("Secret"), "{case}: {printed}");
+        });
+    }
+}
+
+/// A log with a line that can't be read may have said that the session is held.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_fails_if_it_cant_tell_whats_held() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        store.commit_log("alpha", "{\"not json\n");
+        let entries = [session::prompt("p1", "12:00", "Secret plans")];
+        Session::with_transcript(harness, "local_1", "t1", &entries);
+
+        assert_fail(
+            harness,
+            &[&[
+                "turns",
+                "local_1",
+                "--store",
+                store.name(),
+                "--subject",
+                "alpha",
+            ]],
+        );
+    });
+}
+
+/// Going on from a message or a time gets around neither a hold nor a clear.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_prints_nothing_of_a_held_session_from_anywhere() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        let entries = [
+            session::prompt("p1", "12:00", "Hello"),
+            session::prompt("p2", "12:01", "Secret plans"),
+            session::stopped("r1", "12:02"),
+        ];
+        let session = Session::with_transcript(harness, "local_1", "t1", &entries);
+        let read = |range: &[&str]| {
+            let of_subject = ["--store", store.name(), "--subject", "alpha"];
+
+            turns(harness, &[&of_subject, range].concat())
+        };
+        let ranges = [["--after", "p1"], ["--from", "2026-12-01T00:00:00Z"]];
+
+        for range in &ranges {
+            let printed = read(range).join("\n");
+
+            assert!(!printed.contains("Secret"), "{range:?}: {printed}");
+        }
+
+        store.scan(session.id(), &[]).assert_code(0);
+        store.decide("clear", &[]).assert_code(0);
+        let next = session::written_at(session::prompt("p3", "12:03", "Go on"), Some(LATER));
+        session.write(&[&entries[..], &[next]].concat());
+
+        for range in &ranges {
+            assert_eq!(
+                read(range),
+                [
+                    "--- transcript t1 ---",
+                    "[2100-01-01T00:00:00Z] user: Go on",
+                    "next: --after p3",
+                ],
+                "{range:?}"
+            );
+        }
+    });
+}
+
 /// After a clear, nothing of a stop without a time is printed either, even if its text or its
 /// prompt is a message of its own.
 #[test]
@@ -982,7 +1290,6 @@ fn turns_prints_nothing_of_a_cleared_stop_without_a_time() {
     for time in [serde_json::Value::Null, "".into(), "soon".into()] {
         Harness::test(|harness| {
             let no_time = serde_json::json!({ "timestamp": time });
-            let later = serde_json::json!({"timestamp": "2100-01-01T00:00:00Z"});
             let secret = serde_json::json!([{"type": "text", "text": "Secret plans"}]);
             let entries = [
                 session::prompt("p1", "12:00", "Hello"),
@@ -990,7 +1297,7 @@ fn turns_prints_nothing_of_a_cleared_stop_without_a_time() {
                 record::with(session::reply_blocks("a1", "12:02", &secret), &no_time),
                 record::with(session::stopped("r1", "12:02"), &no_time),
             ];
-            let next = record::with(session::prompt("p3", "12:03", "Go on"), &later);
+            let next = session::written_at(session::prompt("p3", "12:03", "Go on"), Some(LATER));
             harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
 
             let store = Store::new(harness);

@@ -135,6 +135,33 @@ pub fn stopped(id: &str, clock: &str) -> serde_json::Value {
     )
 }
 
+/// A reply that failed for another reason, which ends its turn.
+pub fn failed(id: &str, clock: &str) -> serde_json::Value {
+    entry(
+        "assistant",
+        id,
+        clock,
+        &serde_json::json!({
+            "isApiErrorMessage": true,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "API Error: 500"}],
+                "stop_reason": "stop_sequence",
+            },
+        }),
+    )
+}
+
+/// The same entry in a subagent's part of the conversation.
+pub fn of_subagent(entry: serde_json::Value) -> serde_json::Value {
+    record::with(entry, &serde_json::json!({"isSidechain": true}))
+}
+
+/// The same entry, written at another time, as a transcript has it, or at none.
+pub fn written_at(entry: serde_json::Value, time: Option<&str>) -> serde_json::Value {
+    record::with(entry, &serde_json::json!({"timestamp": time}))
+}
+
 /// Claude Code's note that it ran a stopped reply again on another model.
 pub fn rerun(id: &str, clock: &str) -> serde_json::Value {
     entry(

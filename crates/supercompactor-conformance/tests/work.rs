@@ -195,7 +195,7 @@ fn status_takes_the_open_step_from_the_task_list() {
                 first_plan(),
                 plan("n1", &other)
                     .into_iter()
-                    .map(|entry| record::with(entry, &serde_json::json!({"isSidechain": true})))
+                    .map(session::of_subagent)
                     .collect(),
                 end("e1"),
             ],
@@ -247,18 +247,7 @@ fn status_has_no_open_step_after_wrapping_up() {
 fn status_has_an_open_step_once_the_turn_ends() {
     let open = || work(Some("Read the code"), &[]);
     let case = |tail: serde_json::Value| vec![first_plan(), end("e1"), vec![tail]];
-    let error = record::with(
-        session::reply("x1", "12:30", "API Error: 500"),
-        &serde_json::json!({"isApiErrorMessage": true, "message": {
-            "role": "assistant",
-            "content": [{"type": "text", "text": "API Error: 500"}],
-            "stop_reason": "stop_sequence",
-        }}),
-    );
-    let of_subagent = record::with(
-        session::prompt("x1", "12:30", "Look"),
-        &serde_json::json!({"isSidechain": true}),
-    );
+    let of_subagent = session::of_subagent(session::prompt("x1", "12:30", "Look"));
 
     check(&[
         (
@@ -277,7 +266,11 @@ fn status_has_an_open_step_once_the_turn_ends() {
             )),
             work(None, &[]),
         ),
-        ("api-error", vec![first_plan(), vec![error]], open()),
+        (
+            "api-error",
+            vec![first_plan(), vec![session::failed("x1", "12:30")]],
+            open(),
+        ),
         (
             "interrupted",
             case(session::prompt(
@@ -288,11 +281,29 @@ fn status_has_an_open_step_once_the_turn_ends() {
             open(),
         ),
         (
+            "interrupted-call",
+            case(session::prompt(
+                "x1",
+                "12:30",
+                "[Request interrupted by user for tool use]",
+            )),
+            open(),
+        ),
+        (
             "local-command",
             case(session::prompt(
                 "x1",
                 "12:30",
                 "<command-name>/compact</command-name>",
+            )),
+            open(),
+        ),
+        (
+            "local-commands-output",
+            case(session::prompt(
+                "x1",
+                "12:30",
+                "<local-command-stdout>Compacted</local-command-stdout>",
             )),
             open(),
         ),
@@ -308,6 +319,13 @@ fn status_waits_on_background_tasks() {
     let make = serde_json::json!({"command": "make\n  test", "run_in_background": true});
     let started = "Command running in background with ID: b1. Output is being written to: x";
     let task = || call("t1", "Bash", &make, started);
+    let second = || {
+        let input = serde_json::json!({"command": "make docs", "run_in_background": true});
+
+        call("t2", "Bash", &input, &started.replace("b1", "b2"))
+    };
+    let both = [notification(), &notification().replace("b1", "b2")].join("\n");
+    let quoted = format!("What does this mean?\n{}", notification());
     let bash = |result: &str| vec![call("t1", "Bash", &make, result), end("e1")];
     let agent = serde_json::json!({"description": "Review the PR", "prompt": "Review it."});
     let launched = "Async agent launched successfully.\nagentId: b1 (internal ID)";
@@ -334,6 +352,7 @@ fn status_waits_on_background_tasks() {
             waits(),
         ),
         ("foreground", bash("All green"), work(None, &[])),
+        ("quoting-a-resume", bash(RESUMED), work(None, &[])),
         (
             "quoting-one",
             bash(&format!("The log says:\n{started}")),
@@ -343,6 +362,53 @@ fn status_waits_on_background_tasks() {
             "subagent",
             vec![call("t1", "Agent", &agent, launched), end("e1")],
             work(None, &["Agent: Review the PR"]),
+        ),
+        (
+            "subagent-by-its-older-tool",
+            vec![call("t1", "Task", &agent, launched), end("e1")],
+            work(None, &["Task: Review the PR"]),
+        ),
+        (
+            "a-subagents-own",
+            vec![
+                task().into_iter().map(session::of_subagent).collect(),
+                end("e1"),
+            ],
+            work(None, &[]),
+        ),
+        (
+            "two",
+            vec![task(), second(), end("e1")],
+            work(None, &["Bash: make test", "Bash: make docs"]),
+        ),
+        (
+            "two-one-notified",
+            vec![
+                task(),
+                second(),
+                vec![session::prompt("n1", "12:15", notification())],
+                end("e1"),
+            ],
+            work(None, &["Bash: make docs"]),
+        ),
+        (
+            "two-notified-at-once",
+            vec![
+                task(),
+                second(),
+                vec![session::prompt("n1", "12:15", &both)],
+                end("e1"),
+            ],
+            work(None, &[]),
+        ),
+        (
+            "a-person-quoting-a-notification",
+            vec![
+                task(),
+                vec![session::prompt("n1", "12:15", &quoted)],
+                end("e1"),
+            ],
+            waits(),
         ),
         (
             "notified",
@@ -480,7 +546,7 @@ fn status_waits_on_scheduled_prompts() {
         call("s1", "CronCreate", &input, result)
     };
     let waits = || work(None, &["CronCreate: 7 * * * *"]);
-    let expired = serde_json::json!({"timestamp": "2026-12-31T12:11:00.000Z"});
+    let expired = serde_json::json!({"timestamp": "2026-12-31T12:12:00.000Z"});
     let delete = |id: &str| {
         call(
             "d1",
@@ -672,6 +738,33 @@ fn status_reads_open_work_across_transcripts() {
             left(),
             (serde_json::json!("Read the code"), serde_json::json!([]))
         );
+
+        // The turn that it goes on with hasn't ended.
+        session.start_transcript("third", &[session::prompt("p3", "12:40", "Go on")]);
+
+        assert_eq!(left(), (serde_json::Value::Null, serde_json::json!([])));
+    });
+}
+
+/// A task goes on running when a rewind undoes the part that started it. What was undone counts
+/// for the task list too.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_reads_open_work_of_an_undone_part() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        let states = States::new(harness);
+        let make = serde_json::json!({"command": "make", "run_in_background": true});
+        let started = "Command running in background with ID: b1.";
+        let start = vec![session::prompt("start", "12:00", "Go")];
+        let undone = [first_plan(), call("t1", "Bash", &make, started), end("e1")].concat();
+        let mut session = Session::new(harness, "local_1", &[start.clone(), undone].concat());
+        session.start_transcript("second", &[start, end("e2")].concat());
+        states.add_driven("alpha", session.id());
+        let status = states.status(&store, &[]).remove(0);
+
+        assert_eq!(status["open_step"], "Read the code");
+        assert_eq!(status["waits_on"], serde_json::json!(["Bash: make"]));
     });
 }
 
@@ -680,6 +773,7 @@ fn status_reads_open_work_across_transcripts() {
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn status_blanks_and_cuts_open_work() {
     let (kind, key) = secrets::samples().swap_remove(0);
+    let blanked = format!("[redacted {kind}]");
     let started = "Command running in background with ID: b1.";
     let run = |command: &str| {
         let input = serde_json::json!({"command": command, "run_in_background": true});
@@ -692,6 +786,17 @@ fn status_blanks_and_cuts_open_work() {
             "key",
             run(&format!("curl -H {key} x")),
             work(None, &[&format!("Bash: curl -H [redacted {kind}] x")]),
+        ),
+        (
+            "key-at-the-cut",
+            run(&format!("{} {key}", "x".repeat(199 - blanked.len()))),
+            work(
+                None,
+                &[&format!(
+                    "Bash: {} {blanked}",
+                    "x".repeat(199 - blanked.len())
+                )],
+            ),
         ),
         (
             "long",

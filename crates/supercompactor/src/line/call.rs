@@ -3,13 +3,16 @@
 
 use std::borrow::Cow;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::json::Object;
 use crate::json::Value;
 use crate::line::plan::PlanUpdate;
 use crate::line::text;
 
 /// What a call can start in the background.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Background {
     /// A shell command.
     Command,

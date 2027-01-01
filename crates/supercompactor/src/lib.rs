@@ -3,6 +3,7 @@
 
 pub mod json;
 pub mod time;
+pub mod secrets;
 pub mod line;
 pub mod files;
 pub mod environment;
@@ -14,6 +15,10 @@ pub mod record;
 pub mod git;
 pub mod log;
 pub mod store;
+pub mod holding;
+pub mod marks;
+pub mod index;
+pub mod history;
 
 #[cfg(test)]
 mod testing;

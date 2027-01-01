@@ -17,6 +17,15 @@ impl Text {
         (!text.is_empty()).then(|| Self(text.to_owned()))
     }
 
+    /// What stands for a text that can't be read, or that there isn't.
+    pub fn unknown() -> Self {
+        Self("unknown".to_owned())
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::unknown()
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

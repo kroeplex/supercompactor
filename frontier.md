@@ -21,12 +21,11 @@ What 1.0 changes, such as `driver-stopped` after a restart, stays out.
 ## Next
 
 The suite covers everything but `drive` and `claude-code call`. Besides the suite, the
-Rust finds a session and reads its transcripts' lines. From here to 1.0:
+Rust finds a session and indexes its transcripts. From here to 1.0:
 
 - **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
   go into a file of their own in the suite, which the job that runs it against the
   Python leaves out.
-- **What the rest shares:** whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
 - **Writing:** `init`, `append`, and scanning, clearing and holding marks. `init` has to
@@ -58,3 +57,11 @@ Rust finds a session and reads its transcripts' lines. From here to 1.0:
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
 - It reads a subject's log from every branch of a store, and says what of it can't be read.
+- It judges which sessions a subject's marks hold, and over which times, by the log and by
+  this machine's setting.
+- It indexes a transcript, with its subagents', and keeps that in a cache, so that only
+  what was added is read.
+- From the indexes of a session's transcripts, it tells when its turns ended, what the
+  safeguards stopped, and what its latest turn left open.
+- It blanks keys and tokens, and the `supercompactor-cli` crate has the first command,
+  `blank`, which the suite also runs against.

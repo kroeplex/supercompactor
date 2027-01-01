@@ -1,7 +1,11 @@
 //! `status`: whether each subject's records keep up with its session, and what it prints.
 
+use std::collections::BTreeMap;
+
 use supercompactor_conformance::harness::Harness;
+use supercompactor_conformance::marks;
 use supercompactor_conformance::record;
+use supercompactor_conformance::secrets;
 use supercompactor_conformance::session;
 use supercompactor_conformance::session::Session;
 use supercompactor_conformance::state::States;
@@ -40,6 +44,43 @@ fn times(states: &States, store: &Store) -> [Option<String>; 3] {
 
     ["cursor_at", "oldest_unread", "last_turn_end"]
         .map(|field| status[field].as_str().map(|time| time[11..16].to_owned()))
+}
+
+/// What `status` prints of the state directories, with `extra` arguments.
+#[track_caller]
+fn print(harness: &Harness, store: &Store, extra: &[&str]) -> String {
+    let directory = harness.path("states");
+    let states = ["--states", directory.to_str().expect("UTF-8")];
+
+    store
+        .succeed(&["status"], &[&states, extra].concat())
+        .text()
+        .to_owned()
+}
+
+/// Each line of a table, by the names of its columns. They're two spaces or more apart.
+fn read_table(table: &str) -> Vec<BTreeMap<String, String>> {
+    let (header, lines) = table.split_once('\n').expect("the table has a header");
+
+    let starts: Vec<usize> = (0..header.len())
+        .filter(|&i| !header[i..].starts_with(' '))
+        .filter(|&i| i == 0 || header[..i].ends_with("  "))
+        .collect();
+
+    let cell = |line: &str, column: usize| {
+        let end = starts.get(column + 1).map_or(line.len(), |&end| end);
+
+        line[starts[column]..end.min(line.len())].trim().to_owned()
+    };
+
+    lines
+        .lines()
+        .map(|line| {
+            (0..starts.len())
+                .map(|column| (cell(header, column), cell(line, column)))
+                .collect()
+        })
+        .collect()
 }
 
 /// What `times` gives for these times.
@@ -137,19 +178,9 @@ fn status_finds_the_oldest_unread_turn() {
         let turns = two_turns();
         let third = session::reply("a3", "12:36", "Done again");
         let running = session::prompt("p3", "12:40", "Three");
-        let error = record::with(
-            session::reply("x1", "12:41", "API Error: 500"),
-            &serde_json::json!({"isApiErrorMessage": true, "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "API Error: 500"}],
-                "stop_reason": "stop_sequence",
-            }}),
-        );
-        let of_subagent = record::with(
-            session::reply("s1", "12:42", "Found it"),
-            &serde_json::json!({"isSidechain": true}),
-        );
-        let tail = [running, error, of_subagent];
+        let failed = session::failed("x1", "12:41");
+        let of_subagent = session::of_subagent(session::reply("s1", "12:42", "Found it"));
+        let tail = [running, failed, of_subagent];
         let mut session = Session::new(harness, "local_1", &[&turns[..], &[third]].concat());
 
         assert_eq!(times(), at([Some("12:01"), Some("12:31"), Some("12:36")]));
@@ -192,6 +223,20 @@ fn status_reads_transcripts_in_their_order() {
         assert_eq!(
             times(&states, &store),
             at([Some("12:01"), None, Some("12:31")])
+        );
+
+        // The oldest unread turn is the earliest by its time.
+        let turns = [
+            session::reply("a0", "11:00", "Older"),
+            session::reply("a1", "12:01", "Old"),
+        ];
+        session.start_transcript("first", &[session::reply("a3", "12:40", "Newer")]);
+        session.start_transcript("oldest", &turns);
+        states.write("alpha", "cursor", "a2");
+
+        assert_eq!(
+            times(&states, &store),
+            at([Some("12:31"), Some("11:00"), Some("12:40")])
         );
     });
 }
@@ -289,7 +334,89 @@ fn status_tells_why_driving_stopped() {
     });
 }
 
-/// Without a `driver.yaml` or a driver, nothing watches a subject.
+/// A mark shows, and holds its session from the switch-on.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_shows_a_marked_session() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.append(&[marks::mark("12:00", &serde_json::json!({}))]);
+        let states = States::new(harness);
+        states.add_driven("alpha", "local_1");
+        let look = || {
+            let flags = status(&states, &store, &[])["flags"].clone();
+            let table = print(harness, &store, &[]);
+
+            assert_eq!(flags.as_array().map(Vec::len), Some(1), "{flags}");
+            assert_eq!(flags[0]["session"], "local_1");
+            assert_eq!(flags[0]["unreadable"], false);
+            assert!(table.contains("local_1"), "{table}");
+
+            (flags[0]["held"] == true, table)
+        };
+
+        let (is_held, unheld) = look();
+
+        assert!(!is_held);
+
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+        let (is_held, held) = look();
+
+        assert!(is_held);
+        assert_ne!(held, unheld);
+    });
+}
+
+/// If a subject's log can't be read, its session shows as held, holding switched on or not.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_holds_a_session_if_the_log_cant_be_read() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        store.commit_log("alpha", "{\"not json\n");
+        let states = States::new(harness);
+        states.add_driven("alpha", "local_1");
+        let status = status(&states, &store, &[]);
+        let note = status["note"].as_str().expect("there's a note");
+
+        assert_eq!(status["flags"][0]["session"], "local_1");
+        assert_eq!(status["flags"][0]["held"], true);
+        assert!(note.contains("can't be read"), "{note}");
+        assert!(print(harness, &store, &[]).contains("can't be read"));
+    });
+}
+
+/// Every text that it prints has its keys blanked: here the open step, and the error.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_blanks_keys() {
+    Harness::test(|harness| {
+        let (_, key) = secrets::samples().swap_remove(0);
+        let items = serde_json::json!({"items": [
+            {"content": format!("Rotate {key}"), "status": "in_progress"},
+        ]});
+        let entries = [
+            session::tool_call("a1", "12:00", "c1", "mcp__ccd_turn__update_plan", &items),
+            session::tool_result("u1", "12:01", "c1", &serde_json::json!("Plan updated.")),
+            session::reply("a2", "12:02", "Done for now."),
+        ];
+        Session::new(harness, "local_1", &entries);
+        let store = Store::new(harness);
+        let states = States::new(harness);
+        states.add_driven("alpha", "local_1");
+        states.write("alpha", "driver-error", &format!("no answer to {key}"));
+
+        for format in [&[][..], &["--json"]] {
+            let printed = print(harness, &store, format);
+
+            assert!(printed.contains("Rotate"), "{printed}");
+            assert!(printed.contains("no answer to"), "{printed}");
+            assert!(!printed.contains(&key), "{printed}");
+        }
+    });
+}
+
+/// Without a `driver.yaml`, nothing watches a subject.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn status_tells_if_a_subject_is_driven() {
@@ -305,14 +432,13 @@ fn status_tells_if_a_subject_is_driven() {
 
         assert_eq!(driven(), (false, false));
 
-        let lock = states.lock("alpha");
-
-        assert_eq!(driven(), (true, true));
-
-        drop(lock);
         states.write("alpha", "driver.yaml", "audience: {team: The team}");
 
         assert_eq!(driven(), (true, false));
+
+        let _lock = states.lock("alpha");
+
+        assert_eq!(driven(), (true, true));
     });
 }
 
@@ -416,24 +542,31 @@ fn status_prints_a_table() {
         states.write("alpha", "cursor", "a1");
         states.write("alpha", "driver-error", "no answer");
         let _lock = states.lock("alpha");
-        let path = harness.path("states");
-        let arguments = ["--all", "--states", path.to_str().expect("UTF-8")];
+        let printed = print(harness, &store, &["--all"]);
+        let (table, notes) = printed
+            .split_once("\n\n")
+            .expect("there's an empty line between the table and the notes");
+        let rows = read_table(table);
 
-        assert_eq!(
-            store.succeed(&["status"], &arguments).text(),
-            [
-                "subject  state    driven  watching  last turn end  cursor at     \
-                 oldest unread  last record   context",
-                "alpha    failing  yes     yes       12-01 12:31Z   12-01 12:01Z  \
-                 12-01 12:31Z   -             -",
-                "beta     unknown  no      ?         -              -             \
-                 -              12-02 09:05Z  -",
-                "",
-                "alpha: no answer",
-                "beta: no state directory",
-                "",
-            ]
-            .join("\n")
-        );
+        assert_eq!(rows.len(), 2, "{table}");
+
+        for (column, alpha, beta) in [
+            ("subject", "alpha", "beta"),
+            ("state", "failing", "unknown"),
+            ("driven", "yes", "no"),
+            ("watching", "yes", "?"),
+            ("last turn end", "12-01 12:31Z", "-"),
+            ("cursor at", "12-01 12:01Z", "-"),
+            ("oldest unread", "12-01 12:31Z", "-"),
+            ("last record", "-", "12-02 09:05Z"),
+        ] {
+            assert_eq!(
+                rows.iter().map(|row| &row[column]).collect::<Vec<_>>(),
+                [alpha, beta],
+                "{column}"
+            );
+        }
+
+        assert_eq!(notes, "alpha: no answer\nbeta: no state directory\n");
     });
 }

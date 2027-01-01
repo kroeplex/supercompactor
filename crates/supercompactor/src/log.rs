@@ -29,7 +29,7 @@ impl fmt::Display for LinePlace {
     }
 }
 
-/// A line of a log, which is a JSON object.
+/// A line of a log that can be read, as far as it says what it's about.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogLine {
     pub place: LinePlace,
@@ -44,6 +44,10 @@ pub struct LogLine {
 pub enum UnreadableLog {
     #[error("{0} isn't a JSON object")]
     NotAnObject(LinePlace),
+
+    /// The mark could be on any session.
+    #[error("the mark on {0} doesn't name its session")]
+    Nameless(LinePlace),
 
     #[error("git can't read {0}")]
     Lost(Arc<str>),
@@ -89,6 +93,10 @@ impl OfBranch {
 
                 Err(UnreadableRecord::Line) => {
                     unreadable.get_or_insert(UnreadableLog::NotAnObject(place));
+                }
+
+                Err(UnreadableRecord::Nameless(_)) => {
+                    unreadable.get_or_insert(UnreadableLog::Nameless(place));
                 }
 
                 record => lines.push(LogLine {
@@ -174,8 +182,8 @@ impl Log {
 
     /// The lines that can be read, and why there may be more, if so. What's missing could be
     /// what holds a session, so that has to be told.
-    pub fn legible(self) -> (Vec<LogLine>, Option<UnreadableLog>) {
-        (self.lines, self.unreadable)
+    pub fn legible(&self) -> (&[LogLine], Option<&UnreadableLog>) {
+        (&self.lines, self.unreadable.as_ref())
     }
 }
 
@@ -208,10 +216,10 @@ mod tests {
 
         (
             lines
-                .into_iter()
-                .map(|line| String::from_utf8(line.text).unwrap())
+                .iter()
+                .map(|line| String::from_utf8(line.text.clone()).unwrap())
                 .collect(),
-            unreadable.map(|error| error.to_string()),
+            unreadable.map(ToString::to_string),
         )
     }
 
@@ -275,6 +283,20 @@ mod tests {
                 "{line:?}"
             );
         }
+    }
+
+    #[test]
+    fn whole_fails_on_a_mark_that_could_be_on_any_session() {
+        let mark = r#"{"type":"contaminated","reason":"refusal"}"#.to_owned();
+        let on_one = r#"{"type":"contaminated","session":"local_1"}"#.to_owned();
+
+        let whole = |mark| log(&[&[record(1, "a"), mark]]).whole();
+
+        assert_eq!(
+            whole(mark).unwrap_err().to_string(),
+            "the mark on line 2 of log 0 doesn't name its session"
+        );
+        assert_eq!(whole(on_one).unwrap().len(), 2);
     }
 
     #[test]
