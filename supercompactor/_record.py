@@ -114,9 +114,10 @@ class Source(pydantic.BaseModel):
 
 class Evidence(pydantic.BaseModel):
     """Where a reason noticed what contaminates a session, as a ``contaminated``
-    record names it: never what it noticed."""
+    record names it: never what it noticed. Fields a reader doesn't know are kept,
+    as a record's are."""
 
-    model_config = pydantic.ConfigDict(extra='forbid', frozen=True)
+    model_config = pydantic.ConfigDict(extra='allow', frozen=True)
 
     message: _Text
     """The reply's message ID."""
@@ -300,7 +301,7 @@ def describe_errors(error: pydantic.ValidationError) -> str:
     )
 
 
-def _read_legacy(raw: dict[str, object]) -> dict[str, object]:
+def read_legacy(raw: dict[str, object]) -> dict[str, object]:
     """A record stored as ``flagged``, as the ``contaminated`` record of
     ``REFUSAL`` it is, on its topic; any other record as it is."""
     read = raw
@@ -320,7 +321,7 @@ def parse_stored(raw: dict[str, object]) -> Record | None:
     """A stored record, or None for one of an unknown type or failing validation.
     One stored as ``flagged`` comes back as a ``contaminated`` record."""
     record = None
-    read = _read_legacy(raw)
+    read = read_legacy(raw)
     if read.get('type') in RECORD_TYPES:
         try:
             record = Record.model_validate(read)

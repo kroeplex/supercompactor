@@ -24,7 +24,8 @@ or the transcripts to tell are missing; and ``ok``.
 
 A subject's flags are each session's latest ``contaminated`` record, which ``drive``
 writes when a reply the model's safeguards stopped is in the session, and a
-person ends with ``flag clear``.
+person ends with ``flag clear``. When its records can't be read, neither can
+its flags, so its session is shown as held.
 
 Apart from its state, a subject's latest turn can leave a task-list step in
 progress, with what it waits on to wake it: a step left in progress with
@@ -231,18 +232,66 @@ def read_flags(
     )
 
 
+def _hold_unread(session: str, options: Options) -> Flag:
+    """The flag shown for a session whose subject's records can't be read: it
+    may have one, so it's held, from before everything it did."""
+    start = _flagging.UNKNOWN_TIME
+    transcripts = _flagging.list_local_transcripts(
+        session, options.sessions_dir, options.projects_dir
+    )
+    return Flag(
+        state='contaminated',
+        session=session,
+        reason=_record.REFUSAL,
+        evidence=(),
+        first=None,
+        last=None,
+        count=0,
+        since=start,
+        held=True,
+        transcripts=tuple(sorted(path.stem for path in transcripts)),
+        holds=(_flagging.Hold(start, None),),
+        history=(),
+    )
+
+
+def _describe_unreadable(flags: Sequence[Flag]) -> list[str]:
+    """A note on each standing flag with a record that can't be read."""
+    return [
+        f'a flag on {flag.session} can\'t be read'
+        for flag in flags
+        if flag.state in _record.STANDING_STATES
+        and any(isinstance(record, _flagging.UnreadableFlag) for record in flag.history)
+    ]
+
+
+@dataclass(frozen=True)
+class _Records:
+    """What status tells from a subject's records."""
+
+    last: datetime | None
+    """When the summarizer last wrote one."""
+
+    flags: tuple[Flag, ...]
+    notes: list[str]
+    """What can't be read."""
+
+
 async def _read_records(
-    store: _git_store.GitStore, subject: str, options: Options
-) -> tuple[datetime | None, tuple[Flag, ...]]:
-    """When the summarizer last wrote a record, and the subject's flags."""
+    store: _git_store.GitStore, subject: str, session: str | None, options: Options
+) -> _Records:
+    """What the subject's records tell."""
     try:
         raw = await store.records(subject)
-    except _store.StoreError:
+        flags = read_flags(raw, options.sessions_dir, options.projects_dir)
+        notes = _describe_unreadable(flags)
+    except _store.StoreError as error:
         raw = []
+        flags = (_hold_unread(session, options),) if session is not None else ()
+        notes = [f'records can\'t be read: {error}']
     stored = (_record.parse_stored(record) for record in raw)
     times = [record.time for record in stored if record is not None]
-    flags = read_flags(raw, options.sessions_dir, options.projects_dir)
-    return max(times, default=None), flags
+    return _Records(max(times, default=None), flags, notes)
 
 
 def _describe_times(cursor: str | None, times: claude_code.Times) -> list[str]:
@@ -407,7 +456,7 @@ async def check_subject(
     summarizer = _wait.read_value(state_dir / 'summarizer')
     cursor = _wait.read_value(state_dir / 'cursor')
     watch = _check_watch(state_dir) if has_state else _Watch(None)
-    records = await _read_records(store, subject, options)
+    records = await _read_records(store, subject, session, options)
     times, work, notes = _read_session(session, cursor, has_state, options)
     context, context_notes = (
         _read_context(summarizer, options)
@@ -423,15 +472,15 @@ async def check_subject(
         last_turn_end=times.last_turn_end if times else None,
         cursor_at=times.message if times else None,
         oldest_unread=times.oldest_unread if times else None,
-        last_record=records[0],
+        last_record=records.last,
         context=context,
         roll=context is not None and context >= options.roll_at,
-        note='; '.join([*notes, *context_notes]) or None,
+        note='; '.join([*notes, *context_notes, *records.notes]) or None,
         driven=watch.driven,
         error=watch.error,
         open_step=work.step,
         waits_on=work.waits_on,
-        flags=records[1],
+        flags=records.flags,
     )
 
 

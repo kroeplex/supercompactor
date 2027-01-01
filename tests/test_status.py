@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import dataclasses
 import fcntl
+import json
 import os
 import pytest
 import pytest_mock
@@ -286,6 +287,61 @@ async def test_check_subject__flag(tmp_path: Path, options: _status.Options) -> 
     ]
     assert [(entry['state'], entry['by']) for entry in flags[0]['history']] == [
         ('looks_clean', None)
+    ]
+
+
+async def _append_raw(store: GitStore, line: str) -> None:
+    """Commit ``line`` to ``alpha``'s log, as another program would."""
+    await store.append([make_record()])
+    with open(store.path / 'alpha' / 'log.jsonl', 'a', encoding='utf-8') as file:
+        file.write(f'{line}\n')
+    subprocess.run(
+        ['git', '-C', store.path, 'commit', '-qam', 'Change the log'], check=True
+    )
+
+
+async def test_check_subject__an_unreadable_flag_is_held(
+    tmp_path: Path, options: _status.Options, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_flagging.ENFORCE_VARIABLE, '2026-12-01T12:00:00Z')
+    flag = _flagging.make_record('alpha', 'local_1', 'contaminated', (), 'team')
+    store = await GitStore.init(tmp_path / 'store')
+    await _append_raw(
+        store, json.dumps({**json.loads(flag.to_json()), 'state': 'quarantined'})
+    )
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert [(flag.session, flag.held) for flag in status.flags] == [('local_1', True)]
+    assert status.note is not None
+    assert 'a flag on local_1 can\'t be read' in status.note
+    assert status.last_record is not None
+
+
+@pytest.mark.parametrize('has_store', [True, False])
+async def test_check_subject__unreadable_records_hold_the_session(
+    tmp_path: Path, options: _status.Options, has_store: bool
+) -> None:
+    store = GitStore(tmp_path / 'store')
+    if has_store:
+        await GitStore.init(store.path)
+        await _append_raw(store, '{"not json')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert status.note is not None and 'records can\'t be read: ' in status.note
+    (shown,) = _status.to_json([status])
+    assert shown['flags'] == [
+        {
+            'state': 'flagged',
+            'session': 'local_1',
+            'first': None,
+            'last': None,
+            'count': 0,
+            'since': '1970-01-01T00:00:00Z',
+            'held': True,
+            'transcripts': ['local_1-0'],
+            'holds': [{'start': '1970-01-01T00:00:00Z', 'end': None}],
+            'history': [],
+        }
     ]
 
 

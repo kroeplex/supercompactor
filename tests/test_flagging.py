@@ -3,6 +3,7 @@ import pytest
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from supercompactor import StoreError
 from supercompactor import _flagging
 from supercompactor import _record
 from supercompactor import claude_code
@@ -232,6 +233,56 @@ def test_list_flags_and_read_history() -> None:
     assert _flagging.find_clear_time(
         _flagging.read_history(raw, 'local_1')
     ) == cleared.time.replace(microsecond=0)
+
+
+def _store(*records: _record.Record) -> list[dict[str, object]]:
+    return [json.loads(record.to_json()) for record in records]
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        pytest.param({'state': 'quarantined'}, id='unknown-state'),
+        pytest.param({'evidence': [{'message': 'r1'}]}, id='incomplete-evidence'),
+        pytest.param({'evidence': 'r1'}, id='evidence-not-a-list'),
+        pytest.param({'time': 'soon'}, id='not-a-time'),
+        pytest.param({'time': None, 'audience': None}, id='missing-fields'),
+        pytest.param({'type': 'flagged', 'state': 'quarantined'}, id='earlier-name'),
+    ],
+)
+def test_an_unreadable_flag_holds_its_session_until_cleared(
+    changes: dict[str, object],
+) -> None:
+    (flag,) = _store(_at_time(_flag('contaminated', _refused('r1', 10)), 11))
+    cleared = _at_time(_flag('cleared', by='karl'), 5)
+    summary: dict[str, object] = {
+        'type': 'summary',
+        'time': '2026-12-01T12:12:00Z',
+        'source': {'transcript': 'a', 'session': 'local_1'},
+    }
+    raw = [*_store(cleared), {**flag, **changes}, summary]
+    history = _flagging.read_history(raw, 'local_1')
+    assert _flagging.is_held(history, SWITCH_ON)
+    assert not _flagging.is_held(history, None)
+    assert [flag.state for flag in _flagging.list_flags(raw)] == ['contaminated']
+    assert summary not in _flagging.leave_out_held(raw, SWITCH_ON)
+    raw += _store(_flag('cleared', by='karl'))
+    assert not _flagging.is_held(_flagging.read_history(raw, 'local_1'), SWITCH_ON)
+
+
+def test_an_unreadable_flag__without_a_session() -> None:
+    (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
+    del flag['session']
+    with pytest.raises(StoreError, match='doesn\'t name its session'):
+        _flagging.list_flags([flag])
+
+
+def test_evidence_keeps_fields_it_doesnt_know() -> None:
+    (flag,) = _store(_flag('contaminated', _refused('r1', 40)))
+    flag['evidence'] = [{**_refused('r1', 40).model_dump(), 'confidence': 'high'}]
+    (read,) = _flagging.read_history([flag], 'local_1')
+    assert read.state == 'contaminated'
+    assert json.loads(read.to_json())['evidence'][0]['confidence'] == 'high'
 
 
 def _hold(start: str, end: str | None = None) -> _flagging.Hold:

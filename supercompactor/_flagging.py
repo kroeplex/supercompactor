@@ -14,6 +14,9 @@ when a stop in it is at or after that time and no clear covers it, or a person
 held it since its last clear. A held session's turns are summarized by no call,
 its summaries go into no later call, and ``turns`` prints none of it. Flags from
 before the switch-on are recorded and listed, and wait for a person's decision.
+
+A flag that can't be read counts as standing: while holding is on, it holds its
+session until a person clears it.
 """
 
 import asyncio
@@ -22,8 +25,10 @@ import dataclasses
 import json
 import logging
 import os
+import pydantic
 from . import _process
 from . import _record
+from . import _store
 from . import claude_code
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -161,14 +166,74 @@ def record_switch_on(
     )
 
 
+UNKNOWN_TIME = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time of a flag whose own can't be read: before everything a session
+did."""
+
+
+class UnreadableFlag(_record.Record):
+    """What stands in for a ``contaminated`` record that can't be read, such as
+    one from a newer version: a flag that stands, with what can be read of it."""
+
+
+def _get_text(raw: dict[str, object], key: str, default: str) -> str:
+    value = raw.get(key)
+    return value if isinstance(value, str) and value.strip() else default
+
+
+def _read_evidence(raw: object) -> tuple[_record.Evidence, ...]:
+    """The stops in a record's ``evidence`` that can be read."""
+    stops = []
+    for entry in raw if isinstance(raw, list) else ():
+        try:
+            stops.append(_record.Evidence.model_validate(entry))
+        except pydantic.ValidationError:
+            pass
+    return tuple(stops)
+
+
+def _stand_in(raw: dict[str, object], earliest: datetime) -> UnreadableFlag:
+    """The flag that stands in for ``raw``, at ``earliest`` if its time can't be
+    read.
+
+    Raises:
+        StoreError: It doesn't name its session, so there's no telling what it
+            holds.
+    """
+    read = _record.read_legacy(raw)
+    session = _get_text(read, 'session', '')
+    if not session:
+        raise _store.StoreError('a contaminated record doesn\'t name its session')
+    reason = _get_text(read, 'reason', _record.REFUSAL)
+    return UnreadableFlag.model_construct(
+        time=_parse_time(_get_text(read, 'time', '')) or earliest,
+        subject=_get_text(read, 'subject', 'unknown'),
+        type='contaminated',
+        topic=_record.name_topic(session, reason),
+        title=_TITLE,
+        text='This record can\'t be read.',
+        audience=_get_text(read, 'audience', 'unknown'),
+        session=session,
+        reason=reason,
+        state='contaminated',
+        evidence=_read_evidence(read.get('evidence')),
+    )
+
+
 def _parse_flags(raw_records: Iterable[dict[str, object]]) -> list[_record.Record]:
-    """The ``contaminated`` records, in the order they happened."""
-    parsed = (_record.parse_stored(raw) for raw in raw_records)
-    flags = [
-        record
-        for record in parsed
-        if record is not None and record.type == 'contaminated'
-    ]
+    """The ``contaminated`` records, in the order they happened, with an
+    :class:`UnreadableFlag` for each that can't be read.
+
+    Raises:
+        StoreError: One can't be read and doesn't name its session.
+    """
+    flags: list[_record.Record] = []
+    latest = UNKNOWN_TIME
+    for raw in raw_records:
+        if raw.get('type') in ('contaminated', _record.LEGACY_TYPE):
+            flag = _record.parse_stored(raw) or _stand_in(raw, latest)
+            flags.append(flag)
+            latest = max(latest, flag.happened)
     return sorted(flags, key=lambda record: record.happened)
 
 
@@ -203,7 +268,8 @@ def find_clear_time(history: Sequence[_record.Record]) -> datetime | None:
 
 def is_held(history: Sequence[_record.Record], enforce_from: datetime | None) -> bool:
     """Whether a session's flag holds it: holding is on, the flag stands, and a
-    stop no clear covers is from after the switch-on, or a person held it."""
+    stop no clear covers is from after the switch-on, or since the last clear, a
+    person held it or a record of it can't be read."""
     latest = history[-1] if history else None
     index = _find_last_clear(history)
     cleared = (
@@ -221,7 +287,10 @@ def is_held(history: Sequence[_record.Record], enforce_from: datetime | None) ->
         and latest is not None
         and latest.state in _record.STANDING_STATES
         and (
-            any(flag.by is not None for flag in history[index + 1 :])
+            any(
+                flag.by is not None or isinstance(flag, UnreadableFlag)
+                for flag in history[index + 1 :]
+            )
             or any(stop is None or stop >= enforce_from for stop in stops)
         )
     )
