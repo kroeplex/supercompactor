@@ -18,6 +18,8 @@ pub mod stream;
 pub mod store;
 pub mod holding;
 pub mod marks;
+pub mod view;
+pub mod snapshot;
 pub mod index;
 pub mod history;
 pub mod turns;

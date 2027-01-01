@@ -204,14 +204,11 @@ impl Session {
 }
 
 impl Records {
-    /// The session with this ID, by its record, or the one last active if it has several, or
-    /// else the first of those by path.
-    pub fn find(&self, session: &Id) -> Result<Session, SessionError> {
+    /// The session with this ID as each of its records has it, sorted by path.
+    pub fn all(&self, session: &Id) -> Result<Vec<Session>, SessionError> {
         let file = format!("{session}.json");
         let mut found = Vec::new();
 
-        // Any record could be the one last active, so none counts while one of them, or a
-        // directory that could hold one, can't be read.
         for outer in self.outer()? {
             for directory in outer.inside()? {
                 let place = directory.join(&file);
@@ -229,8 +226,15 @@ impl Records {
             }
         }
 
+        Ok(found)
+    }
+
+    /// The session with this ID, by its record, or the one last active if it has several, or
+    /// else the first of those by path. Any record could be the one last active, so there's none
+    /// while one of them, or a directory that could hold one, can't be read.
+    pub fn find(&self, session: &Id) -> Result<Session, SessionError> {
         // The last of equals is the greatest, so the first by path has to come last.
-        found
+        self.all(session)?
             .into_iter()
             .rev()
             .max_by_key(|session| session.last_active)

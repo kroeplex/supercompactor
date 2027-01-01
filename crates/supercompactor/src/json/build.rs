@@ -22,6 +22,11 @@ impl Json {
         Self(value.to_string())
     }
 
+    /// A whole number's JSON.
+    pub fn number(value: usize) -> Self {
+        Self(value.to_string())
+    }
+
     /// An array's JSON, from that of each item.
     pub fn array(items: impl IntoIterator<Item = Self>) -> Self {
         let items: Vec<String> = items.into_iter().map(|item| item.0).collect();

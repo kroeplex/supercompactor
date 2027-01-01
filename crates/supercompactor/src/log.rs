@@ -182,7 +182,7 @@ pub struct Log {
     lines: Vec<LogLine>,
 
     /// Why there may be more lines than these, if so.
-    unreadable: Option<UnreadableLog>,
+    unreadable: Option<Arc<UnreadableLog>>,
 }
 
 impl Log {
@@ -193,19 +193,19 @@ impl Log {
 
         Self {
             lines: merge(branches),
-            unreadable: unreadable.into_iter().flatten().next(),
+            unreadable: unreadable.into_iter().flatten().next().map(Arc::new),
         }
     }
 
     /// Every line of the log, or why some can't be read.
-    pub fn whole(self) -> Result<Vec<LogLine>, UnreadableLog> {
-        self.unreadable.map_or(Ok(self.lines), Err)
+    pub fn whole(&self) -> Result<&[LogLine], Arc<UnreadableLog>> {
+        self.unreadable.clone().map_or(Ok(&self.lines), Err)
     }
 
     /// The lines that can be read, and why there may be more, if so. What's missing could be
     /// what holds a session, so that has to be told.
     pub fn legible(&self) -> (&[LogLine], Option<&UnreadableLog>) {
-        (&self.lines, self.unreadable.as_ref())
+        (&self.lines, self.unreadable.as_deref())
     }
 }
 
@@ -249,14 +249,15 @@ mod tests {
     fn whole_gives_each_line_with_its_place() {
         let lines = [record(2, "a"), String::new(), record(1, "b"), String::new()];
 
-        let whole = log(&[&lines]).whole().unwrap();
+        let log = self::log(&[&lines]);
+        let whole = log.whole().unwrap();
 
         let places: Vec<String> = whole.iter().map(|line| line.place.to_string()).collect();
         let texts: Vec<&[u8]> = whole.iter().map(|line| &line.text[..]).collect();
 
         assert_eq!(places, ["line 1 of log 0", "line 3 of log 0"]);
         assert_eq!(texts, [lines[0].as_bytes(), lines[2].as_bytes()]);
-        assert_eq!(log(&[]).whole().unwrap(), []);
+        assert_eq!(self::log(&[]).whole().unwrap(), []);
     }
 
     #[test]
@@ -267,9 +268,8 @@ mod tests {
         );
         let newer = r#"{"type":"newer"}"#;
 
-        let whole = log(&[&[read.to_owned(), newer.to_owned()]])
-            .whole()
-            .unwrap();
+        let log = log(&[&[read.to_owned(), newer.to_owned()]]);
+        let whole = log.whole().unwrap();
 
         assert_eq!(whole[0].record, Record::read_stored(read.as_bytes()));
         assert!(whole[0].record.is_ok());
@@ -312,13 +312,13 @@ mod tests {
         let mark = r#"{"type":"contaminated","reason":"refusal"}"#.to_owned();
         let on_one = r#"{"type":"contaminated","session":"local_1"}"#.to_owned();
 
-        let whole = |mark| log(&[&[record(1, "a"), mark]]).whole();
+        let log = |mark| self::log(&[&[record(1, "a"), mark]]);
 
         assert_eq!(
-            whole(mark).unwrap_err().to_string(),
+            log(mark).whole().unwrap_err().to_string(),
             "the mark on line 2 of log 0 doesn't name its session"
         );
-        assert_eq!(whole(on_one).unwrap().len(), 2);
+        assert_eq!(log(on_one).whole().unwrap().len(), 2);
     }
 
     #[test]

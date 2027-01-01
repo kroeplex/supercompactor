@@ -60,6 +60,8 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
   From a single branch, it reads what was added since a cursor.
 - It judges which sessions a subject's marks hold, and over which times, by the log and by
   this machine's setting.
+- It shows how a subject stands, as Markdown or JSON, and leaves out what was read from a
+  session while it was held.
 - It indexes a transcript, with its subagents', and keeps that in a cache, so that only
   what was added is read.
 - From the indexes of a session's transcripts, it tells when its turns ended, what the

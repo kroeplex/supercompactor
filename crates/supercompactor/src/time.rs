@@ -188,6 +188,9 @@ pub fn parse_as_utc(text: &str) -> Option<DateTime<Utc>> {
 pub struct Moment(DateTime<Utc>);
 
 impl Moment {
+    /// The first one of 1970, which is before anything that a record is about.
+    pub const EPOCH: Self = Self(DateTime::UNIX_EPOCH);
+
     /// The moment that `time` is, or `None` if it's too far off.
     pub fn new(time: DateTime<Utc>) -> Option<Self> {
         (1..=9999)
