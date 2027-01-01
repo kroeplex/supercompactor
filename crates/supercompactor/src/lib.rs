@@ -1,0 +1,4 @@
+//! supercompactor: short records of long agent sessions, for an orchestrator and a dashboard
+//! to read. It reads the transcripts that Claude Code appends to, and doesn't touch them.
+
+pub mod json;

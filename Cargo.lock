@@ -199,6 +199,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "supercompactor"
+version = "1.0.0-alpha.0"
+
+[[package]]
 name = "supercompactor-conformance"
 version = "1.0.0-alpha.0"
 dependencies = [
