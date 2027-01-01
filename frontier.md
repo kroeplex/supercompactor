@@ -74,3 +74,5 @@ Rust finds a session and indexes its transcripts. From here to 1.0:
   The suite also runs against `blank`.
 - It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
   it tells whether all that came since is routine.
+- It tells the model what a window is about, with the subject's topics, makes the call by
+  whatever command is given, and turns the answer into records.
