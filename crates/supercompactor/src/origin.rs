@@ -61,6 +61,27 @@ impl Origin {
     }
 }
 
+/// Whether a line's record says that it was read from somewhere, but not where or when in a way that
+/// can be read.
+pub fn is_unclear(line: &LogLine) -> bool {
+    let record = Object::parse(&line.text);
+    let source = record
+        .as_ref()
+        .and_then(|record| record.get("source"))
+        .filter(|source| !source.is_null());
+
+    source.is_some_and(|source| {
+        let session = source
+            .object()
+            .and_then(|source| source.get("session"))
+            .filter(|session| !session.is_null());
+
+        Origin::of_line(0, line).is_none_or(|origin| {
+            origin.written.is_none() || (session.is_some() && origin.session.is_none())
+        })
+    })
+}
+
 /// The IDs of a session's transcripts, as its marks and the records that were read from it name
 /// them.
 pub fn named(session: &Text, origins: &[Origin], marks: &Marks<'_>) -> BTreeSet<Text> {

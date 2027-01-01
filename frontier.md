@@ -69,9 +69,10 @@ The suite covers every command, and the Rust has all of them but `drive`. From h
 - It reads a session's turns, after a message, within a time range or up to a size, as
   they're printed for a model.
 - The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
-  `snapshot`, `status`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`,
+  `log`, `snapshot`, `status`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`,
   and `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a session
-  that was stopped. The suite also runs against all of them.
+  that was stopped. The suite also runs against all of them but `log`, which the Python doesn't
+  have.
 - It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
   like a stopped reply's.
 - It tells a command of each new stop, also if the program that recorded it died before that.

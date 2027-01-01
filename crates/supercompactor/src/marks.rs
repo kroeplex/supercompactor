@@ -9,16 +9,14 @@ mod decision;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use chrono::DateTime;
 use chrono::TimeDelta;
 use chrono::Utc;
-use sha2::Digest;
-use sha2::Sha256;
 
 use crate::holding::Holding;
 use crate::holding::Unsure;
+use crate::log;
 use crate::log::Log;
 use crate::log::LogLine;
 use crate::log::UnreadableLog;
@@ -92,20 +90,15 @@ impl Entry<'_> {
             .zip(other.written)
             .is_some_and(|(written, other)| written >= other);
 
-        let log = |entry: &Self| entry.line.map(|line| Arc::clone(&line.place.log));
+        let log = |entry: &Self| entry.line.map(|line| &line.place.log);
 
         is_later || log(self) == log(other)
     }
 }
 
-/// What tells this from any other: for a line, it's what a clear lists its record by.
+/// What tells this from any other.
 fn digest(contents: &[u8]) -> Option<Text> {
-    let digest: String = Sha256::digest(contents)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-
-    Text::parse(&digest)
+    Text::parse(&log::digest(contents))
 }
 
 /// What tells these records of a mark from any others, whatever branches they're on, or `None` if
@@ -541,7 +534,7 @@ impl<'a> Marks<'a> {
             is_readable,
             holding: line
                 .filter(|_| is_holding)
-                .and_then(|line| digest(&line.text)),
+                .and_then(|line| Text::parse(&line.name())),
         });
     }
 

@@ -14,6 +14,7 @@ use crate::git::GitError;
 use crate::log;
 use crate::log::LinePlace;
 use crate::log::LogLine;
+use crate::log::LogName;
 
 /// Why there's no telling what was added.
 #[derive(Debug, thiserror::Error)]
@@ -22,7 +23,7 @@ pub enum UnreadableStream {
     Rewritten { commit: Arc<str>, log: String },
 
     #[error("git can't read {0}")]
-    Lost(Arc<str>),
+    Lost(LogName),
 
     #[error("{0} isn't a JSON object")]
     NotAnObject(LinePlace),
@@ -47,8 +48,7 @@ type Sizes<'a> = BTreeMap<&'a str, usize>;
 struct Addition<'a> {
     change: &'a Change,
 
-    /// What the log is called in an error, such as `alpha/log.jsonl on main`.
-    log: Arc<str>,
+    log: LogName,
 
     /// The log as the commit left it, if neither it nor a later one did anything but add lines.
     contents: &'a [u8],
@@ -129,8 +129,11 @@ fn additions<'a>(
     // The last one first, as each ends where the next one starts.
     for change in changes.iter().rev() {
         let path = change.path.as_str();
-        let log: Arc<str> = format!("{path} on {branch}").into();
-        let lost = || UnreadableStream::Lost(Arc::clone(&log));
+        let log = LogName {
+            path: path.into(),
+            branch: branch.into(),
+        };
+        let lost = || UnreadableStream::Lost(log.clone());
 
         let start = match &change.before {
             Some(id) => *sizes.get(id.as_str()).ok_or_else(lost)?,
