@@ -69,17 +69,6 @@ def test_find_session__reads_a_record_with_half_a_character(tmp_path: Path) -> N
     assert claude_code.find_session('local_1', tmp_path).cli_session_id == 'a'
 
 
-def test_find_session__skips_unreadable_records(tmp_path: Path) -> None:
-    write_session(tmp_path, 'good', sessionId='local_1', cliSessionId='b')
-    broken = tmp_path / 'broken' / 'org' / 'local_1.json'
-    broken.parent.mkdir(parents=True)
-    broken.write_text('{"sessionId": ')
-    assert claude_code.find_session('local_1', tmp_path).cli_session_id == 'b'
-    broken.rename(tmp_path / 'broken' / 'org' / 'local_2.json')
-    with pytest.raises(LookupError, match='1 found'):
-        claude_code.find_session('local_2', tmp_path)
-
-
 def test_list_transcripts__oldest_first_skipping_missing(tmp_path: Path) -> None:
     sessions_dir, projects_dir, old, current = write_history(tmp_path, [])
     session = claude_code.find_session('local_1', sessions_dir)
@@ -120,7 +109,7 @@ def test_find_session__in_other_profiles(support: Path) -> None:
     # A profile added while a process runs is found by its next look.
     write_session(second, 'account-2', sessionId='local_2', title='in second')
     assert claude_code.find_session('local_2').title == 'in second'
-    with pytest.raises(LookupError, match=r'in .*/Claude\*/claude-code-sessions \(0'):
+    with pytest.raises(LookupError, match=r'in .*/Claude\*/claude-code-sessions$'):
         claude_code.find_session('local_3')
     with pytest.raises(LookupError):
         claude_code.find_session('local_2', main)
@@ -139,12 +128,6 @@ def test_find_session__the_most_recently_active_of_two_profiles(
             lastActivityAt=2 if name == latest else 1,
         )
     assert claude_code.find_session('local_1').title == latest
-
-
-def test_find_session__skips_a_record_with_a_malformed_id(tmp_path: Path) -> None:
-    write_session(tmp_path, 'account', sessionId='local_1', priorCliSessionIds=['../x'])
-    with pytest.raises(LookupError):
-        claude_code.find_session('local_1', tmp_path)
 
 
 def test_list_transcripts__none_yet(tmp_path: Path) -> None:
@@ -931,6 +914,13 @@ def test_read_stops__a_subagent_s_are_delegated(tmp_path: Path) -> None:
         [([], True, False)],
         (claude_code.Refusal('r1', '2026-12-01T12:00:01.000Z', 'agent-x'),),
     )
+
+
+def test_read_flags__a_workflow_s_subagent(tmp_path: Path) -> None:
+    transcript = write_transcript(tmp_path, 'a', [prompt('u1', 'Hi'), reply('a1')])
+    write_transcript(tmp_path, 'a/subagents/agent-x', [reply('a2')])
+    write_transcript(tmp_path, 'a/subagents/workflows/w1/agent-y', [refusal('r1')])
+    assert claude_code.read_flags([transcript]).state == 'contaminated'
 
 
 def test_read_stops__what_starts_a_turn(tmp_path: Path) -> None:

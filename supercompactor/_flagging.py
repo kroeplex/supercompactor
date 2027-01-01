@@ -627,13 +627,11 @@ def find_holds(
 
 
 def _list_named_transcripts(session: str, sessions_dir: Path | None) -> list[str]:
-    """A session's transcripts' IDs, as its record on this machine names them, or
-    none if it isn't here. They hold even if their files can't be found."""
+    """A session's transcripts' IDs, as its records on this machine name them, or
+    none if it isn't here."""
     try:
-        found = claude_code.find_session(session, sessions_dir)
-        current = [found.cli_session_id] if found.cli_session_id else []
-        transcripts = [*(found.prior_cli_session_ids or ()), *current]
-    except LookupError, ValueError:
+        transcripts = claude_code.list_known_transcripts(session, sessions_dir)
+    except ValueError:
         transcripts = []
     return transcripts
 
@@ -643,8 +641,9 @@ def list_transcript_ids(
     raw_records: Sequence[dict[str, object]],
     sessions_dir: Path | None = None,
 ) -> list[str]:
-    """A session's transcripts' IDs, as its record on this machine, its flag's
-    stops and the records drive read from it name them, sorted."""
+    """A session's transcripts' IDs, as its records on this machine, its flag's
+    stops and the records drive read from it name them, sorted. A record of the
+    session's that can't be read is left out."""
     return sorted(
         {
             *_list_named_transcripts(session, sessions_dir),

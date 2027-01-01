@@ -237,6 +237,27 @@ async def test_wait__falls_back_to_the_session_id_without_a_session_file_value(
     assert len(botwatch.commands) == 1
 
 
+@pytest.mark.parametrize('breaks', ['before', 'during'])
+async def test_wait__fails_on_a_broken_session_record(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path, breaks: str
+) -> None:
+    """Even beside another, as it could name the transcript to watch."""
+    options = dataclasses.replace(_make_options(tmp_path, [*READ]), poll_seconds=0)
+    assert options.sessions_dir is not None
+    _write_config(options.state, _get_transcript(options, 'b'))
+    botwatch = patch_botwatch(mocker, FakeRun(hangs=True))
+    record = write_session(options.sessions_dir, 'other', sessionId='local_1')
+    if breaks == 'before':
+        record.write_text('{')
+    task = asyncio.create_task(_wait.wait(options))
+    while breaks == 'during' and not botwatch.processes:
+        await asyncio.sleep(0)
+    record.write_text('{')
+    with pytest.raises(OSError, match='isn\'t a session record'):
+        await task
+    assert all(process.killed for process in botwatch.processes)
+
+
 async def test_wait__raises_what_the_check_raises(
     mocker: pytest_mock.MockerFixture, tmp_path: Path
 ) -> None:

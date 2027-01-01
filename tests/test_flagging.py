@@ -532,14 +532,11 @@ def test_leave_out_held(tmp_path: Path) -> None:
 
 
 def test_leave_out_held__transcripts_that_cant_be_found(tmp_path: Path) -> None:
-    """The session's record names them, whatever became of their files."""
-    write_session(
-        tmp_path,
-        'account',
-        sessionId='local_1',
-        cliSessionId='current',
-        priorCliSessionIds=['earlier'],
-    )
+    """Each of the session's records that can be read names some, whatever became of
+    their files."""
+    write_session(tmp_path, 'old', sessionId='local_1', cliSessionId='earlier')
+    write_session(tmp_path, 'new', sessionId='local_1', cliSessionId='current')
+    write_session(tmp_path, 'broken', sessionId='local_1').write_text('{')
     raw = [
         json.loads(_at_time(_flag('contaminated', _refused('r1', 40)), 41).to_json()),
         _summary('2026-12-01T12:55:00Z', 'earlier'),

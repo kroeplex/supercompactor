@@ -61,18 +61,24 @@ def _read_candidates(path: Path) -> Iterator[dict[str, object]]:
                 yield _turns.parse_line(line)
 
 
+def _list_below(directory: Path) -> Iterator[Path]:
+    """The transcripts in a directory and in those below it, in no order."""
+    for name in _sessions.list_names(directory):
+        if name.endswith('.jsonl'):
+            yield directory / name
+        else:
+            # A file has nothing below it.
+            yield from _list_below(directory / name)
+
+
 def list_subagent_transcripts(transcript: Path) -> list[Path]:
-    """A transcript's subagents' own transcripts, by name.
+    """A transcript's subagents' own transcripts, by path. A workflow keeps those of
+    its subagents in a directory of their own, below the others.
 
     Raises:
-        OSError: Their directory can't be read.
+        OSError: A directory they could be in can't be read.
     """
-    directory = transcript.parent / transcript.stem / 'subagents'
-    return sorted(
-        directory / name
-        for name in _sessions.list_names(directory)
-        if name.endswith('.jsonl')
-    )
+    return sorted(_list_below(transcript.parent / transcript.stem / 'subagents'))
 
 
 def _list_refusals(transcripts: Sequence[Path]) -> list[Refusal]:

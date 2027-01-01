@@ -153,17 +153,18 @@ are listed last, apart, with their type, since they may be stale.
   Support/Claude`), and those of any other profile of the app, in a `Claude*`
   directory beside it, such as one started with its own `--user-data-dir`. If
   there's more than one, such as after an account switch, the one with the
-  latest `lastActivityAt` wins; one that can't be parsed, or whose transcript
-  IDs aren't IDs, is skipped.
+  latest `lastActivityAt` wins. One that can't be read or parsed, or whose
+  transcript IDs aren't IDs, is an error, since it could be the latest.
 - **Transcripts** are found as `*/<ID>.jsonl` under `$CLAUDE_CONFIG_DIR/projects`
   (`~/.claude/projects` by default), the most recently modified if there's more
   than one. A session's transcripts are its `priorCliSessionIds` that still
   exist, then its `cliSessionId`. One that isn't found, when a directory it could
-  be in can't be read, is an error, and so is a `subagents` directory that can't
-  be read: either could hide a stopped reply. A link to a file or a directory that
-  isn't there counts as one that can't be read, since it could be on a disk that's
-  gone for now. When a transcript is found, a directory that can't be read is
-  ignored, though it could have a newer copy, so that it doesn't stop every
+  be in can't be read, is an error, and so is a directory of its subagents'
+  transcripts that can't be read: either could hide a stopped reply. A workflow's
+  subagents have a directory of their own, below the others'. A link to a file or a
+  directory that isn't there counts as one that can't be read, since it could be on
+  a disk that's gone for now. When a transcript is found, a directory that can't be
+  read is ignored, though it could have a newer copy, so that it doesn't stop every
   session. What needs only the current one, as `transcript` without `--all` does,
   doesn't look for the others.
 - **Rewinds:** rewinding a session starts a new transcript that copies the old
@@ -244,13 +245,13 @@ are listed last, apart, with their type, since they may be stale.
   stop, or from 1970 if a stop's time can't be read, until the clear that ends
   it. A record read from one of the session's transcripts and written during a
   hold stays out of view for good: out of `snapshot` and drive's prompts, even
-  after the clear. The session's transcripts are those that its record on this
-  machine names, even ones whose files can't be found, its flag's stops'
-  transcripts, and those its records name as read from it. While a flag holds its session, `claude-code turns` prints only
-  when it was first stopped, and once it's cleared, nothing from before the
-  clear. It reads the
-  flag from the subject's records in the store (`--subject`, and `--store` or
-  `$SUPERCOMPACTOR_STORE`). Without them, while holding is on, any stop holds
+  after the clear. The session's transcripts are those that its records on this
+  machine name, as far as they can be read, even ones whose files can't be found,
+  its flag's stops' transcripts, and those its records name as read from it.
+  While a flag holds its session, `claude-code turns` prints only when it was
+  first stopped, and once it's cleared, nothing from before the clear. It reads
+  the flag from the subject's records in the store (`--subject`, and `--store`
+  or `$SUPERCOMPACTOR_STORE`). Without them, while holding is on, any stop holds
   the session, since a person's decisions aren't known.
 - **Context** is how large a session's context was at its latest main-thread
   model request: the `input_tokens`, `cache_creation_input_tokens` and
@@ -343,7 +344,8 @@ exits 75 (`EX_TEMPFAIL`), naming that transcript, for the summarizer to wake
 and re-arm. Events the ended run reported stay unacknowledged, so the next run
 reports them again. A config with no transcript source, one it can't read, or a
 session or current transcript it can't find, isn't stale; any other error in
-the check ends the wait with it.
+the check, such as on a session's record that can't be read, ends the wait with
+it.
 
 A run's output is printed as it is and its exit status passed on, a signal's as
 128 plus its number, unless `--skip` is given and the run ended normally,
