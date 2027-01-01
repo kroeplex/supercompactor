@@ -371,14 +371,17 @@ async def test_check_subject__unreadable_records_hold_every_session(
     store = await GitStore.init(tmp_path / 'store')
     source = _record.Source(transcript='t3', session='local_3')
     await store.append([make_record(source=source)])
-    await _append_raw(store, '\n'.join([_mark('local_2'), fault]))
+    cleared = _mark('local_4', state='cleared', by='karl')
+    await _append_raw(store, '\n'.join([_mark('local_2'), cleared, fault]))
     state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
     status = await _status.check_subject(store, 'alpha', state_dir, options)
     assert {flag.session: flag.transcripts for flag in status.flags} == {
         'local_1': ('local_1-0',),
         'local_2': ('local_2-old',),
         'local_3': ('t3',),
+        'local_4': ('local_4-old',),
     }
+    assert {flag.state for flag in status.flags} == {'contaminated'}
     start = _flagging.UNKNOWN_TIME
     for flag in status.flags:
         assert flag.held and flag.unreadable
@@ -423,6 +426,37 @@ async def test_check_subject__a_log_git_cant_read(
     state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
     status = await _status.check_subject(store, 'alpha', state_dir, options)
     assert [(flag.session, flag.held) for flag in status.flags] == [('local_1', True)]
+
+
+@pytest.mark.parametrize('empty', [True, False])
+@pytest.mark.parametrize(
+    'lost', ['{}', '{}^{{tree}}', '{}:alpha', '{}:alpha/log.jsonl']
+)
+async def test_check_subject__a_branch_git_cant_read(
+    tmp_path: Path, options: _status.Options, lost: str, empty: bool
+) -> None:
+    """What the other branches say is still shown."""
+    store = await GitStore.init(tmp_path / 'store')
+    await store.append([make_record()])
+    git = ['git', '-C', str(store.path)]
+    subprocess.run([*git, 'checkout', '-q', '-b', 'other'], check=True)
+    await _append_raw(store, _mark('local_2'))
+    name = subprocess.run(
+        [*git, 'rev-parse', lost.format('main')],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    path = store.path / '.git' / 'objects' / name[:2] / name[2:]
+    path.unlink()
+    if empty:
+        path.write_bytes(b'')
+    state_dir = _write_state(tmp_path / 'states', 'alpha', session='local_1')
+    status = await _status.check_subject(store, 'alpha', state_dir, options)
+    assert {flag.session: flag.held for flag in status.flags} == {
+        'local_1': True,
+        'local_2': True,
+    }
 
 
 async def test_check_subject__an_unreadable_flag_that_was_cleared(

@@ -780,11 +780,14 @@ class GitStore:
     async def read_legible(self, subject: str) -> list[dict[str, object]]:
         """What can be read of a subject's records when :meth:`records` can't
         read them all, merged as it merges them."""
-        try:
-            logs = await self._read_logs(subject, await self.list_branches())
-        except _store.StoreError:
-            logs = {}
-        return _merge_logs([_parse_legible(log) for log in logs.values() if log])
+        logs: list[bytes | None] = []
+        with contextlib.suppress(_store.StoreError):
+            for branch, tip in (await self.list_branches()).items():
+                with contextlib.suppress(_store.StoreError):
+                    logs.extend(
+                        (await self._read_logs(subject, {branch: tip})).values()
+                    )
+        return _merge_logs([_parse_legible(log) for log in logs if log])
 
     async def read_own_records(self, subject: str) -> list[dict[str, object]]:
         """One subject's records on the branch checked out, in append order."""

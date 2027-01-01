@@ -276,6 +276,8 @@ def test_an_unreadable_flag_holds_its_session_until_cleared(
     [
         pytest.param([{'kind': 'tool-result'}], '2026-12-01T11:10:00Z', id='kind'),
         pytest.param([{'transcript': None}], '2026-12-01T11:10:00Z', id='transcript'),
+        pytest.param([{'message': 'r\ud83d'}], '2026-12-01T11:10:00Z', id='half'),
+        pytest.param([{'time': '\ud83d'}], '1970-01-01T00:00:00Z', id='half-a-time'),
         pytest.param([{'time': None}], '1970-01-01T00:00:00Z', id='no-time'),
         pytest.param([{'time': 'soon'}], '1970-01-01T00:00:00Z', id='not-a-time'),
         pytest.param([{}, 'r2'], '1970-01-01T00:00:00Z', id='one-of-two'),
@@ -313,6 +315,66 @@ def test_an_unreadable_flag__its_clear_covers_its_stops() -> None:
     assert _flagging.update('alpha', 'local_1', found, history, 'team') is None
 
 
+def _nameless_stop(minute: int, **changes: object) -> dict[str, object]:
+    """A stop whose message can't be read."""
+    return {**_refused('r1', minute).model_dump(), 'message': None, **changes}
+
+
+def test_an_unreadable_flag__its_clear_covers_a_stop_without_a_message() -> None:
+    """A stop that can't be told by its message is by its time and transcript."""
+    (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
+    flag['evidence'] = [_nameless_stop(10)]
+    (read,) = _flagging.read_history([flag], 'local_1')
+    clear = _flag('cleared', *read.evidence, by='karl')
+    found = claude_code.Flags(
+        (claude_code.Refusal('r1', '2026-12-01T12:10:00Z', 'a'),), 'contaminated'
+    )
+    history = [read, clear]
+    assert _flagging.update('alpha', 'local_1', found, history, 'team') is None
+    later = claude_code.Flags(
+        (claude_code.Refusal('r1', '2026-12-01T12:40:00Z', 'a'),), 'contaminated'
+    )
+    marked = _flagging.update('alpha', 'local_1', later, history, 'team')
+    assert marked is not None
+    assert _flagging.is_held([*history, marked], SWITCH_ON)
+
+
+@pytest.mark.parametrize(
+    ('changes', 'start'),
+    [
+        pytest.param({}, '2026-12-01T11:45:00Z', id='with-a-time'),
+        pytest.param({'time': None}, '1970-01-01T00:00:00Z', id='without-a-time'),
+    ],
+)
+def test_an_unreadable_flag__a_later_stop_without_a_message(
+    changes: dict[str, object], start: str
+) -> None:
+    """A clear of one such stop doesn't cover a later one."""
+    (flag,) = _store(_at_time(_flag('contaminated', _refused('r1', 35)), 36))
+    flag['evidence'] = [_nameless_stop(35, **changes)]
+    (read,) = _flagging.read_history([flag], 'local_1')
+    clear = _at_time(_flag('cleared', *read.evidence, by='karl'), 40)
+    (later,) = _store(_at_time(_flag('contaminated', _refused('r2', 50)), 51))
+    later['evidence'] = [_nameless_stop(45, **changes), _refused('r2', 50).model_dump()]
+    raw = [flag, *_store(clear), later]
+    holds = _flagging.find_holds(_flagging.read_history(raw, 'local_1'), SWITCH_ON)
+    assert holds[-1] == _hold(start)
+
+
+def test_an_unreadable_flag__its_clear_is_on_its_topic() -> None:
+    (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
+    flag.update(state='quarantined', reason='secrets')
+    (read,) = _flagging.list_flags([flag])
+    assert read.reason == 'secrets'
+    assert read.topic == _flag('cleared', by='karl').topic
+
+
+def test_list_transcript_ids__leaves_out_one_that_cant_be_read(tmp_path: Path) -> None:
+    (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
+    flag['evidence'] = [{'message': 'r1'}, _nameless_stop(11)]
+    assert _flagging.list_transcript_ids('local_1', [flag], tmp_path, tmp_path) == ['a']
+
+
 def test_an_unreadable_flag__in_another_timezone() -> None:
     (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
     flag.update(state='quarantined', time='2026-12-01T16:00:00+02:00')
@@ -335,7 +397,9 @@ def test_sort_stop_times__leaves_out_what_isnt_a_time() -> None:
 def test_an_unreadable_flag__without_a_session() -> None:
     (flag,) = _store(_flag('contaminated', _refused('r1', 10)))
     del flag['session']
-    with pytest.raises(StoreError, match='doesn\'t name its session'):
+    time = flag['time']
+    named = f'its session: subject alpha, time {time}, topic contaminated_refusal_loc'
+    with pytest.raises(StoreError, match=named):
         _flagging.list_flags([flag])
 
 
@@ -407,6 +471,17 @@ def _at_time(record: _record.Record, minute: int) -> _record.Record:
                 _hold('2026-12-01T11:55:00Z'),
             ],
             id='held-again',
+        ),
+        pytest.param(
+            [
+                _at_time(_flag('contaminated', _refused('r2', 50)), 51),
+                _at_time(
+                    _flag('contaminated', _refused('r2', 50), _refused('r1', 40)), 52
+                ),
+            ],
+            SWITCH_ON,
+            [_hold('2026-12-01T11:40:00Z')],
+            id='an-earlier-stop-found-later',
         ),
     ],
 )

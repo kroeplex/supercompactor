@@ -225,9 +225,10 @@ are listed last, apart, with their type, since they may be stale.
   record that can't be read, such as one from a newer version, stands, and holds
   its session until a person clears it. One that doesn't name its session makes
   the subject's records unreadable, as a line that isn't JSON does. To repair
-  that, commit the log without the line the error names: `read --since` that
-  commit works, while a read from before it still fails. Each hold runs
-  from an hour before its first stop, or from 1970 if a stop's time can't be
+  that, commit the log without the line or the record that the error names:
+  `read --since` that commit works, while a read from before it still fails. Two
+  records list the same stop when its message is the same or, if a message can't
+  be read, its time and transcript. Each hold runs from an hour before its first stop, or from 1970 if a stop's time can't be
   read, until the clear that ends it. A record read from one of the session's transcripts and written
   during a hold stays out of view for good: out of `snapshot` and drive's
   prompts, even after the clear. The session's transcripts are its files on
