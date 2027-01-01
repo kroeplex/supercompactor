@@ -44,6 +44,11 @@ impl<'a> Value<'a> {
         self.text().is_some_and(|own| own == text)
     }
 
+    /// Whether this is `null`.
+    pub fn is_null(self) -> bool {
+        self.0 == b"null"
+    }
+
     /// Whether this is `true`.
     pub fn is_true(self) -> bool {
         self.0 == b"true"
@@ -219,6 +224,13 @@ mod tests {
     #[test]
     fn debug_shows_the_json() {
         assert_eq!(format!("{:?}", value(r#" "hi" "#)), r#""hi""#);
+    }
+
+    #[test]
+    fn is_null_takes_nothing_else() {
+        assert!(value("null").is_null());
+        assert!(!value("\"null\"").is_null());
+        assert!(!value("0").is_null());
     }
 
     #[test]

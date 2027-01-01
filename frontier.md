@@ -22,11 +22,14 @@ reads needs a case, since the Rust decides in one module what each means.
 ## Next
 
 The suite covers `blank`, the commands that read and write the store, and marks.
-Besides the suite, the Rust reads a transcript's line. From here to 1.0:
+Besides the suite, the Rust finds a session and reads its transcripts' lines. From here
+to 1.0:
 
 - **The suite for `drive` and `claude-code call`,** with a stand-in for the model.
-- **What the rest shares:** the record's types, finding a session and its
-  transcripts, and whether a session is held.
+- **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
+  go into a file of their own in the suite, which the job that runs it against the
+  Python leaves out.
+- **What the rest shares:** the record's types, and whether a session is held.
 - **The store,** and beside it **transcripts:** two people, one each. Each ends in
   an alpha.
 - **Writing:** `init`, `append`, and scanning, clearing and holding marks.
@@ -54,5 +57,5 @@ Besides the suite, the Rust reads a transcript's line. From here to 1.0:
 - The conformance suite runs any `supercompactor` command from outside, and passes
   against the Python for `blank`, `init`, `append`, `read`, `needs-refs`,
   `snapshot`, and the marks that hold a session.
-- The `supercompactor` crate reads a transcript's line as the Python does, and one
-  module says what a line means.
+- The `supercompactor` crate finds a session and its transcripts, subagents' included,
+  and reads a transcript's line as the Python does. One module says what a line means.

@@ -1,0 +1,268 @@
+//! Looks at files and directories without taking one that can't be read for one that isn't
+//! there, since it could be hiding something. A link that leads nowhere counts as one that
+//! can't be read, as what it leads to may be on a disk that isn't there just now.
+
+use std::ffi::OsStr;
+use std::io;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+/// A file or a directory that can't be read, so what it holds isn't known.
+#[derive(Debug, thiserror::Error)]
+#[error("reading {}: {error}", path.display())]
+pub struct Unreadable {
+    pub path: PathBuf,
+
+    /// What failed.
+    pub error: io::Error,
+}
+
+/// Somewhere to look for a file or a directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Place {
+    path: PathBuf,
+
+    /// The path, or one above it, that a directory was seen to hold, or an empty path if none
+    /// was. Once that's gone, what was in it may have been moved rather than deleted.
+    known: PathBuf,
+}
+
+impl Place {
+    /// A place of which nothing is known.
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            known: PathBuf::new(),
+        }
+    }
+
+    /// The place with this name in it.
+    pub fn join(&self, name: impl AsRef<Path>) -> Self {
+        Self {
+            path: self.path.join(name),
+            known: self.known.clone(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The last part of its path.
+    pub fn name(&self) -> &OsStr {
+        self.path.file_name().unwrap_or_default()
+    }
+
+    /// What could be hiding something here, where a look found nothing and failed with
+    /// `kind`. `None` if nothing is here for certain.
+    fn hidden_by(&self, kind: ErrorKind) -> Option<&Path> {
+        let none = Path::new("");
+
+        let nearest = self
+            .path
+            .ancestors()
+            .find(|ancestor| ancestor.symlink_metadata().is_ok())
+            .unwrap_or(none);
+
+        let leads_nowhere = nearest != none && nearest.metadata().is_err();
+
+        // It wasn't here, and now it is.
+        let has_come = nearest == self.path && kind == ErrorKind::NotFound;
+
+        if nearest.starts_with(&self.known) {
+            (leads_nowhere || has_come).then_some(nearest)
+        } else {
+            Some(&self.known)
+        }
+    }
+
+    /// What a look here gave, or `None` if nothing is here. A file has nothing in it, as a
+    /// directory that isn't there has.
+    fn unless_missing<T>(&self, look: io::Result<T>) -> Result<Option<T>, Unreadable> {
+        look.map(Some).or_else(|error| {
+            let is_missing = matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+
+            let hiding = if is_missing {
+                self.hidden_by(error.kind())
+            } else {
+                Some(self.path())
+            };
+
+            hiding.map_or(Ok(None), |path| {
+                Err(Unreadable {
+                    path: path.to_path_buf(),
+                    error,
+                })
+            })
+        })
+    }
+
+    /// The places that the directory here holds, sorted: none if there's no directory.
+    pub fn inside(&self) -> Result<Vec<Self>, Unreadable> {
+        let listed: io::Result<Vec<PathBuf>> = self
+            .path
+            .read_dir()
+            .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect());
+
+        let mut paths = self.unless_missing(listed)?.unwrap_or_default();
+        paths.sort();
+
+        Ok(paths
+            .into_iter()
+            .map(|path| Self {
+                known: path.clone(),
+                path,
+            })
+            .collect())
+    }
+
+    /// The contents of the file here, or `None` if there's no file.
+    pub fn read(&self) -> Result<Option<Vec<u8>>, Unreadable> {
+        self.unless_missing(std::fs::read(&self.path))
+    }
+
+    /// When the file here, which was seen, was last written to.
+    pub fn modified(&self) -> Result<SystemTime, Unreadable> {
+        self.path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .map_err(|error| Unreadable {
+                path: self.path.clone(),
+                error,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testing;
+
+    /// The place at `path`, which a directory was seen to hold.
+    fn seen(path: &Path) -> Place {
+        Place {
+            path: path.to_path_buf(),
+            known: path.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn inside_is_sorted_and_knows_of_each_place() {
+        let tree = tempfile::tempdir().unwrap();
+        let second = testing::write(&tree.path().join("b.jsonl"), "");
+        let first = testing::write(&tree.path().join("a.jsonl"), "");
+
+        assert_eq!(
+            Place::new(tree.path()).inside().unwrap(),
+            [seen(&first), seen(&second)]
+        );
+    }
+
+    #[test]
+    fn join_keeps_what_is_known() {
+        let project = seen(Path::new("/srv/project"));
+        let transcript = project.join("a.jsonl");
+
+        assert_eq!(transcript.path(), Path::new("/srv/project/a.jsonl"));
+        assert_eq!(transcript.name(), "a.jsonl");
+        assert_eq!(transcript.known, project.known);
+    }
+
+    #[test]
+    fn unless_missing_finds_nothing_where_nothing_is() {
+        let tree = tempfile::tempdir().unwrap();
+        let file = testing::write(&tree.path().join("notes.txt"), "Notes");
+        let known = seen(tree.path());
+
+        for name in ["gone", "gone/deeper", "notes.txt/deeper"] {
+            assert!(known.join(name).inside().unwrap().is_empty(), "{name}");
+            assert_eq!(known.join(name).read().unwrap(), None, "{name}");
+        }
+
+        assert!(seen(&file).inside().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unless_missing_fails_once_a_known_place_is_gone() {
+        let tree = tempfile::tempdir().unwrap();
+        let project = seen(&tree.path().join("project"));
+
+        for place in [project.clone(), project.join("subagents")] {
+            assert_eq!(place.inside().unwrap_err().path, project.path);
+            assert_eq!(place.read().unwrap_err().path, project.path);
+        }
+
+        assert!(project.modified().is_err());
+    }
+
+    #[test]
+    fn unless_missing_fails_if_something_is_here_by_now() {
+        let tree = tempfile::tempdir().unwrap();
+        let missing = io::Result::<()>::Err(ErrorKind::NotFound.into());
+
+        assert!(seen(tree.path()).unless_missing(missing).is_err());
+    }
+
+    #[test]
+    fn read_gives_the_contents() {
+        let tree = tempfile::tempdir().unwrap();
+        let file = testing::write(&tree.path().join("notes.txt"), "Notes");
+
+        assert_eq!(seen(&file).read().unwrap().unwrap(), b"Notes");
+        assert!(seen(&file).modified().is_ok());
+    }
+
+    #[test]
+    fn unreadable_names_the_path() {
+        let tree = tempfile::tempdir().unwrap();
+        let failed = seen(tree.path()).read().unwrap_err();
+
+        assert_eq!(failed.path, tree.path());
+        assert!(
+            failed
+                .to_string()
+                .starts_with(&format!("reading {}: ", tree.path().display()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unless_missing_fails_behind_a_link_that_leads_nowhere() {
+        let tree = tempfile::tempdir().unwrap();
+        let file = testing::write(&tree.path().join("notes.txt"), "Notes");
+        let link = tree.path().join("link");
+
+        for target in [tree.path().join("unmounted"), file.join("through/a/file")] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            for place in [Place::new(&link), seen(tree.path()).join("link")] {
+                assert_eq!(place.inside().unwrap_err().path, link);
+                assert_eq!(place.read().unwrap_err().path, link);
+                assert_eq!(place.join("deeper").inside().unwrap_err().path, link);
+                assert_eq!(place.join("a.json").read().unwrap_err().path, link);
+                assert!(place.modified().is_err());
+            }
+
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unless_missing_fails_in_a_directory_that_cant_be_read() {
+        let tree = tempfile::tempdir().unwrap();
+        let directory = tree.path().join("project");
+        testing::write(&directory.join("a.jsonl"), "");
+
+        if let Some(_locked) = testing::Locked::new(&directory) {
+            let place = seen(tree.path()).join("project");
+
+            assert!(place.inside().is_err());
+            assert!(place.join("gone").inside().is_err());
+            assert!(place.join("gone.json").read().is_err());
+        }
+    }
+}
