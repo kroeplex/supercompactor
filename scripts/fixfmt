@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 ##
-## `scripts/fixfmt`: Auto-format the codebase with isort and black.
+## `scripts/fixfmt`: Auto-format the codebase with isort, black and
+## cargo fmt.
 ##
 ## > [!WARNING]
 ## > This modifies files in place; commit any unsaved changes first.
@@ -17,6 +18,9 @@ _main() {
 
   base::show_banner 'Applying black ...'
   poetry run black .
+
+  base::show_banner 'Applying cargo fmt ...'
+  cargo fmt --all
 
   base::show_banner 'Done.'
 }
