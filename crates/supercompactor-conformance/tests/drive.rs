@@ -375,6 +375,27 @@ fn drive_follows_a_subject_to_another_transcript() {
     });
 }
 
+/// A subject can get another session while a call on its last one runs. That one is read next.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn drive_goes_on_in_a_session_that_it_gets_during_a_call() {
+    Harness::test(|harness| {
+        let driven = Driven::new(harness, &turns(2), Some("a1"));
+        driven.answer(1, &driven.answer_once("go"));
+        let drive = driven.start(&[]);
+        driven.wait_for_calls(1);
+
+        Session::new(harness, "local_2", &turn(5));
+        driven.states.write("alpha", "session", "local_2");
+        harness.write("go", "");
+        driven.wait_for("cursor", Some("a5"));
+
+        drive::stop(drive);
+
+        assert_eq!(driven.prompts().len(), 2);
+    });
+}
+
 /// A mark stays with its session. A subject that has moved on to another one is summarized.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]

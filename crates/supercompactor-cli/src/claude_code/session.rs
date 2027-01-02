@@ -25,22 +25,31 @@ pub struct DirectoryArguments {
 }
 
 impl DirectoryArguments {
+    /// Where the app's records are.
+    pub fn records(&self, environment: &Environment) -> anyhow::Result<Records> {
+        Ok(match &self.sessions_dir {
+            Some(directory) => Records::Directory(directory.clone()),
+            None => Records::of(environment)?,
+        })
+    }
+
+    /// Where the transcripts are.
+    pub fn projects(&self, environment: &Environment) -> anyhow::Result<Projects> {
+        Ok(match &self.projects_dir {
+            Some(directory) => Projects(directory.clone()),
+            None => Projects::of(environment)?,
+        })
+    }
+
     /// A session, and a listing of the transcripts that there are.
     pub fn find(
         &self,
         environment: &Environment,
         session: &Id,
     ) -> anyhow::Result<(Session, Listing)> {
-        let records = match &self.sessions_dir {
-            Some(directory) => Records::Directory(directory.clone()),
-            None => Records::of(environment)?,
-        };
-        let projects = match &self.projects_dir {
-            Some(directory) => Projects(directory.clone()),
-            None => Projects::of(environment)?,
-        };
+        let session = self.records(environment)?.find(session)?;
 
-        Ok((records.find(session)?, projects.list()?))
+        Ok((session, self.projects(environment)?.list()?))
     }
 
     /// Brings the indexes of the session's transcripts up to date, and gives them, the oldest

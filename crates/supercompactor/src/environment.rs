@@ -19,6 +19,7 @@ pub enum System {
 }
 
 /// What a program's surroundings say, which a test can make up.
+#[derive(Clone)]
 pub struct Environment {
     pub system: System,
     pub home: Option<PathBuf>,

@@ -13,21 +13,18 @@ and when anything about a stopped session is in doubt, it holds the session.
 
 ## In view
 
-**`drive`'s loop,** the last command that's left. It follows every subject's session, has a
-model write the records, and adds them to the store. Its parts are there: what it reads next,
-what the model gets, the call, and the state directory.
+**What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable` and `log` are there. Any
+ID of a session, `since` in `status`, and the names are next, then the settings for every
+subject, `pause` and `resume`, and `drive --check`.
 
 ## Next
 
-The suite covers every command, and the Rust has all of them but `drive`. From here to 1.0:
+The suite covers every command, and the Rust has all of them. From here to 1.0:
 
 - **Tests for what only 1.0 promises of `drive`,** beside those of the other commands.
-- **What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable` is there. Any ID of a
-  session, `since` in `status`, and the names are next, then `log`, the settings for every
-  subject, `pause` and `resume`, and `drive --check`.
-- **The first alpha,** with every command but `drive`. Its versions are the first to write to
+- **The first alpha.** Its versions are the first to write to
   a store that the Python reads too, so the Python is released as 0.1.0 before it.
-- **A beta,** once `drive` is in.
+- **A beta,** once `drive` has run beside the Python on real sessions.
 - **A week on a real fleet,** then the switch and 1.0.0.
 
 ## Further out
@@ -70,9 +67,9 @@ The suite covers every command, and the Rust has all of them but `drive`. From h
   they're printed for a model.
 - The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
   `log`, `snapshot`, `status`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`,
-  and `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a session
-  that was stopped. The suite also runs against all of them but `log`, which the Python doesn't
-  have.
+  and `claude-code`'s `transcript`, `stops`, `turns`, `call` and `drive`. `turns` holds back a
+  session that was stopped. The suite also runs against all of them but `log`, which the Python
+  doesn't have.
 - It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
   like a stopped reply's.
 - It tells a command of each new stop, also if the program that recorded it died before that.
@@ -82,5 +79,10 @@ The suite covers every command, and the Rust has all of them but `drive`. From h
   whatever command is given, and turns the answer into records.
 - It reads and writes a subject's state directory, and tells whether a program drives it.
 - It reads a subject's settings, and sets the order and the pace of the model calls.
+- It drives every subject: it waits for the next turn of each session, and has the model summarize
+  what's new.
+- What came of a call is kept in the state directory until it's carried out, so that neither a stop
+  nor an answer is lost if the store can't be added to, or if `drive` dies. `moves.jsonl` there says
+  when and why the cursor moved, and from where to where.
 - `scripts/release` releases the Rust version from `v1`, and GitHub builds the binaries for macOS
   and Linux.

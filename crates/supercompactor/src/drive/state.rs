@@ -39,6 +39,12 @@ pub const STOPPED: &str = "driver-stopped";
 /// is read. If it's there after a restart, a call was cut off.
 pub const CALLING: &str = "driver-calling";
 
+/// What came of that call, from then until it has been carried out.
+pub const OUTCOME: &str = "driver-outcome";
+
+/// A line for each time that the cursor moved: when, from where, to where, and why.
+pub const MOVES: &str = "moves.jsonl";
+
 /// A line for each model call.
 pub const USAGE: &str = "usage.jsonl";
 
