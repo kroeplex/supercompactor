@@ -146,14 +146,16 @@ fn why_not(state: &StateDirectory) -> Result<Option<String>, StateError> {
     })
 }
 
-/// The state directories that have settings, or that can't be looked at. Any other directory
-/// with settings is said to be left out.
+/// The state directories that have settings, or that can't be looked at. One without them counts too
+/// for as long as it has what came of a call, which could be a stop. Any other directory with
+/// settings is said to be left out.
 fn find(shared: &Shared<'_>) -> Result<Vec<StateDirectory>, Unreadable> {
-    let has_settings = |place: &Place| !matches!(place.join(state::CONFIG).read(), Ok(None));
+    let has = |place: &Place, name| !matches!(place.join(name).read(), Ok(None));
+    let is_driven = |place: &&Place| has(place, state::CONFIG) || has(place, state::OUTCOME);
     let places = Place::new(&shared.options.states).inside()?;
     let mut states = Vec::new();
 
-    for place in places.iter().filter(|place| has_settings(place)) {
+    for place in places.iter().filter(is_driven) {
         match StateDirectory::new(place.path()) {
             Some(state) => states.push(state),
             None => shared.leave_out(&place.name().to_string_lossy(), "that's not a subject's ID"),
@@ -406,6 +408,21 @@ mod tests {
 
         assert!(!is_read(&world, "alpha"));
         assert_eq!(world.prompts().len(), 2);
+    }
+
+    #[test]
+    fn run_carries_out_what_came_of_a_call_on_a_subject_without_settings() {
+        let world = world(NOTHING);
+        world.write(state::CALLING, "m4");
+        world.write(state::OUTCOME, "{");
+        world.remove(state::CONFIG);
+
+        run_while(&world, || {
+            wait_until("it's carried out", || !world.has(state::OUTCOME));
+        });
+
+        assert_eq!(world.marked(), [["call"]]);
+        assert_eq!(world.prompts(), [""; 0]);
     }
 
     #[test]
