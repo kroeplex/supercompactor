@@ -14,6 +14,38 @@ use crate::clock;
 /// been asleep meanwhile.
 const STEP: Duration = Duration::from_secs(1);
 
+/// How often something is done during a wait that can take long.
+const EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
+
+/// Tells when that's due, since a wait began.
+#[derive(Debug)]
+pub struct Meanwhile {
+    next: Duration,
+}
+
+impl Meanwhile {
+    pub fn start() -> Self {
+        Self {
+            next: clock::now().saturating_add(EVERY),
+        }
+    }
+
+    /// Whether it's due now. If so, it's due again only after as long.
+    pub fn is_due(&mut self) -> bool {
+        let is_due = clock::now() >= self.next;
+
+        if is_due {
+            *self = Self::start();
+        }
+
+        is_due
+    }
+}
+
 /// What `mutex` holds. What another thread left of it when it panicked is still right.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -186,8 +218,14 @@ impl Calls {
     }
 
     /// Waits for the turn to make a call, and for the account to have recovered. Those that
-    /// asked first come first. Gives `None` once `is_over` says so.
-    pub fn wait_for_turn(&self, is_over: impl Fn() -> bool) -> Option<Turn<'_>> {
+    /// asked first come first. Gives `None` once `is_over` says so. As it can take long, `act` is
+    /// done now and then meanwhile, which costs nobody the place in the line.
+    pub fn wait_for_turn(
+        &self,
+        is_over: impl Fn() -> bool,
+        mut act: impl FnMut(),
+    ) -> Option<Turn<'_>> {
+        let mut meanwhile = Meanwhile::start();
         let mut line = lock(&self.line);
         let ticket = line.next_ticket;
         line.next_ticket += 1;
@@ -206,6 +244,12 @@ impl Calls {
                 .moved
                 .wait_timeout(line, time)
                 .map_or_else(|error| error.into_inner().0, |(line, _)| line);
+
+            if meanwhile.is_due() {
+                drop(line);
+                act();
+                line = lock(&self.line);
+            }
         }
 
         // It can have been over for only a moment.
@@ -330,7 +374,7 @@ mod tests {
                 let (calls, running, most, order) = (&calls, &running, &most, &order);
 
                 scope.spawn(move || {
-                    let _turn = calls.wait_for_turn(|| false).unwrap();
+                    let _turn = calls.wait_for_turn(|| false, || {}).unwrap();
                     lock(order).push(number);
                     most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     std::thread::sleep(SHORT);
@@ -345,13 +389,64 @@ mod tests {
     }
 
     #[test]
+    fn is_due_tells_only_once_each_time() {
+        let mut meanwhile = Meanwhile::start();
+
+        for _ in 0..2 {
+            assert!(!meanwhile.is_due());
+
+            std::thread::sleep(EVERY);
+
+            assert!(meanwhile.is_due());
+        }
+    }
+
+    #[test]
+    fn wait_for_turn_acts_now_and_then_and_keeps_its_place() {
+        let calls = calls(1, LONG);
+        let acted = AtomicUsize::new(0);
+        let order = Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            let turn = calls.wait_for_turn(|| false, || {}).unwrap();
+
+            for name in ["first", "second"] {
+                let (calls, acted, order) = (&calls, &acted, &order);
+
+                scope.spawn(move || {
+                    let act = || {
+                        // That takes the line, so nobody is kept from it.
+                        calls.resume();
+                        acted.fetch_add(1, Ordering::Relaxed);
+                    };
+                    let _turn = calls.wait_for_turn(|| false, act).unwrap();
+
+                    lock(order).push(name);
+                });
+
+                // So that they ask in this order, and act in turns.
+                std::thread::sleep(EVERY / 2);
+            }
+
+            // The first has acted once more than the second.
+            while acted.load(Ordering::Relaxed) < 3 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            drop(turn);
+        });
+
+        assert_eq!(*lock(&order), ["first", "second"]);
+    }
+
+    #[test]
     fn wait_for_turn_waits_for_the_account() {
         // Long enough to tell a pause from one twice as long, however busy the computer is.
         let pause = Duration::from_millis(500);
         let calls = calls(1, pause);
         let waited = || {
             let before = clock::now();
-            drop(calls.wait_for_turn(|| false).unwrap());
+            drop(calls.wait_for_turn(|| false, || {}).unwrap());
 
             clock::now() - before
         };
@@ -376,12 +471,12 @@ mod tests {
         let pause = Duration::from_millis(500);
         let calls = calls(3, pause);
         let turns: Vec<Turn<'_>> = (0..3)
-            .map(|_| calls.wait_for_turn(|| false).unwrap())
+            .map(|_| calls.wait_for_turn(|| false, || {}).unwrap())
             .collect();
         let before = clock::now();
 
         std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| calls.wait_for_turn(|| false).is_some());
+            let waiting = scope.spawn(|| calls.wait_for_turn(|| false, || {}).is_some());
 
             for turn in turns {
                 calls.pause();
@@ -409,25 +504,25 @@ mod tests {
 
         // Another call is being made.
         let busy = calls(1, LONG);
-        let _turn = busy.wait_for_turn(|| false).unwrap();
+        let _turn = busy.wait_for_turn(|| false, || {}).unwrap();
 
-        assert!(busy.wait_for_turn(once()).is_none());
+        assert!(busy.wait_for_turn(once(), || {}).is_none());
 
         // The account has failed.
         let paused = calls(1, LONG);
         paused.pause();
 
-        assert!(paused.wait_for_turn(once()).is_none());
+        assert!(paused.wait_for_turn(once(), || {}).is_none());
 
         // It's over for good, though it would be this one's turn.
-        assert!(calls(1, LONG).wait_for_turn(|| true).is_none());
+        assert!(calls(1, LONG).wait_for_turn(|| true, || {}).is_none());
     }
 
     #[test]
     fn wait_for_turn_gives_up_once_its_asked_to_end() {
         for is_account in [false, true] {
             let (calls, shutdown) = (calls(1, LONG), Shutdown::new(LONG));
-            let turn = (!is_account).then(|| calls.wait_for_turn(|| false).unwrap());
+            let turn = (!is_account).then(|| calls.wait_for_turn(|| false, || {}).unwrap());
 
             if is_account {
                 calls.pause();
@@ -437,7 +532,9 @@ mod tests {
 
             std::thread::scope(|scope| {
                 let waiting: Vec<_> = (0..8)
-                    .map(|_| scope.spawn(|| calls.wait_for_turn(|| shutdown.is_asked()).is_none()))
+                    .map(|_| {
+                        scope.spawn(|| calls.wait_for_turn(|| shutdown.is_asked(), || {}).is_none())
+                    })
                     .collect();
                 std::thread::sleep(SHORT);
                 shutdown.ask();

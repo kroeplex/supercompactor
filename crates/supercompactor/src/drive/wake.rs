@@ -427,6 +427,30 @@ impl Driven<'_> {
         Ok(turn)
     }
 
+    /// Marks the session for replies that were stopped while the subject waits, as that can take an
+    /// hour, and a person has to hear of them before. `known` is how many there were the last time. If
+    /// it fails, it's tried again the next time, and whatever comes after the wait says why.
+    pub fn look_for_stops(&self, known: &mut Option<usize>) {
+        let looked = self.session().and_then(|session| {
+            let indexes = self.read_indexes(&session)?;
+            let history = History::of(&indexes);
+            let stops = history.stops().stops.len();
+
+            if *known != Some(stops) {
+                // Nothing is written for a subject that was removed.
+                self.locked.check()?;
+                self.update_mark(&audience(&self.config()), &session, &history, None, None)?;
+                *known = Some(stops);
+            }
+
+            Ok(())
+        });
+
+        if let Err(error) = looked {
+            log::debug!("{}: {}", self.state().subject(), describe(&error));
+        }
+    }
+
     /// Marks a session for a call on it that was stopped. That counts even if its transcripts can't be
     /// read, and if the subject was removed, as the session is still there.
     fn mark_stopped(
@@ -1013,7 +1037,12 @@ impl Driven<'_> {
 
             match self.step(turn.take())? {
                 Step::More => {}
-                Step::NeedsTurn => turn = self.shared.calls.wait_for_turn(self.is_over),
+                Step::NeedsTurn => {
+                    let mut known = None;
+                    let look = || self.look_for_stops(&mut known);
+
+                    turn = self.shared.calls.wait_for_turn(self.is_over, look);
+                }
                 Step::Woken(woken) => break Ok(woken),
             }
         }
@@ -1716,7 +1745,7 @@ mod tests {
 
             // This comes while it waits for its turn.
             world.write_session("t1", &turns_after_old_stop());
-            let turn = driven.shared.calls.wait_for_turn(|| false);
+            let turn = driven.shared.calls.wait_for_turn(|| false, || {});
 
             assert!(matches!(driven.step(turn), Ok(Step::More)));
         });
@@ -1735,7 +1764,7 @@ mod tests {
             assert_eq!(count_told(&world), 1);
 
             // The command failed, so it's still to be told.
-            let turn = driven.shared.calls.wait_for_turn(|| false);
+            let turn = driven.shared.calls.wait_for_turn(|| false, || {});
 
             assert!(driven.step(turn).is_ok());
             assert_eq!((count_told(&world), world.prompts().len()), (1, 1));
@@ -1905,6 +1934,35 @@ mod tests {
         assert_eq!(world.prompts().len(), 1);
         assert_eq!(world.stored().len(), 1);
         assert_eq!(world.read(state::CURSOR).as_deref(), Some("m4"));
+    }
+
+    #[test]
+    fn wake_marks_a_stop_while_it_waits_for_its_turn() {
+        let world = world(&turns(), NOTHING);
+
+        world.with(|driven| {
+            let turn = driven.shared.calls.wait_for_turn(|| false, || {});
+
+            std::thread::scope(|scope| {
+                let woken = scope.spawn(|| driven.wake());
+
+                // It's in the line by then.
+                std::thread::sleep(Duration::from_secs(2));
+                world.write_session("t1", &turns_and(&[stopped_reply("m5", 3)]));
+                let started = clock::now();
+
+                while world.marked().is_empty() {
+                    assert!(clock::now() - started < Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                assert_eq!(world.prompts(), [""; 0]);
+
+                drop(turn);
+
+                assert!(is_done(&woken.join().unwrap()));
+            });
+        });
     }
 
     #[test]
