@@ -230,10 +230,8 @@ fn command(
         source,
     };
 
-    let schema = std::fs::read_to_string(&options.schema).map_err(|error| Unreadable {
-        path: options.schema.clone(),
-        error,
-    })?;
+    let schema = std::fs::read_to_string(&options.schema)
+        .map_err(|error| Unreadable::new(&options.schema, error))?;
     let instructions = std::path::absolute(&options.instructions).map_err(io)?;
     let config = std::path::absolute(&options.config_directory).map_err(io)?;
 

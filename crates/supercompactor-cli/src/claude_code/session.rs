@@ -48,7 +48,7 @@ impl DirectoryArguments {
 
     /// The session that `id` means: the app's for it, or one of its transcripts'.
     pub fn identify(&self, environment: &Environment, id: &Id) -> anyhow::Result<Session> {
-        Ok(self.records(environment)?.identify(id)?)
+        Ok(self.records(environment)?.list().identify(id)?)
     }
 
     /// Brings the indexes of the session's transcripts up to date, and gives them, the oldest

@@ -171,6 +171,7 @@ impl ReadableArguments {
         let transcripts = self
             .directories
             .records(environment)?
+            .list()
             .transcript_ids(&session.id)?;
         let history = History::of(&indexes);
 

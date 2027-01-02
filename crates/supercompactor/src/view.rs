@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::holding::Holding;
-use crate::log;
 use crate::log::AllLogs;
 use crate::log::Log;
 use crate::log::LogLine;
@@ -26,7 +25,7 @@ use crate::record::Record;
 use crate::record::State;
 use crate::record::Text;
 use crate::record::UnreadableRecord;
-use crate::session::Records;
+use crate::session::RecordListing;
 use crate::session::SessionError;
 use crate::time::Moment;
 
@@ -48,7 +47,7 @@ struct Held {
 }
 
 impl Held {
-    fn of(session: &Text, holds: Vec<Hold>, origins: &Origins, sessions: &Records) -> Self {
+    fn of(session: &Text, holds: Vec<Hold>, origins: &Origins, sessions: &RecordListing) -> Self {
         let (transcripts, error) = origins.possible(session, &holds, sessions);
 
         // While there's a doubt, only those that are named are sure to be its.
@@ -87,7 +86,7 @@ impl HeldSessions {
     pub fn of(
         logs: &AllLogs,
         holding: &Holding,
-        sessions: &Records,
+        sessions: &RecordListing,
     ) -> Result<Self, Arc<UnreadableLog>> {
         let mut holds: BTreeMap<Text, Vec<Hold>> = BTreeMap::new();
 
@@ -134,7 +133,7 @@ impl HeldSessions {
     fn were_held_at(&self, line: &LogLine) -> bool {
         let mut holds = self.0.iter().flat_map(|held| &held.holds);
 
-        match log::written(line) {
+        match line.written {
             Some(time) => holds.any(|hold| hold.covers(time)),
             None => holds.next().is_some(),
         }
@@ -147,14 +146,6 @@ fn written(line: &LogLine) -> Option<Moment> {
         Ok(record) => Some(record.time),
         Err(UnreadableRecord::Mark { legible, .. }) => legible.time.and_then(Moment::new),
         Err(_) => None,
-    }
-}
-
-/// Whether a line's record is a mark's, even one that can't be read.
-fn is_mark(line: &LogLine) -> bool {
-    match &line.record {
-        Ok(record) => matches!(record.kind, Kind::Contaminated(_)),
-        Err(error) => matches!(error, UnreadableRecord::Mark { .. }),
     }
 }
 
@@ -213,7 +204,7 @@ impl<'a> Showings<'a> {
 
         for line in log.whole()? {
             // A mark says nothing of what was read, and its session has to show as held.
-            let origin = Origin::of_line(line).filter(|_| !is_mark(line));
+            let origin = Origin::of_line(line).filter(|_| line.mark().is_none());
 
             let was_held = origin
                 .map_or(Ok(false), |origin| held.have(&origin))
@@ -337,6 +328,7 @@ mod tests {
     use chrono::Utc;
 
     use crate::log::OfBranch;
+    use crate::session::Records;
     use crate::testing;
 
     /// A record's JSON at this time on the first day, with the rest of its fields.
@@ -408,7 +400,7 @@ mod tests {
         sessions: &tempfile::TempDir,
     ) -> Result<View, Arc<UnreadableLog>> {
         let holding = testing::holding(Some(DateTime::UNIX_EPOCH));
-        let sessions = Records::Directory(sessions.path().to_path_buf());
+        let sessions = Records::Directory(sessions.path().to_path_buf()).list();
         let held = HeldSessions::of(logs, &holding, &sessions)?;
 
         View::new(alpha(), &logs.log(&alpha()), &held)
@@ -464,7 +456,7 @@ mod tests {
             ["before", "elsewhere", "not_read_from_any", marked, "after"]
         );
 
-        let sessions = Records::Directory("nowhere".into());
+        let sessions = Records::Directory("nowhere".into()).list();
         let logs = logs(&lines, &[]);
         let held = HeldSessions::of(&logs, &Holding::NEVER, &sessions).unwrap();
         let view = View::new(alpha(), &logs.log(&alpha()), &held).unwrap();
@@ -795,7 +787,7 @@ mod tests {
     #[test]
     fn of_fails_on_any_log_that_may_have_more() {
         let logs = logs(&[], &["{".to_owned()]);
-        let sessions = Records::Directory("nowhere".into());
+        let sessions = Records::Directory("nowhere".into()).list();
         let failed = HeldSessions::of(&logs, &Holding::NEVER, &sessions).unwrap_err();
 
         assert_eq!(
@@ -931,7 +923,7 @@ mod tests {
     ) -> Showing {
         let logs = logs(lines, &[]);
         let holding = testing::holding(switched_on);
-        let sessions = Records::Directory(sessions.to_path_buf());
+        let sessions = Records::Directory(sessions.to_path_buf()).list();
         let held = HeldSessions::of(&logs, &holding, &sessions).unwrap();
         let log = logs.log(&alpha());
         let mut showings = Showings::new(&alpha(), &log, &held).unwrap();

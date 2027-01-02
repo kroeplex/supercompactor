@@ -9,17 +9,15 @@ use chrono::Utc;
 
 use crate::holding::Holding;
 use crate::id::Id;
-use crate::json::Object;
 use crate::log::AllLogs;
 use crate::log::LogLine;
 use crate::marks::Hold;
 use crate::marks::Marks;
 use crate::record::Text;
-use crate::session::Records;
+use crate::session::RecordListing;
 use crate::session::SessionError;
-use crate::time;
 
-/// Where a line's record says that it was read from.
+/// Where a line's record was read from, if it says which transcript.
 #[derive(Debug)]
 pub struct Origin {
     pub transcript: Text,
@@ -32,16 +30,12 @@ pub struct Origin {
 impl Origin {
     /// Where a line's record was read from, if it says so, even one that isn't valid.
     pub fn of_line(line: &LogLine) -> Option<Self> {
-        let record = Object::parse(&line.text)?;
-        let source = record.get("source")?.object()?;
-        let text = |name| Text::parse(&source.get(name)?.text()?);
+        let source = line.source.as_ref()?;
 
         Some(Self {
-            transcript: text("transcript")?,
-            session: text("session"),
-            written: record
-                .get("time")
-                .and_then(|time| time::parse(&time.text()?)),
+            transcript: source.transcript.clone()?,
+            session: source.session.clone(),
+            written: line.written,
         })
     }
 
@@ -60,26 +54,13 @@ impl Origin {
 /// Whether a line's record says that it was read from somewhere, but not where or when in a way that
 /// can be read.
 pub fn is_unclear(line: &LogLine) -> bool {
-    let record = Object::parse(&line.text);
-    let source = record
+    line.source
         .as_ref()
-        .and_then(|record| record.get("source"))
-        .filter(|source| !source.is_null());
-
-    source.is_some_and(|source| {
-        let session = source
-            .object()
-            .and_then(|source| source.get("session"))
-            .filter(|session| !session.is_null());
-
-        Origin::of_line(line).is_none_or(|origin| {
-            origin.written.is_none() || (session.is_some() && origin.session.is_none())
-        })
-    })
+        .is_some_and(|source| source.is_unclear || line.written.is_none())
 }
 
 /// The IDs of a session's transcripts, as the app's records of it on this computer have them.
-fn recorded(sessions: &Records, session: &Text) -> Result<Vec<Text>, SessionError> {
+fn recorded(sessions: &RecordListing, session: &Text) -> Result<Vec<Text>, SessionError> {
     // The app never made one with a name that isn't an ID.
     let transcripts = match Id::parse(session.as_str()) {
         Ok(id) => sessions.transcript_ids(&id)?,
@@ -96,15 +77,12 @@ fn recorded(sessions: &Records, session: &Text) -> Result<Vec<Text>, SessionErro
 /// the same session.
 #[derive(Debug, Default)]
 pub struct Origins {
-    /// Where each record was read from, as far as it says.
-    records: Vec<Origin>,
-
     /// The transcripts of each session, as its marks and the records that were read from it name
     /// them.
     named: BTreeMap<Text, BTreeSet<Text>>,
 
-    /// The transcripts of which some record says whose they are.
-    claimed: BTreeSet<Text>,
+    /// Where each record was read from, if no record says whose that transcript is.
+    unclaimed: Vec<Origin>,
 }
 
 impl Origins {
@@ -113,6 +91,7 @@ impl Origins {
         // Which transcripts a mark names doesn't depend on whether it holds anything.
         let never = Holding::NEVER;
         let mut origins = Self::default();
+        let mut claimed = BTreeSet::new();
 
         for log in logs.iter() {
             let marks = Marks::new(log, &never);
@@ -126,12 +105,16 @@ impl Origins {
             for origin in lines.iter().filter_map(Origin::of_line) {
                 if let Some(session) = &origin.session {
                     origins.name(session, [origin.transcript.clone()]);
-                    origins.claimed.insert(origin.transcript.clone());
+                    claimed.insert(origin.transcript.clone());
                 }
 
-                origins.records.push(origin);
+                origins.unclaimed.push(origin);
             }
         }
+
+        origins
+            .unclaimed
+            .retain(|origin| !claimed.contains(&origin.transcript));
 
         origins
     }
@@ -150,16 +133,6 @@ impl Origins {
         self.named.get(session).cloned().unwrap_or_default()
     }
 
-    /// The IDs of the transcripts that a record from one of these holds was read from, unless some
-    /// record says whose transcript it is.
-    fn unclaimed(&self, holds: &[Hold]) -> impl Iterator<Item = &Text> {
-        self.records
-            .iter()
-            .filter(|origin| origin.is_during(holds))
-            .map(|origin| &origin.transcript)
-            .filter(|transcript| !self.claimed.contains(transcript))
-    }
-
     /// The IDs of the transcripts that are a session's, or could be. If the app has no record of it,
     /// as on a computer that it never ran on, that goes for any that something was read from during
     /// one of its `holds`, unless a record says whose it is. If the app's records can't be read,
@@ -168,7 +141,7 @@ impl Origins {
         &self,
         session: &Text,
         holds: &[Hold],
-        sessions: &Records,
+        sessions: &RecordListing,
     ) -> (BTreeSet<Text>, Option<SessionError>) {
         let (recorded, error) = match recorded(sessions, session) {
             Ok(recorded) => (recorded, None),
@@ -178,7 +151,12 @@ impl Origins {
         let mut transcripts = self.named(session);
 
         if recorded.is_empty() {
-            transcripts.extend(self.unclaimed(holds).cloned());
+            let over_a_hold = self
+                .unclaimed
+                .iter()
+                .filter(|origin| origin.is_during(holds));
+
+            transcripts.extend(over_a_hold.map(|origin| origin.transcript.clone()));
         }
 
         transcripts.extend(recorded);

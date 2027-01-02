@@ -75,6 +75,7 @@ impl TurnsArguments {
         let transcripts = self
             .directories
             .records(environment)?
+            .list()
             .transcript_ids(session)?;
 
         let readable = if let Some(store) = self.store.open_any(environment)? {

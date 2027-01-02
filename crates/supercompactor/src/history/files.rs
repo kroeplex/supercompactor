@@ -28,9 +28,6 @@ impl<'a> Files<'a> {
         };
 
         file.and_then(|file| read(file))
-            .map_err(|error| Unreadable {
-                path: path.to_path_buf(),
-                error,
-            })
+            .map_err(|error| Unreadable::new(path, error))
     }
 }

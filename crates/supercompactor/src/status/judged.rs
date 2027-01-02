@@ -235,9 +235,7 @@ impl Sources {
             .logs
             .iter()
             .flat_map(|logs| logs.by_subject())
-            .filter(|(other, log)| {
-                *other != subject && Marks::new(log, &self.holding).is_marked(name)
-            });
+            .filter(|(other, log)| *other != subject && log.is_marked(name));
 
         for (other, log) in others {
             let recorded = Marks::new(log, &self.holding);

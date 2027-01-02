@@ -191,10 +191,7 @@ impl<F: Findings> Followed<F> {
             *self = Self::default();
         }
 
-        read.map_err(|error| Unreadable {
-            path: path.to_path_buf(),
-            error,
-        })
+        read.map_err(|error| Unreadable::new(path, error))
     }
 }
 

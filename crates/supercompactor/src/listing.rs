@@ -21,7 +21,7 @@ use crate::record::Evidence;
 use crate::record::Mark;
 use crate::record::State;
 use crate::record::Text;
-use crate::session::Records;
+use crate::session::RecordListing;
 use crate::session::SessionError;
 use crate::time::Moment;
 
@@ -189,7 +189,7 @@ impl ListedMark {
 pub fn list_each(
     marks: &Marks<'_>,
     origins: &Origins,
-    sessions: &Records,
+    sessions: &RecordListing,
     session: Option<&Text>,
 ) -> Vec<(ListedMark, Option<SessionError>)> {
     marks
@@ -221,7 +221,7 @@ pub fn list(
     log: &Log,
     holding: &Holding,
     origins: &Origins,
-    sessions: &Records,
+    sessions: &RecordListing,
 ) -> Result<Vec<ListedMark>, SessionError> {
     list_each(&Marks::new(log, holding), origins, sessions, None)
         .into_iter()
@@ -239,6 +239,7 @@ mod tests {
     use crate::json::Object;
     use crate::log::AllLogs;
     use crate::log::OfBranch;
+    use crate::session::Records;
     use crate::testing;
 
     /// A record's JSON at this time on the first day, with the rest of its fields.
@@ -294,7 +295,7 @@ mod tests {
             &logs.log(&alpha()),
             &holding,
             &Origins::of(logs),
-            &Records::Directory(sessions.path().to_path_buf()),
+            &Records::Directory(sessions.path().to_path_buf()).list(),
         )
     }
 
@@ -413,7 +414,7 @@ mod tests {
         let holding = testing::holding(Some(DateTime::<Utc>::MIN_UTC));
         let logs = store(&[mark("10:00:00", "s-1", "contaminated", &stops, "")], &[]);
         let sessions = tempfile::tempdir().unwrap();
-        let sessions = Records::Directory(sessions.path().to_path_buf());
+        let sessions = Records::Directory(sessions.path().to_path_buf()).list();
 
         let marks = list(
             &logs.log(&alpha()),
