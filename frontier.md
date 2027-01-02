@@ -21,9 +21,7 @@ what the model gets, the call, and the state directory.
 
 The suite covers every command, and the Rust has all of them but `drive`. From here to 1.0:
 
-- **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
-  go into a file of their own in the suite, which the job that runs it against the
-  Python leaves out.
+- **Tests for what only 1.0 promises of `drive`,** beside those of the other commands.
 - **The first alpha,** with every command but `drive`. Its versions are the first to write to
   a store that the Python reads too, so the Python is released as 0.1.0 before it.
 - **A beta,** once `drive` is in.
@@ -47,7 +45,8 @@ The suite covers every command, and the Rust has all of them but `drive`. From h
 ## Done
 
 - The conformance suite runs any `supercompactor` command from outside, and passes
-  against the Python for every command.
+  against the Python for every command. The tests of what only 1.0 promises are apart, and
+  only run against the Rust.
 - The `supercompactor` crate finds a session and its transcripts, subagents' included,
   and reads a transcript's line as the Python does. One module says what a line means.
 - It reads and writes a store's records, and says what's wrong with one that isn't valid.
@@ -71,7 +70,7 @@ The suite covers every command, and the Rust has all of them but `drive`. From h
   and `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a session
   that was stopped. The suite also runs against all of them.
 - It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
-  like a stopped reply's. The suite has no test of such a line yet, as only 1.0 promises that.
+  like a stopped reply's.
 - It tells a command of each new stop, also if the program that recorded it died before that.
 - It chooses what `drive` reads next of a session: on from a cursor, or the recent past. And
   it tells whether all that came since is routine.

@@ -1,0 +1,165 @@
+//! What `status` has of a subject's sessions, and what it and `turns` leave out after a clear.
+
+use supercompactor_conformance::harness::Harness;
+use supercompactor_conformance::marks;
+use supercompactor_conformance::record;
+use supercompactor_conformance::session;
+use supercompactor_conformance::session::Session;
+
+use crate::computer;
+use crate::computer::Computer;
+use crate::computer::SECRET;
+
+/// Any session that the subject ever had could be the one then, and so could be stopped.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_holds_every_session_if_the_current_one_is_unknown() {
+    for (case, contents) in [
+        ("empty", Some("")),
+        ("not an ID", Some("../local_1")),
+        ("unreadable", None),
+    ] {
+        Harness::test(|harness| {
+            let computer = Computer::new(harness);
+
+            match contents {
+                Some(contents) => computer.states.write("alpha", "session", contents),
+                None => computer::replace(&computer.states.path("alpha", "session")),
+            }
+
+            computer.states.add_driven("beta", "local_2");
+            Session::new(harness, "local_2", &[session::prompt("p2", "12:00", "Hi")]);
+
+            let cleared = serde_json::json!({
+                "topic": "contaminated_refusal_local_0",
+                "session": "local_0",
+                "state": "cleared",
+                "by": "Sam",
+            });
+            computer.store.append(&[marks::mark("12:02", &cleared)]);
+
+            let states = harness.path("states");
+            let states = states.to_str().expect("a scratch path is UTF-8");
+            let finished = computer
+                .store
+                .run(&["status"], &["--states", states, "--json"]);
+
+            // It prints the other subjects all the same.
+            finished.assert_code(1);
+
+            let statuses = finished.json();
+
+            assert_eq!(statuses[0]["subject"], "alpha", "{case}");
+            assert!(statuses[0]["note"].is_string(), "{case}: {statuses}");
+            assert_eq!(
+                computer::held(&statuses[0]),
+                [("local_0", true), ("local_1", true)],
+                "{case}"
+            );
+            assert_eq!(statuses[1]["subject"], "beta", "{case}");
+            assert_eq!(computer::held(&statuses[1]), [], "{case}");
+        });
+    }
+}
+
+/// The subject's directory names only the session it has now, but an earlier one may still be read.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_judges_an_earlier_session_by_its_transcript() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let earlier = serde_json::json!({
+            "topic": "contaminated_refusal_local_0",
+            "session": "local_0",
+        });
+        let cleared = serde_json::json!({
+            "topic": "contaminated_refusal_local_0",
+            "session": "local_0",
+            "state": "cleared",
+            "by": "Sam",
+        });
+        computer.store.append(&[
+            marks::mark("12:01", &earlier),
+            marks::mark("12:02", &cleared),
+        ]);
+        let is_held = || {
+            let status = computer.status("alpha");
+
+            assert_eq!(status["flags"][0]["session"], "local_0", "{status}");
+
+            status["flags"][0]["held"] == true
+        };
+        let session = Session::new(harness, "local_0", &[session::stopped("r1", "12:01")]);
+
+        assert!(!is_held());
+
+        session.write(&[
+            session::stopped("r1", "12:01"),
+            session::stopped("r2", "12:10"),
+        ]);
+
+        assert!(is_held());
+
+        computer::replace(&session.path());
+
+        assert!(is_held());
+    });
+}
+
+/// Marks the session, and clears it at 12:10.
+fn mark_and_clear(computer: &Computer<'_>) {
+    let cleared = serde_json::json!({"state": "cleared", "by": "Sam"});
+
+    computer.store.append(&[
+        marks::mark("12:02", &serde_json::json!({})),
+        marks::mark("12:10", &cleared),
+    ]);
+}
+
+/// A clear lets the session go on, and what came before it stays out of view.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_hides_words_from_before_a_clear() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        mark_and_clear(&computer);
+        let status = computer.status("alpha");
+
+        assert!(!computer.is_held());
+        assert_eq!(status["open_step"], "(hidden)");
+        assert_eq!(status["waits_on"], serde_json::json!(["Bash: (hidden)"]));
+
+        for printed in [&status.to_string(), &computer.table()] {
+            assert!(!printed.contains(SECRET), "{printed}");
+        }
+    });
+}
+
+/// A compaction's summary may repeat what was stopped, though it's from after the clear.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn turns_hides_a_compactions_summary_after_a_clear() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        mark_and_clear(&computer);
+        let compacted = record::with(
+            session::prompt("s1", "12:20", "Secret summary"),
+            &serde_json::json!({"isCompactSummary": true}),
+        );
+        let later = vec![
+            compacted,
+            session::prompt("p2", "12:21", "Go on"),
+            session::reply("m6", "12:22", "All done"),
+        ];
+
+        computer
+            .session
+            .write(&[computer::entries(), later].concat());
+
+        let turns = computer.turns();
+
+        turns.assert_code(0);
+        assert!(turns.text().contains("All done"), "{}", turns.text());
+        assert!(!turns.text().contains(SECRET), "{}", turns.text());
+    });
+}

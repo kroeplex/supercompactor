@@ -11,6 +11,15 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For the tests of what only 1.0 promises, as the Python doesn't pass them.
+v1 = []
+
+[[test]]
+name = "v1"
+path = "tests/v1/main.rs"
+required-features = ["v1"]
+
 [dependencies]
 nix = { version = "0.32.0", features = ["fs", "signal"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

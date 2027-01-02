@@ -12,10 +12,12 @@ use std::time::SystemTime;
 use nix::fcntl::Flock;
 use nix::fcntl::FlockArg;
 use supercompactor_conformance::harness::Harness;
+use supercompactor_conformance::marks;
 use supercompactor_conformance::process::Running;
 use supercompactor_conformance::record;
 use supercompactor_conformance::secrets;
 use supercompactor_conformance::store::Store;
+use supercompactor_conformance::variables;
 
 /// A batch is one commit, whatever its subjects, and its cursor is that commit.
 #[test]
@@ -631,6 +633,43 @@ fn append_ignores_the_users_git_settings() {
         let log = std::fs::read_to_string(store.log("alpha")).expect("reading a log");
 
         assert!(!log.contains('\r'), "{log:?}");
+    });
+}
+
+/// Git sets some of these for the hooks that it runs, and a person could set any.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_ignores_variables_that_point_git_elsewhere() {
+    for (name, value) in [
+        ("GIT_COMMON_DIR", "elsewhere"),
+        ("GIT_DIR", "elsewhere"),
+        ("GIT_INDEX_FILE", "elsewhere/index"),
+        ("GIT_NAMESPACE", "elsewhere"),
+        ("GIT_OBJECT_DIRECTORY", "elsewhere"),
+        ("GIT_WORK_TREE", "elsewhere"),
+    ] {
+        variables::assert_ignored(name, value);
+    }
+}
+
+/// Git doesn't write what it finds in the directories that this variable names, so the store would
+/// lose that once the variable is gone.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn append_writes_what_another_repo_already_has() {
+    Harness::test(|harness| {
+        let records = [marks::summary("shared", "12:00")];
+        let other = Store::on_branch(harness, "other");
+        other.append(&records);
+        let objects = other.path().join(".git/objects");
+        let objects = objects.to_str().expect("a scratch path is UTF-8");
+
+        harness.set_env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+        let store = Store::new(harness);
+        store.append(&records);
+        harness.unset_env("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+
+        assert!(store.shows("shared"));
     });
 }
 
