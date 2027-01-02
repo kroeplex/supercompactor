@@ -84,7 +84,7 @@ impl<'a> From<&'a StopsByTurn> for Report<'a> {
 }
 
 pub fn run(arguments: &StopsArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    let indexes = arguments.session.read_indexes(environment)?;
+    let (_, indexes) = arguments.session.read_indexes(environment)?;
     let stops = History::of(&indexes).stops_by_turn(arguments.last);
 
     let mut json = serde_json::to_vec(&Report::from(&stops))?;

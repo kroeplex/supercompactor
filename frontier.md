@@ -14,8 +14,8 @@ and when anything about a stopped session is in doubt, it holds the session.
 ## In view
 
 **What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable`, `log`, the settings for
-every subject, `drive --check`, and the current names and `since` in `status` are there. Any ID of
-a session is next, and `pause` and `resume`.
+every subject, `drive --check`, and the current names and `since` in `status` are there, and a
+command takes any ID of a session, or its subject. `pause` and `resume` are next.
 
 ## Next
 

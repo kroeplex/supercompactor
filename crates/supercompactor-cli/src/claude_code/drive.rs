@@ -2,7 +2,6 @@
 
 use std::io::Write as _;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,12 +26,9 @@ use supercompactor::secrets;
 use crate::claude_code::session::DirectoryArguments;
 use crate::contamination::scan::ListenerArguments;
 use crate::output;
+use crate::states::StatesArguments;
 use crate::usage;
 use crate::usage::StoreArguments;
-use crate::usage::UsageError;
-
-/// The variable that says where the state directories are.
-const STATES: &str = "SUPERCOMPACTOR_STATES";
 
 /// The model call if none is given. It's made by this program.
 const CALL: [&str; 6] = [
@@ -49,9 +45,8 @@ pub struct DriveArguments {
     #[command(flatten)]
     store: StoreArguments,
 
-    /// The directory with a state directory for each subject [default: $SUPERCOMPACTOR_STATES].
-    #[arg(long, value_name = "DIR")]
-    states: Option<PathBuf>,
+    #[command(flatten)]
+    states: StatesArguments,
 
     /// The model call. It's split as a shell would do it, but run without one.
     ///
@@ -131,23 +126,6 @@ impl Log for Lines {
 }
 
 impl DriveArguments {
-    fn states(&self, environment: &Environment) -> anyhow::Result<PathBuf> {
-        let states = self
-            .states
-            .clone()
-            .or_else(|| environment.path(STATES))
-            .ok_or_else(|| UsageError(format!("no states: pass --states or set ${STATES}")))?;
-
-        if !states.is_dir() {
-            Err(UsageError(format!(
-                "{} is not a directory",
-                states.display()
-            )))?;
-        }
-
-        Ok(states)
-    }
-
     fn options(&self, environment: &Environment) -> anyhow::Result<Options> {
         let call = match &self.call {
             Some(call) => call.clone(),
@@ -162,7 +140,7 @@ impl DriveArguments {
 
         Ok(Options {
             store: self.store.open(environment)?,
-            states: self.states(environment)?,
+            states: self.states.find(environment)?,
             call,
             listeners: self.listeners.listeners(),
             max_chars: self.max_chars.get(),
@@ -182,7 +160,7 @@ impl DriveArguments {
 /// Prints what's wrong with the settings and the session of each subject.
 fn check(arguments: &DriveArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
     let problems = driver::check(
-        &arguments.states(environment)?,
+        &arguments.states.find(environment)?,
         &arguments.directories.records(environment)?,
         &arguments.directories.projects(environment)?,
     )?;

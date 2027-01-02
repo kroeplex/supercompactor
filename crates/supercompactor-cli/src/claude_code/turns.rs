@@ -10,8 +10,8 @@ use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
 use supercompactor::holding::Holding;
+use supercompactor::id::Id;
 use supercompactor::index::message::MessageId;
-use supercompactor::name::Subject;
 use supercompactor::readable;
 use supercompactor::readable::Readable;
 use supercompactor::time;
@@ -53,10 +53,6 @@ pub struct TurnsArguments {
 
     #[command(flatten)]
     store: StoreArguments,
-
-    /// The session's subject. It makes no difference, as the logs of all subjects count.
-    #[arg(long, value_parser = usage::parse_subject)]
-    subject: Option<Subject>,
 }
 
 impl TurnsArguments {
@@ -64,10 +60,9 @@ impl TurnsArguments {
     fn judge<'a>(
         &self,
         environment: &Environment,
+        session: &Id,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
-        let session = &self.session.id;
-
         let readable = if let Some(store) = self.store.open_any(environment)? {
             let logs = store.all_logs()?;
             let holding = usage::read_holding(environment, &logs);
@@ -99,10 +94,10 @@ fn render(turns: &Turns) -> String {
 }
 
 pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    let indexes = arguments.session.read_indexes(environment)?;
+    let (session, indexes) = arguments.session.read_indexes(environment)?;
     let history = History::of(&indexes);
 
-    let output = match arguments.judge(environment, &history)? {
+    let output = match arguments.judge(environment, &session.id, &history)? {
         Readable::Free(permit) => {
             let request = Request {
                 after: arguments.after.as_deref().map(MessageId::of),

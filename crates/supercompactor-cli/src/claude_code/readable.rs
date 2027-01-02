@@ -19,6 +19,7 @@ use supercompactor::readable::Readable;
 use supercompactor::secrets;
 
 use crate::claude_code::session::DirectoryArguments;
+use crate::claude_code::session::SubjectArguments;
 use crate::output;
 use crate::usage;
 use crate::usage::StoreArguments;
@@ -31,8 +32,9 @@ const CLEARED: u8 = 4;
 
 /// Whether a session may be read.
 #[derive(Serialize)]
-struct Answer<'a> {
-    session: &'a str,
+struct Answer {
+    /// The app's ID for it, or the one that was asked for if that isn't known.
+    session: String,
 
     /// Whether all of it may be. `None` if there's no telling.
     readable: Option<bool>,
@@ -70,8 +72,8 @@ fn explain(stopped: Option<Stopped>) -> String {
     }
 }
 
-impl<'a> Answer<'a> {
-    fn of(session: &'a Id, history: &History<'_>, readable: Readable<'_>) -> Self {
+impl Answer {
+    fn of(session: &Id, history: &History<'_>, readable: Readable<'_>) -> Self {
         let (reason, since) = match readable {
             Readable::Free(permit) => (None, permit.cleared().map(format)),
             Readable::Nothing(stopped) => (Some(explain(stopped)), None),
@@ -87,7 +89,7 @@ impl<'a> Answer<'a> {
         let reason = reason.or(only_since);
 
         Self {
-            session: session.as_str(),
+            session: session.to_string(),
             readable: Some(reason.is_none()),
             reason,
             since,
@@ -96,9 +98,9 @@ impl<'a> Answer<'a> {
     }
 
     /// That there's no telling, because of this error.
-    fn unknown(session: &'a Id, error: &anyhow::Error) -> Self {
+    fn unknown(session: &Id, error: &anyhow::Error) -> Self {
         Self {
-            session: session.as_str(),
+            session: session.to_string(),
             readable: None,
             reason: Some(format!("{error:#}")),
             since: None,
@@ -123,9 +125,12 @@ impl<'a> Answer<'a> {
 
 #[derive(Args, Debug)]
 pub struct ReadableArguments {
-    /// The sessions' IDs in the desktop app.
-    #[arg(value_name = "SESSION", required = true, value_parser = Id::parse)]
+    /// The sessions' IDs in the desktop app, or those of their transcripts.
+    #[arg(value_name = "SESSION", value_parser = Id::parse)]
     sessions: Vec<Id>,
+
+    #[command(flatten)]
+    subject: SubjectArguments,
 
     #[command(flatten)]
     directories: DirectoryArguments,
@@ -133,8 +138,9 @@ pub struct ReadableArguments {
     #[command(flatten)]
     store: StoreArguments,
 
-    /// Print a JSON list with what's known of each session.
+    /// Print a JSON list with what's known of each session, in the order given.
     ///
+    /// session is the app's ID for it, or the one given if that isn't known.
     /// readable is true if all of it may be read, false if not, and null if there's no telling.
     /// reason says why it isn't true. since is when a person cleared the session, if what came
     /// since may be read, except for entries with isCompactSummary. in_context says whether a reply
@@ -146,18 +152,18 @@ pub struct ReadableArguments {
 }
 
 impl ReadableArguments {
-    fn ask<'a>(
+    fn ask(
         &self,
         environment: &Environment,
-        session: &'a Id,
+        id: &Id,
         logs: &AllLogs,
         holding: &Holding,
-    ) -> anyhow::Result<Answer<'a>> {
-        let indexes = self.directories.read_indexes(environment, session)?;
+    ) -> anyhow::Result<Answer> {
+        let (session, indexes) = self.directories.read_indexes(environment, id)?;
         let history = History::of(&indexes);
-        let readable = readable::readable(Some(logs), holding, session, &history)?;
+        let readable = readable::readable(Some(logs), holding, &session.id, &history)?;
 
-        Ok(Answer::of(session, &history, readable))
+        Ok(Answer::of(&session.id, &history, readable))
     }
 
     /// Reads the logs of the store, and since when they have marked sessions held.
@@ -169,10 +175,15 @@ impl ReadableArguments {
     }
 
     /// Asks for each session. What can't be told of one doesn't keep the others from being.
-    fn ask_all(&self, environment: &Environment) -> Vec<Answer<'_>> {
+    fn ask_all(&self, environment: &Environment) -> anyhow::Result<Vec<Answer>> {
+        let sessions = if self.sessions.is_empty() {
+            vec![self.subject.read_session(environment)?]
+        } else {
+            self.sessions.clone()
+        };
         let store = self.read_store(environment);
 
-        self.sessions
+        Ok(sessions
             .iter()
             .map(|session| match &store {
                 Ok((logs, holding)) => self
@@ -180,12 +191,12 @@ impl ReadableArguments {
                     .unwrap_or_else(|error| Answer::unknown(session, &error)),
                 Err(error) => Answer::unknown(session, error),
             })
-            .collect()
+            .collect())
     }
 }
 
 /// The exit status that says why not all of every session may be read, or `None` if it may.
-fn refuse(answers: &[Answer<'_>]) -> Option<ExitCode> {
+fn refuse(answers: &[Answer]) -> Option<ExitCode> {
     let is_any = |readable| answers.iter().any(|answer| answer.readable == readable);
 
     let is_any_held = answers
@@ -204,7 +215,7 @@ fn refuse(answers: &[Answer<'_>]) -> Option<ExitCode> {
 }
 
 pub fn run(arguments: &ReadableArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    let answers = arguments.ask_all(environment);
+    let answers = arguments.ask_all(environment)?;
 
     let output = if arguments.json {
         output::render_json(&serde_json::to_string(&answers)?)
