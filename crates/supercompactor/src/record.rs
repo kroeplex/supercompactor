@@ -273,6 +273,19 @@ pub enum UnreadableRecord {
     Other(Invalid),
 }
 
+impl UnreadableRecord {
+    /// The first thing that's wrong with it.
+    pub fn invalid(&self) -> Invalid {
+        match self {
+            Self::Line => Invalid::not_an_object(),
+            Self::Nameless(invalid)
+            | Self::Mark { invalid, .. }
+            | Self::Holding(invalid)
+            | Self::Other(invalid) => invalid.clone(),
+        }
+    }
+}
+
 /// A record. Whoever writes one to a store has to see to what depends on two fields: `as_of`
 /// isn't after `time`, and a proposed type isn't one that there is.
 #[derive(Clone, Debug, Eq, PartialEq)]

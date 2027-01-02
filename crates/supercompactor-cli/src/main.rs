@@ -5,6 +5,7 @@ mod usage;
 mod init;
 mod append;
 mod read;
+mod log;
 mod needs_refs;
 mod snapshot;
 mod contamination;
@@ -43,6 +44,28 @@ enum Command {
     ///
     /// A program that waits on each of them hears of every new ask.
     NeedsRefs(needs_refs::NeedsRefsArguments),
+
+    /// Print all records of each subject, from every branch, one JSON object per line.
+    ///
+    /// They're in the order that they were written in, by which snapshot goes too. Of a topic's
+    /// records other than marks, the latest is the one that happened last, which is its as_of, or
+    /// else its time, and of two at once, the one that's printed later. How a mark stands depends on
+    /// all of its records: contamination list says that.
+    ///
+    /// Each has the branch that it's from and its line in the log there, counted from 1. If several
+    /// branches have it, it's one of them, and not always the same. Its name is the SHA-256 of the
+    /// line as it's stored, and is the same on every branch. A line that a branch has twice is
+    /// printed twice, with the same name.
+    ///
+    /// It's hidden if it was read from a session while that was held, or if there's no telling, and
+    /// has no record or problem then. That can change, also for a record that was printed before, so
+    /// go by the latest run.
+    ///
+    /// The record is as it's stored, with keys and tokens blanked. An early mark has the type
+    /// flagged. If a record isn't valid, or is of a type from a newer version, its problem is the
+    /// field and what's wrong with it, as a message for people. In place of a mark that can't be
+    /// read, there's one that says so.
+    Log(log::LogArguments),
 
     /// Show each subject's topics as they stand, as Markdown.
     Snapshot(snapshot::SnapshotArguments),
@@ -93,6 +116,7 @@ fn main() -> ExitCode {
         Command::Append(arguments) => append::run(&arguments, &environment),
         Command::Read(arguments) => read::run(&arguments, &environment),
         Command::NeedsRefs(arguments) => needs_refs::run(&arguments, &environment),
+        Command::Log(arguments) => log::run(&arguments, &environment),
         Command::Snapshot(arguments) => snapshot::run(&arguments, &environment),
         Command::Contamination(command) => {
             contamination::run(&command, Names::Current, &environment)

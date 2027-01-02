@@ -105,6 +105,64 @@ pub enum UnreadableView {
     Session(#[from] SessionError),
 }
 
+/// What may be shown of a line's record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Showing {
+    /// All of it.
+    Stored,
+
+    /// This one in its place, as it's a mark's that can't be read.
+    Instead(Box<Record>),
+
+    /// Nothing, as it was read from a session while that was held.
+    Hidden,
+
+    /// There's no telling, as where or when it was read can't be read, and some session was held.
+    Untold,
+}
+
+/// Each line of `subject`'s `log`, and what may be shown of it on a machine with these sessions.
+pub fn lines<'a>(
+    subject: &Subject,
+    log: &'a Log,
+    holding: &Holding,
+    sessions: &Records,
+) -> Result<Vec<(&'a LogLine, Showing)>, UnreadableView> {
+    let lines = log.whole()?;
+    let marks = Marks::new(log, holding);
+    let origins = Origin::of(lines);
+    let mut hidden = BTreeSet::new();
+    let mut is_any_held = false;
+
+    for session in marks.sessions() {
+        hidden.extend(self::hidden(session, &origins, &marks, sessions)?);
+        is_any_held |= !marks.holds(session).is_empty();
+    }
+
+    let mut latest = Moment::EPOCH;
+    let mut showings = Vec::new();
+
+    for (index, line) in lines.iter().enumerate() {
+        // A mark says nothing of what was read, and its session has to show as held.
+        let showing = if let Err(UnreadableRecord::Mark { legible, .. }) = &line.record {
+            Showing::Instead(Box::new(stand_in(subject, legible, latest)))
+        } else if is_mark(line) {
+            Showing::Stored
+        } else if hidden.contains(&index) {
+            Showing::Hidden
+        } else if is_any_held && origin::is_unclear(line) {
+            Showing::Untold
+        } else {
+            Showing::Stored
+        };
+
+        showings.push((line, showing));
+        latest = written(line).unwrap_or(latest);
+    }
+
+    Ok(showings)
+}
+
 /// What may be shown of a subject's log.
 #[derive(Debug)]
 pub struct View {
@@ -121,25 +179,30 @@ pub struct View {
 }
 
 impl View {
-    /// Takes in a line that may be shown, where these marks were cleared. The line before it is
-    /// from `latest`.
-    fn add(&mut self, line: &LogLine, cleared: &BTreeSet<&(Text, Slug)>, latest: Moment) {
-        let record = match &line.record {
-            Ok(record) => Some(record.clone()),
+    /// Takes in what may be shown of a line, where these marks were cleared.
+    fn add(&mut self, line: &LogLine, showing: Showing, cleared: &BTreeSet<&(Text, Slug)>) {
+        let record = match (showing, &line.record) {
+            (Showing::Instead(record), _) => Some(*record),
+            (Showing::Stored | Showing::Untold, Ok(record)) => Some(record.clone()),
 
-            Err(UnreadableRecord::Mark { legible, .. }) => {
-                Some(stand_in(&self.subject, legible, latest))
-            }
-
-            Err(UnreadableRecord::Holding(_)) => None,
-
-            Err(
-                UnreadableRecord::Line | UnreadableRecord::Nameless(_) | UnreadableRecord::Other(_),
+            (
+                Showing::Stored | Showing::Untold,
+                Err(
+                    UnreadableRecord::Line
+                    | UnreadableRecord::Nameless(_)
+                    | UnreadableRecord::Other(_),
+                ),
             ) => {
                 self.skipped += 1;
 
                 None
             }
+
+            (
+                Showing::Stored | Showing::Untold,
+                Err(UnreadableRecord::Mark { .. } | UnreadableRecord::Holding(_)),
+            )
+            | (Showing::Hidden, _) => None,
         };
 
         self.records
@@ -162,15 +225,9 @@ impl View {
         holding: &Holding,
         sessions: &Records,
     ) -> Result<Self, UnreadableView> {
-        let lines = log.whole()?;
         let marks = Marks::new(log, holding);
-
-        let origins = Origin::of(lines);
-        let mut hidden = BTreeSet::new();
-
-        for session in marks.sessions() {
-            hidden.extend(self::hidden(session, &origins, &marks, sessions)?);
-        }
+        let cleared = marks.cleared();
+        let lines = lines(&subject, log, holding, sessions)?;
 
         let mut view = Self {
             subject,
@@ -178,16 +235,8 @@ impl View {
             skipped: 0,
         };
 
-        let cleared = marks.cleared();
-        let mut latest = Moment::EPOCH;
-
-        for (index, line) in lines.iter().enumerate() {
-            // A mark says nothing of what was read, and its session has to show as held.
-            if is_mark(line) || !hidden.contains(&index) {
-                view.add(line, &cleared, latest);
-            }
-
-            latest = written(line).unwrap_or(latest);
+        for (line, showing) in lines {
+            view.add(line, showing, &cleared);
         }
 
         Ok(view)
@@ -198,7 +247,10 @@ impl View {
 mod tests {
     use super::*;
 
+    use std::path::Path;
+
     use chrono::DateTime;
+    use chrono::Utc;
 
     use crate::log::OfBranch;
     use crate::testing;
@@ -481,7 +533,10 @@ mod tests {
         let lines = [record("12:00", "summary", "notes", ""), "{".to_owned()];
         let failed = view(&lines, &tempfile::tempdir().unwrap()).unwrap_err();
 
-        assert_eq!(failed.to_string(), "line 2 of the log isn't a JSON object");
+        assert_eq!(
+            failed.to_string(),
+            "line 2 of the log on main isn't a JSON object"
+        );
     }
 
     #[test]
@@ -600,6 +655,99 @@ mod tests {
             ]
         );
         assert_eq!(view.skipped, 0);
+    }
+
+    /// What may be shown of the last of these lines on a machine with these sessions, with holding
+    /// switched on then.
+    fn showing_on(
+        sessions: &Path,
+        switched_on: Option<DateTime<Utc>>,
+        lines: &[String],
+    ) -> Showing {
+        let log = log(lines);
+        let holding = testing::holding(switched_on);
+        let sessions = Records::Directory(sessions.to_path_buf());
+        let subject = Subject::parse("alpha").unwrap();
+        let mut lines = self::lines(&subject, &log, &holding, &sessions).unwrap();
+
+        lines.pop().unwrap().1
+    }
+
+    /// The same on a machine without sessions, with holding switched on before all of them.
+    fn showing(lines: &[String]) -> Showing {
+        showing_on(Path::new("nowhere"), Some(DateTime::UNIX_EPOCH), lines)
+    }
+
+    #[test]
+    fn lines_cant_tell_of_a_record_that_isnt_clear_on_where_it_was_read() {
+        let held = mark("12:01", "local_1", "contaminated", &["12:00"]);
+        let good = summary("13:00", "notes", "t-1", Some("local_1"));
+
+        assert_eq!(showing(&[held.clone(), good.clone()]), Showing::Hidden);
+
+        for (part, other) in [
+            (r#""time":"2026-12-01T13:00:00Z""#, r#""time":"at 13:00""#),
+            (r#""time":"2026-12-01T13:00:00Z","#, ""),
+            (
+                r#"{"transcript":"t-1","session":"local_1"}"#,
+                r#"[{"transcript":"t-1","session":"local_1"}]"#,
+            ),
+            (r#""transcript":"t-1","#, ""),
+        ] {
+            let unclear = good.replace(part, other);
+
+            assert_ne!(unclear, good);
+            assert_eq!(
+                showing(&[held.clone(), unclear.clone()]),
+                Showing::Untold,
+                "{unclear}"
+            );
+
+            // Nothing that was held, nothing to hide.
+            let marked = [held.clone(), unclear.clone()];
+
+            assert_eq!(showing(&marked[1..]), Showing::Stored, "{unclear}");
+            assert_eq!(
+                showing_on(Path::new("nowhere"), None, &marked),
+                Showing::Stored,
+                "{unclear}"
+            );
+        }
+
+        for clear in [
+            record("13:00", "summary", "notes", r#","source":null"#),
+            record("13:00", "newer", "notes", "").replace("2026", "soon"),
+            summary("10:00", "notes", "t-1", None).replace("\"}}", "\",\"session\":null}}"),
+        ] {
+            assert_eq!(
+                showing(&[held.clone(), clear.clone()]),
+                Showing::Stored,
+                "{clear}"
+            );
+        }
+    }
+
+    #[test]
+    fn lines_cant_tell_of_a_record_whose_session_cant_be_read() {
+        let sessions = tempfile::tempdir().unwrap();
+        write_session(
+            &sessions,
+            "account",
+            r#"{"sessionId":"local_1","cliSessionId":"t-1"}"#,
+        );
+
+        let held = mark("12:01", "local_1", "contaminated", &["12:00"]);
+        let last = |session: &str| {
+            let source = format!(r#","source":{{"transcript":"t-2","session":{session}}}"#);
+            let lines = [held.clone(), record("13:00", "summary", "notes", &source)];
+
+            showing_on(sessions.path(), Some(DateTime::UNIX_EPOCH), &lines)
+        };
+
+        // It's from a transcript that isn't one of the held session's.
+        assert_eq!(last("null"), Showing::Stored);
+        assert_eq!(last(r#""local_2""#), Showing::Stored);
+        assert_eq!(last(r#"["local_1"]"#), Showing::Untold);
     }
 
     #[test]

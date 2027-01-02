@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use chrono::Utc;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::git::GitError;
 use crate::json::Object;
@@ -15,11 +17,34 @@ use crate::record::Record;
 use crate::record::UnreadableRecord;
 use crate::time;
 
+/// What a subject's log on a branch is called, such as `alpha/log.jsonl on main`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LogName {
+    pub path: Arc<str>,
+    pub branch: Arc<str>,
+}
+
+impl fmt::Display for LogName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} on {}", self.path, self.branch)
+    }
+}
+
+/// One that's called so on the branch `main`.
+#[cfg(test)]
+impl<T: Into<Arc<str>>> From<T> for LogName {
+    fn from(path: T) -> Self {
+        Self {
+            path: path.into(),
+            branch: "main".into(),
+        }
+    }
+}
+
 /// The place of a line, such as `line 3 of alpha/log.jsonl on main`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinePlace {
-    /// The log's path and branch.
-    pub log: Arc<str>,
+    pub log: LogName,
 
     /// The line's number, counted from 1.
     pub line: usize,
@@ -41,10 +66,25 @@ pub struct LogLine {
     pub record: Result<Record, UnreadableRecord>,
 }
 
+/// What tells these bytes from any others, in hexadecimal.
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl LogLine {
+    /// What tells its record from any other, whatever branch it's on. A clear lists a record by it.
+    pub fn name(&self) -> String {
+        digest(&self.text)
+    }
+}
+
 /// The lines of a log that's called `log`, or of the part of it that starts at the line numbered
 /// `first`, without the empty ones. In place of one that isn't a JSON object is where it is.
 pub(crate) fn lines(
-    log: &Arc<str>,
+    log: &LogName,
     first: usize,
     contents: &[u8],
 ) -> impl Iterator<Item = Result<LogLine, LinePlace>> {
@@ -54,7 +94,7 @@ pub(crate) fn lines(
         .filter(|(text, _)| !text.is_empty())
         .map(|(text, line)| {
             let place = LinePlace {
-                log: Arc::clone(log),
+                log: log.clone(),
                 line,
             };
 
@@ -81,7 +121,7 @@ pub enum UnreadableLog {
     Nameless(LinePlace),
 
     #[error("git can't read {0}")]
-    Lost(Arc<str>),
+    Lost(LogName),
 
     /// The branch could have a log of any subject.
     #[error("git can't read a branch: {0}")]
@@ -89,14 +129,13 @@ pub enum UnreadableLog {
 
     /// The log is damaged, or git is.
     #[error("{log}: {error}")]
-    Git { log: Arc<str>, error: GitError },
+    Git { log: LogName, error: GitError },
 }
 
 /// What a branch has of a subject's log.
 #[derive(Debug)]
 pub(crate) struct OfBranch {
-    /// What it's called in an error, such as `alpha/log.jsonl on main`.
-    pub name: Arc<str>,
+    pub name: LogName,
 
     pub contents: Result<Vec<u8>, UnreadableLog>,
 }
@@ -310,7 +349,10 @@ mod tests {
         let places: Vec<String> = whole.iter().map(|line| line.place.to_string()).collect();
         let texts: Vec<&[u8]> = whole.iter().map(|line| &line.text[..]).collect();
 
-        assert_eq!(places, ["line 1 of log 0", "line 3 of log 0"]);
+        assert_eq!(
+            places,
+            ["line 1 of log 0 on main", "line 3 of log 0 on main"]
+        );
         assert_eq!(texts, [lines[0].as_bytes(), lines[2].as_bytes()]);
         assert_eq!(self::log(&[]).whole().unwrap(), []);
     }
@@ -353,7 +395,10 @@ mod tests {
 
             let failed = log().whole().unwrap_err().to_string();
 
-            assert_eq!(failed, "line 2 of log 0 isn't a JSON object", "{line:?}");
+            assert_eq!(
+                failed, "line 2 of log 0 on main isn't a JSON object",
+                "{line:?}"
+            );
             assert_eq!(
                 texts(log()),
                 (vec![first.clone(), last.clone()], Some(failed)),
@@ -371,7 +416,7 @@ mod tests {
 
         assert_eq!(
             log(mark).whole().unwrap_err().to_string(),
-            "the mark on line 2 of log 0 doesn't name its session"
+            "the mark on line 2 of log 0 on main doesn't name its session"
         );
         assert_eq!(log(on_one).whole().unwrap().len(), 2);
     }
@@ -394,7 +439,7 @@ mod tests {
             texts(log),
             (
                 vec![record(1, "a")],
-                Some("git can't read log 0".to_owned())
+                Some("git can't read log 0 on main".to_owned())
             )
         );
     }

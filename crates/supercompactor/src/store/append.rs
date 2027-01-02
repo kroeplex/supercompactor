@@ -16,6 +16,7 @@ use crate::git::GitError;
 use crate::git::NewCommit;
 use crate::log;
 use crate::log::LogLine;
+use crate::log::LogName;
 use crate::log::UnreadableLog;
 use crate::name::Slug;
 use crate::name::Subject;
@@ -355,7 +356,7 @@ impl Store {
             match log.whole() {
                 Ok(merged) => {
                     let own = own.get(subject).map(Vec::as_slice).unwrap_or_default();
-                    let own: Vec<LogLine> = log::lines(&"".into(), 1, own)
+                    let own: Vec<LogLine> = log::lines(&LogName::default(), 1, own)
                         .filter_map(Result::ok)
                         .collect();
 

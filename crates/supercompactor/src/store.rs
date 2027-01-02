@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use crate::git::Git;
 use crate::git::GitError;
 use crate::git::Refs;
 use crate::log::AllLogs;
 use crate::log::Log;
+use crate::log::LogName;
 use crate::log::OfBranch;
 use crate::log::UnreadableLog;
 use crate::name::Subject;
@@ -61,9 +61,11 @@ impl OnBranch<'_, '_> {
         format!("{}/{LOG}", self.subject)
     }
 
-    /// What it's called in an error.
-    fn name(&self) -> Arc<str> {
-        format!("{} on {}", self.path(), self.branch.name).into()
+    fn name(&self) -> LogName {
+        LogName {
+            path: self.path().into(),
+            branch: self.branch.name.as_str().into(),
+        }
     }
 }
 
@@ -72,7 +74,7 @@ fn of_broken(broken: &[String]) -> Vec<OfBranch> {
     broken
         .iter()
         .map(|error| OfBranch {
-            name: Arc::default(),
+            name: LogName::default(),
             contents: Err(UnreadableLog::Branch(error.clone())),
         })
         .collect()
@@ -127,7 +129,7 @@ pub enum StoreError {
     NoRecords,
 
     #[error("{0} doesn't end in a newline, so it can't be added to")]
-    HalfALine(Arc<str>),
+    HalfALine(LogName),
 
     #[error("the store has a file where the directory of {0}'s log has to be")]
     InTheWay(Subject),
