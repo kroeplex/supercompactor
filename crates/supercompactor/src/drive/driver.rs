@@ -1,6 +1,7 @@
 //! Drives every subject that has a state directory, each in a thread of its own.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -9,7 +10,11 @@ use std::thread::ScopedJoinHandle;
 use std::time::Duration;
 
 use crate::clock;
+use crate::drive::config;
+use crate::drive::config::Config;
+use crate::drive::follow;
 use crate::drive::follow::Followup;
+use crate::drive::follow::Look;
 use crate::drive::pace::Backoff;
 use crate::drive::pace::Shutdown;
 use crate::drive::shared::Options;
@@ -22,16 +27,40 @@ use crate::drive::wake;
 use crate::drive::wake::Driven;
 use crate::drive::wake::WakeError;
 use crate::drive::wake::Woken;
+use crate::files::Identity;
 use crate::files::Place;
 use crate::files::Unreadable;
 use crate::name::Subject;
+use crate::projects::Projects;
+use crate::session::Records;
 
 /// Every this many failures in a row, one is an error and not just a warning.
 const REPEATED: u32 = 5;
 
+/// What the files look like by which a subject is driven, and that a person mends: its settings, those
+/// for all subjects, and its session.
+type Given = [(Look, Option<Identity>); 3];
+
 impl Driven<'_> {
-    /// Waits after a failure, which is noted where `status` and people look for it.
-    fn back_off(&self, error: &WakeError, backoff: &mut Backoff) -> Result<(), StateError> {
+    fn look_at_given(&self) -> Given {
+        let [own, shared] = self.state().configs();
+
+        [own, shared, self.state().path(state::SESSION)].map(|path| {
+            // Who may read a file changes nothing but its identity.
+            let identity = path.metadata().ok().as_ref().map(Identity::of);
+
+            (follow::look(&path), identity)
+        })
+    }
+
+    /// Waits after a failure, which is noted where `status` and people look for it. Once one of the
+    /// files isn't as it was `before` that try, it's over.
+    fn back_off(
+        &self,
+        error: &WakeError,
+        backoff: &mut Backoff,
+        before: &Given,
+    ) -> Result<(), StateError> {
         log::warn!("{}: {}", self.state().subject(), wake::describe(error));
 
         match self.note_error(error) {
@@ -42,7 +71,9 @@ impl Driven<'_> {
 
         let deadline = clock::now().saturating_add(backoff.take_delay());
 
+        // A person who has mended one of them expects that it's looked at right away.
         while !(self.is_over)()
+            && self.look_at_given() == *before
             && let Some(left) = deadline.checked_sub(clock::now())
             && !left.is_zero()
         {
@@ -59,6 +90,8 @@ impl Driven<'_> {
         let mut failures = 0;
 
         loop {
+            let given = self.look_at_given();
+
             let followed = match self.wake() {
                 Ok(Woken::Done(seen)) => {
                     self.clear_error()?;
@@ -83,7 +116,7 @@ impl Driven<'_> {
                         log::error!("{subject}: failed {failures} times in a row");
                     }
 
-                    self.back_off(&error, &mut backoff)?;
+                    self.back_off(&error, &mut backoff, &given)?;
                 }
             }
         }
@@ -148,23 +181,90 @@ fn why_not(state: &StateDirectory) -> Result<Option<String>, StateError> {
     })
 }
 
-/// The state directories that have settings, or that can't be looked at. One without them counts too
-/// for as long as it has what came of a call, which could be a stop. Any other directory with
-/// settings is said to be left out.
-fn find(shared: &Shared<'_>) -> Result<Vec<StateDirectory>, Unreadable> {
-    let has = |place: &Place, name| !matches!(place.join(name).read(), Ok(None));
-    let is_driven = |place: &&Place| has(place, state::CONFIG) || has(place, state::OUTCOME);
-    let places = Place::new(&shared.options.states).inside()?;
-    let mut states = Vec::new();
+/// What has settings among the directories in `states`, or can't be looked at. One without them
+/// counts too for as long as it has what came of a call, which could be a stop.
+struct Found {
+    subjects: Vec<StateDirectory>,
 
-    for place in places.iter().filter(is_driven) {
-        match StateDirectory::new(place.path()) {
-            Some(state) => states.push(state),
-            None => shared.leave_out(&place.name().to_string_lossy(), "that's not a subject's ID"),
+    /// The names that can't be a subject's.
+    others: Vec<String>,
+}
+
+impl Found {
+    /// What's wrong with those of `others`.
+    const PROBLEM: &str = "that's not a subject's ID";
+
+    fn read(states: &Path) -> Result<Self, Unreadable> {
+        let has = |place: &Place, name| !matches!(place.join(name).read(), Ok(None));
+        let is_driven = |place: &&Place| has(place, state::CONFIG) || has(place, state::OUTCOME);
+
+        // That's the file for all subjects, and below a link to nowhere there's no telling.
+        let is_directory = |place: &&Place| place.name() != state::CONFIG;
+        let places = Place::new(states).inside()?;
+        let mut found = Self {
+            subjects: Vec::new(),
+            others: Vec::new(),
+        };
+
+        for place in places.iter().filter(is_directory).filter(is_driven) {
+            match StateDirectory::new(place.path()) {
+                Some(state) => found.subjects.push(state),
+                None => found
+                    .others
+                    .push(place.name().to_string_lossy().into_owned()),
+            }
         }
-    }
 
-    Ok(states)
+        Ok(found)
+    }
+}
+
+/// What keeps the subjects with a directory in `states` from being driven as their files are, each
+/// with the subject's name if it's only one's. That leaves out what a person wanted, such as a stop.
+pub fn check(
+    states: &Path,
+    records: &Records,
+    projects: &Projects,
+) -> Result<Vec<String>, WakeError> {
+    let found = Found::read(states)?;
+    let listing = projects.list()?;
+
+    let of_all = config::Shared::read(&states.join(state::CONFIG))
+        .err()
+        .map(|error| wake::describe(&error));
+
+    let others = found
+        .others
+        .iter()
+        .map(|name| format!("{name}: {}", Found::PROBLEM));
+
+    let has_settings = |state: &&StateDirectory| !matches!(state.has(state::CONFIG), Ok(false));
+
+    let of_subjects = found
+        .subjects
+        .iter()
+        .filter(has_settings)
+        .flat_map(|state| {
+            let config = Config::read(state).err().map(WakeError::from);
+            let session = wake::session(state)
+                .and_then(|session| Ok(records.find(&session)?.transcripts(&listing)?))
+                .err();
+
+            // What's wrong for all is said once.
+            config
+                .into_iter()
+                .chain(session)
+                .map(|error| wake::describe(&error))
+                .filter(|problem| Some(problem) != of_all.as_ref())
+                .map(|problem| format!("{}: {problem}", state.subject()))
+        });
+
+    Ok(of_all
+        .iter()
+        .cloned()
+        .chain(others)
+        .chain(of_subjects)
+        .collect())
 }
 
 /// Looks for the subjects that are to be driven, starts a thread for each new one, and ends those
@@ -174,9 +274,14 @@ fn rescan<'scope, 'env>(
     shared: &'env Shared<'env>,
     threads: &mut BTreeMap<Subject, Thread<'scope>>,
 ) -> Result<(), Unreadable> {
+    let found = Found::read(&shared.options.states)?;
     let mut driven = BTreeMap::new();
 
-    for state in find(shared)? {
+    for name in &found.others {
+        shared.leave_out(name, Found::PROBLEM);
+    }
+
+    for state in found.subjects {
         let subject = state.subject().clone();
         let reason = why_not(&state).unwrap_or_else(|error| Some(wake::describe(&error)));
 
@@ -232,9 +337,13 @@ pub fn run(options: &Options, shutdown: &Shutdown) {
 mod tests {
     use super::*;
 
+    use crate::command_line::CommandLine;
     use crate::drive::testing::World;
+    use crate::notice::Listeners;
     use crate::testing::last_reply;
     use crate::testing::prompt;
+    use crate::testing::set_mode;
+    use crate::testing::stopped_reply;
     use crate::testing::write;
 
     /// Answers a call with no records.
@@ -345,9 +454,12 @@ mod tests {
         write(&world.path("states/docs.site/driver.yaml"), "");
         write(&world.path("states/some.notes/readme"), "");
 
-        let found = find(&shared).unwrap();
+        std::thread::scope(|scope| {
+            // It's over before the thread of `alpha` can start.
+            world.shutdown.ask();
+            rescan(scope, &shared, &mut BTreeMap::new()).unwrap();
+        });
 
-        assert_eq!(found, [world.state()]);
         assert_eq!(
             left_out("docs.site").as_deref(),
             Some("that's not a subject's ID")
@@ -364,10 +476,166 @@ mod tests {
 
         // It's forgotten once it's driven, so that the next time is said again.
         drop(lock);
-        world.shutdown.ask();
         drive(&shared, &world.state(), &AtomicBool::new(false));
 
         assert_eq!(left_out("alpha"), None);
+    }
+
+    #[test]
+    fn check_says_what_is_wrong_with_any_subject() {
+        let world = world(NOTHING);
+        let Options {
+            states,
+            records,
+            projects,
+            ..
+        } = &world.options;
+        let in_states = format!("{}/", states.display());
+        let check = || {
+            let problems = check(states, records, projects).unwrap();
+
+            problems.join("\n").replace(&in_states, "")
+        };
+
+        // One that a person has stopped is as it has to be, and so is one that they took out.
+        world.write(state::STOPPED, "by a person");
+        write(&world.path("states/delta/driver-outcome"), "{");
+
+        assert_eq!(check(), "");
+
+        write(&world.path("states/beta/driver.yaml"), "skips: OK");
+        write(&world.path("states/docs.site/driver.yaml"), "");
+        write(&world.path("states/gamma/session"), "local_1");
+        write(
+            &world.path("states/zeta/driver.yaml"),
+            "audience: {team: The team}",
+        );
+        write(&world.path("states/zeta/session"), "local_7");
+
+        let problems = check();
+        let lines: Vec<&str> = problems.lines().collect();
+
+        assert_eq!(lines.len(), 4, "{problems}");
+
+        for (line, start) in lines.iter().zip([
+            "docs.site: that's not a subject's ID",
+            "beta: beta/driver.yaml can't be used: \"skips\" isn't a setting",
+            "beta: there's no session: session is missing",
+            "zeta: no session record for local_7 in ",
+        ]) {
+            assert!(line.starts_with(start), "{line}");
+        }
+    }
+
+    #[test]
+    fn check_says_once_what_is_wrong_for_all() {
+        let world = world(NOTHING);
+        let check = || {
+            check(
+                &world.options.states,
+                &world.options.records,
+                &world.options.projects,
+            )
+            .unwrap()
+        };
+        write(&world.path("states/driver.yaml"), "audiences: {team: All}");
+
+        // Also if it keeps no subject from being driven yet.
+        for name in ["alpha", "nobody"] {
+            if name == "nobody" {
+                world.remove(state::CONFIG);
+            }
+
+            let problems = check();
+
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("\"audiences\" isn't a setting"));
+        }
+    }
+
+    /// What a person does to the files of a subject.
+    type Act = fn(&World);
+
+    /// The settings for all subjects.
+    fn all(world: &World) -> std::path::PathBuf {
+        world.path("states/driver.yaml")
+    }
+
+    /// Has a failure be followed by a wait that no test outlasts.
+    fn wait_long(world: &mut World) {
+        world.options.retry_delay = Duration::from_secs(3600);
+        world.options.max_retry_delay = Duration::from_secs(3600);
+    }
+
+    #[test]
+    fn run_looks_again_once_its_settings_or_session_are_mended() {
+        let cases: [(Act, Act); 3] = [
+            (
+                |world| world.write(state::CONFIG, "audience: shared"),
+                |world| {
+                    write(&all(world), "audience: {team: All}");
+                },
+            ),
+            (
+                |world| world.write(state::SESSION, "local_2"),
+                |world| world.write(state::SESSION, "local_1"),
+            ),
+            (
+                |world| {
+                    write(&all(world), "audience: {team: All}");
+                    set_mode(&all(world), 0o000);
+                },
+                |world| set_mode(&all(world), 0o644),
+            ),
+        ];
+
+        for (spoil, mend) in cases {
+            let mut world = world(NOTHING);
+            wait_long(&mut world);
+            spoil(&world);
+
+            run_while(&world, || {
+                wait_until("it fails", || world.has(state::ERROR));
+                mend(&world);
+                wait_until("it's read", || is_read(&world, "alpha"));
+            });
+        }
+    }
+
+    #[test]
+    fn run_looks_again_if_the_settings_were_mended_during_the_try() {
+        let lines = [prompt("m1", 1), last_reply("m2", 1), stopped_reply("m3", 2)];
+        let mut world = World::new(&lines, NOTHING);
+        wait_long(&mut world);
+        world.write(state::CONFIG, "audience: shared");
+        world.options.listeners =
+            Listeners::new(Some(CommandLine::parse("sleep 2").unwrap()), None);
+
+        run_while(&world, || {
+            wait_until("it's told of the stop", || !world.marked().is_empty());
+            write(&world.path("states/driver.yaml"), "audience: {team: All}");
+            wait_until("it's read", || {
+                world.read(state::CURSOR).as_deref() == Some("m3")
+            });
+        });
+    }
+
+    #[test]
+    fn check_says_of_a_link_to_nowhere_only_what_it_is() {
+        let world = world(NOTHING);
+        std::os::unix::fs::symlink("nowhere/driver.yaml", world.path("states/driver.yaml"))
+            .unwrap();
+
+        let Options {
+            states,
+            records,
+            projects,
+            ..
+        } = &world.options;
+        let problems = check(states, records, projects).unwrap();
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(!problems[0].contains(Found::PROBLEM), "{problems:?}");
     }
 
     #[test]

@@ -1,4 +1,9 @@
-//! A subject's settings, which whoever adds it writes.
+//! A subject's settings, which whoever adds it writes. Its own file can leave them to the one for all
+//! subjects. Whom the records are for has to be said for that, as a file that's just being written, or
+//! was cut off, could give them to more people otherwise.
+
+use std::path::Path;
+use std::path::PathBuf;
 
 use yaml_rust2::ScanError;
 use yaml_rust2::Yaml;
@@ -9,11 +14,14 @@ use yaml_rust2::parser::Parser;
 use yaml_rust2::scanner::Marker;
 
 use crate::drive::prompt::Audience;
+use crate::drive::state;
+use crate::drive::state::StateDirectory;
+use crate::drive::state::StateError;
 use crate::record::Text;
 use crate::turns::routine::InvalidRoutine;
 use crate::turns::routine::Routine;
 
-/// What's wrong with a subject's settings.
+/// What's wrong with a file of settings.
 #[derive(Debug, thiserror::Error)]
 pub enum InvalidConfig {
     #[error("it isn't YAML")]
@@ -31,6 +39,15 @@ pub enum InvalidConfig {
     #[error("audience isn't a map from at least one label to a hint on when it applies")]
     Audience,
 
+    #[error("there's no audience in it; the one for all subjects takes `audience: shared`")]
+    NoAudience,
+
+    #[error("its audience is shared, but there's none for all subjects")]
+    NothingShared,
+
+    #[error("its audience can't be shared, as it's the file for all subjects")]
+    Circular,
+
     /// With what's left of the text.
     #[error("YAML takes the end of a text for a comment, so it needs quotes: {0} #…")]
     CutOff(String),
@@ -40,6 +57,20 @@ pub enum InvalidConfig {
 
     #[error(transparent)]
     Routine(#[from] InvalidRoutine),
+}
+
+/// A subject's settings can't be used.
+#[derive(Debug, thiserror::Error)]
+pub enum UnusableConfig {
+    #[error(transparent)]
+    Unreadable(#[from] StateError),
+
+    #[error("{} can't be used", .path.display())]
+    Invalid {
+        path: PathBuf,
+        #[source]
+        error: InvalidConfig,
+    },
 }
 
 /// A subject's settings.
@@ -133,32 +164,53 @@ fn find_cut_off(file: &str) -> Result<Option<String>, ScanError> {
     Ok(cut_off.map(|(_, text)| text))
 }
 
-impl Config {
-    /// Who that is for which no model chose anyone.
-    pub fn main_audience(&self) -> &Text {
-        &self.audiences[0].label
-    }
+/// What a subject's own file says for its audience if it's as for all subjects.
+const SHARED: &str = "shared";
 
-    /// The settings that the text of a file is.
-    pub fn parse(text: &str) -> Result<Self, InvalidConfig> {
+/// Whom a subject's records can be for.
+#[derive(Clone, Debug)]
+enum Audiences {
+    These(Vec<Audience>),
+
+    /// As for all subjects.
+    Shared,
+}
+
+/// What one file says, which needn't be all.
+#[derive(Clone, Debug, Default)]
+struct Settings {
+    audiences: Option<Audiences>,
+
+    /// What routine replies look like, or that there are none.
+    routine: Option<Option<Routine>>,
+}
+
+impl Settings {
+    /// What the text of a file says. That's nothing if it's empty.
+    fn parse(text: &str) -> Result<Self, InvalidConfig> {
         let documents = YamlLoader::load_from_str(text)?;
 
         if documents.len() > 1 {
             Err(InvalidConfig::Documents)?;
         }
 
-        let settings = documents
-            .first()
-            .and_then(Yaml::as_hash)
-            .ok_or(InvalidConfig::NoMap)?;
+        let mut settings = Self::default();
 
-        let mut found = None;
-        let mut routine = None;
+        let found = match documents.first() {
+            None | Some(Yaml::Null) => None,
+            Some(document) => Some(document.as_hash().ok_or(InvalidConfig::NoMap)?),
+        };
 
-        for (name, value) in settings {
+        for (name, value) in found.into_iter().flatten() {
             match name.as_str() {
-                Some("audience") => found = audiences(value),
-                Some("skip") => routine = self::routine(value)?,
+                Some("audience") if value.as_str() == Some(SHARED) => {
+                    settings.audiences = Some(Audiences::Shared);
+                }
+                Some("audience") => {
+                    let audiences = audiences(value).ok_or(InvalidConfig::Audience)?;
+                    settings.audiences = Some(Audiences::These(audiences));
+                }
+                Some("skip") => settings.routine = Some(routine(value)?),
                 _ => Err(InvalidConfig::Unknown(
                     name.as_str().unwrap_or_default().to_owned(),
                 ))?,
@@ -169,9 +221,77 @@ impl Config {
             Err(InvalidConfig::CutOff(rest))?;
         }
 
+        Ok(settings)
+    }
+
+    /// What the file at `path` says, which is nothing if there's none.
+    fn read(path: &Path) -> Result<Self, UnusableConfig> {
+        let text = state::read_text(path)?.unwrap_or_default();
+
+        Self::parse(&text).map_err(|error| UnusableConfig::Invalid {
+            path: path.to_path_buf(),
+            error,
+        })
+    }
+}
+
+/// The settings for all subjects.
+#[derive(Debug)]
+pub struct Shared {
+    audiences: Option<Vec<Audience>>,
+    routine: Option<Routine>,
+}
+
+impl Shared {
+    /// What the file at `path` says, which is nothing if there's none.
+    pub fn read(path: &Path) -> Result<Self, UnusableConfig> {
+        let Settings { audiences, routine } = Settings::read(path)?;
+
+        let audiences = match audiences {
+            Some(Audiences::These(audiences)) => Some(audiences),
+            Some(Audiences::Shared) => Err(UnusableConfig::Invalid {
+                path: path.to_path_buf(),
+                error: InvalidConfig::Circular,
+            })?,
+            None => None,
+        };
+
         Ok(Self {
-            audiences: found.ok_or(InvalidConfig::Audience)?,
-            routine,
+            audiences,
+            routine: routine.flatten(),
+        })
+    }
+}
+
+impl Config {
+    /// Who that is for which no model chose anyone.
+    pub fn main_audience(&self) -> &Text {
+        &self.audiences[0].label
+    }
+
+    /// The settings of the subject with this state directory.
+    pub fn read(state: &StateDirectory) -> Result<Self, UnusableConfig> {
+        let [path, shared_path] = state.configs();
+        let invalid = |error| UnusableConfig::Invalid {
+            path: path.clone(),
+            error,
+        };
+
+        // All that's wrong with its own file comes before the one for all subjects.
+        let own = Settings::read(&path)?;
+        let audiences = own
+            .audiences
+            .ok_or_else(|| invalid(InvalidConfig::NoAudience))?;
+        let shared = Shared::read(&shared_path)?;
+
+        Ok(Self {
+            audiences: match audiences {
+                Audiences::These(audiences) => audiences,
+                Audiences::Shared => shared
+                    .audiences
+                    .ok_or_else(|| invalid(InvalidConfig::NothingShared))?,
+            },
+            routine: own.routine.unwrap_or(shared.routine),
         })
     }
 }
@@ -180,12 +300,22 @@ impl Config {
 mod tests {
     use super::*;
 
+    use crate::drive::wake;
+
+    /// The audiences that the settings have themselves.
+    fn these(settings: &Settings) -> &[Audience] {
+        match &settings.audiences {
+            Some(Audiences::These(audiences)) => audiences,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn parse_keeps_the_audiences_in_their_order() {
         let text = "audience:\n  team: The whole team.\n  dm: 'Messages: direct ones'\nskip: 'OK'";
-        let config = Config::parse(text).unwrap();
-        let audiences: Vec<(&str, &str)> = config
-            .audiences
+        let settings = Settings::parse(text).unwrap();
+        let audiences = these(&settings);
+        let audiences: Vec<(&str, &str)> = audiences
             .iter()
             .map(|audience| (audience.label.as_str(), audience.hint.as_str()))
             .collect();
@@ -194,36 +324,27 @@ mod tests {
             audiences,
             [("team", "The whole team."), ("dm", "Messages: direct ones")]
         );
-        assert!(config.routine.is_some());
-
-        assert_eq!(
-            Config::parse("audience: {a: ''}").unwrap().audiences.len(),
-            1
-        );
+        assert!(settings.routine.is_some());
     }
 
     #[test]
     fn parse_takes_a_routine_in_each_way_to_write_it() {
         let routine = |skip: &str| {
-            let config = Config::parse(&format!("audience: {{a: b}}\n{skip}")).unwrap();
+            let settings = Settings::parse(&format!("audience: {{a: b}}\n{skip}")).unwrap();
 
-            config.routine.map(|routine| format!("{routine:?}"))
+            settings.routine.map(|routine| format!("{routine:?}"))
         };
 
-        for none in [
-            "",
-            "skip:",
-            "skip: ~",
-            "skip: null",
-            "skip: Null",
-            "skip: NULL",
-        ] {
-            assert_eq!(routine(none), None, "{none:?}");
+        let none = Some("None".to_owned());
+
+        for null in ["skip:", "skip: ~", "skip: null", "skip: Null", "skip: NULL"] {
+            assert_eq!(routine(null), none, "{null:?}");
         }
 
         let plain = routine("skip: OK");
 
-        assert!(plain.is_some());
+        assert!(plain.is_some() && plain != none);
+        assert_eq!(routine(""), None);
 
         for same in [
             "skip: 'OK'",
@@ -243,17 +364,17 @@ mod tests {
                 "audience: {a: b}\n---\nskip: OK",
                 "there's more than one document",
             ),
-            ("", "it isn't a map"),
             ("team", "it isn't a map"),
             ("audience: {}", "audience isn't a map from"),
             ("audience: [team]", "audience isn't a map from"),
             ("audience: {team: 1}", "audience isn't a map from"),
-            ("skip: OK", "audience isn't a map from"),
+            ("audience: sha", "audience isn't a map from"),
+            ("audience:", "audience isn't a map from"),
             ("audience: {a: b}\nskip: '('", "skip isn't a regular"),
             ("audience: {a: b}\nskip: 3", "skip isn't a text"),
             ("audience: {a: b}\nskips: OK", "\"skips\" isn't a setting"),
         ] {
-            let error = Config::parse(text).unwrap_err().to_string();
+            let error = Settings::parse(text).unwrap_err().to_string();
 
             assert!(error.starts_with(problem), "{text:?}: {error}");
         }
@@ -271,7 +392,7 @@ mod tests {
             ("# Café\naudience:\n  é: Café #1", "Café"),
             ("audience: {a: b}\nskip: Ran job #\\d+", "Ran job"),
         ] {
-            let error = Config::parse(text).unwrap_err().to_string();
+            let error = Settings::parse(text).unwrap_err().to_string();
 
             assert!(
                 error.ends_with(&format!("quotes: {rest} #…")),
@@ -292,9 +413,111 @@ mod tests {
             // Another text starts the same.
             ("Work in\n  ops: 'Work in #ops'", "Work in"),
         ] {
-            let config = Config::parse(&format!("audience:\n  team: {hint}\n  dm: Chats\n"));
+            let settings = Settings::parse(&format!("audience:\n  team: {hint}\n  dm: Chats\n"));
 
-            assert_eq!(config.unwrap().audiences[0].hint, read, "{hint}");
+            assert_eq!(these(&settings.unwrap())[0].hint, read, "{hint}");
+        }
+    }
+
+    /// The label of the first audience and the routine that a subject has, if these are its own
+    /// settings and those for all subjects. Or else what's wrong, without the directory.
+    fn read(own: Option<&str>, shared: Option<&str>) -> Result<(String, Option<String>), String> {
+        let tree = tempfile::tempdir().unwrap();
+        let state = StateDirectory::new(&tree.path().join("alpha")).unwrap();
+
+        for (path, text) in state.configs().iter().zip([own, shared]) {
+            if let Some(text) = text {
+                crate::testing::write(path, text);
+            }
+        }
+
+        let in_tree = format!("{}/", tree.path().display());
+
+        Config::read(&state)
+            .map(|config| {
+                (
+                    config.main_audience().as_str().to_owned(),
+                    config.routine.map(|routine| format!("{routine:?}")),
+                )
+            })
+            .map_err(|error| wake::describe(&error).replace(&in_tree, ""))
+    }
+
+    #[test]
+    fn read_takes_from_the_settings_for_all_what_a_subject_leaves_to_them() {
+        let all = "audience: {team: All}\nskip: Waiting";
+        let read = |own| read(Some(own), Some(all)).unwrap();
+        let team = "team".to_owned();
+
+        let (label, routine) = read("audience: shared");
+
+        assert_eq!(label, team);
+        assert!(routine.is_some());
+
+        // Each is taken whole, and a null is a word, too.
+        assert_eq!(read("audience: {ops: Some}"), ("ops".to_owned(), routine));
+        assert_eq!(read("audience: shared\nskip:"), (team, None));
+        assert_eq!(
+            self::read(Some(all), None).unwrap(),
+            read("audience: shared")
+        );
+    }
+
+    /// A file that's just being written, or was cut off, would give the records to others than it
+    /// says.
+    #[test]
+    fn read_takes_no_audience_that_it_isnt_told_to() {
+        let all = Some("audience: {team: All}\nskip: Waiting");
+
+        for own in [
+            None,
+            Some(""),
+            Some("# Nothing\n"),
+            Some("---\n"),
+            Some("skip: Waiting"),
+            Some("\0\0\0\0"),
+        ] {
+            let problem = read(own, all).unwrap_err();
+
+            assert!(
+                problem.starts_with("alpha/driver.yaml can't be used: there's no audience in it"),
+                "{own:?}: {problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_says_which_file_is_wrong() {
+        let good = Some("audience: {team: All}");
+        let shared = Some("audience: shared");
+
+        for (own, all, problem) in [
+            (
+                shared,
+                None,
+                "alpha/driver.yaml can't be used: its audience is shared, but there's none for \
+                 all subjects",
+            ),
+            (
+                Some("a"),
+                good,
+                "alpha/driver.yaml can't be used: it isn't a map",
+            ),
+            (good, Some("a"), "driver.yaml can't be used: it isn't a map"),
+            (
+                Some(""),
+                Some("a"),
+                "alpha/driver.yaml can't be used: there's no audience in it; the one for all \
+                 subjects takes `audience: shared`",
+            ),
+            (
+                shared,
+                shared,
+                "driver.yaml can't be used: its audience can't be shared, as it's the file for \
+                 all subjects",
+            ),
+        ] {
+            assert_eq!(read(own, all).unwrap_err(), problem);
         }
     }
 }
