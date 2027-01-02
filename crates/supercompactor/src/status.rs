@@ -97,7 +97,9 @@ pub struct Status {
     pub subject: Subject,
     pub condition: Condition,
 
-    /// Since when that's so, if it's anything that needs a person and if that's known.
+    /// Since when that's so, if it's anything that needs a person and if that's known. For a
+    /// subject that's behind, it's since when its oldest unread turn has been too old, so it moves
+    /// on as turns are read.
     pub since: Option<DateTime<Utc>>,
 
     /// What its state directory says, if it has one.
@@ -177,7 +179,10 @@ impl Sources {
             Some(driving) if driving.error.is_some() => (Condition::Failing, driving.failing_since),
             _ if is_behind => (
                 Condition::Behind,
-                pending.and_then(|ended| ended.checked_add_signed(self.stale)),
+                // If the last message that was read isn't found, neither is the oldest unread turn.
+                times
+                    .and_then(|times| times.oldest_unread)
+                    .and_then(|ended| ended.checked_add_signed(self.stale)),
             ),
             _ if times.is_none() => (Condition::Unknown, None),
             _ => (Condition::Ok, None),
@@ -1276,6 +1281,20 @@ mod tests {
         assert!(status.notes[0].contains("states/alpha/cursor"));
     }
 
+    /// Whether the subject is driven and since when it isn't are both in it.
+    #[cfg(unix)]
+    #[test]
+    fn check_says_once_that_a_lock_file_cant_be_opened() {
+        let computer = Computer::new(&finished());
+        computer.write_state(state::CURSOR, "m2");
+        std::os::unix::fs::symlink(state::LOCK, computer.path("states/alpha/driver")).unwrap();
+
+        let status = computer.check();
+
+        assert_eq!(status.notes.len(), 1, "{:?}", status.notes);
+        assert!(status.notes[0].contains("states/alpha/driver"));
+    }
+
     #[test]
     fn check_says_if_theres_no_telling_whether_somebody_stopped_a_subject() {
         let computer = Computer::new(&finished());
@@ -1339,6 +1358,12 @@ mod tests {
         assert_eq!(since(None, released), at_release);
         assert_eq!(since(Some("by a person"), released), at_release);
         assert_eq!(since(Some(""), released), at_release);
+
+        // Nothing has driven it since then, whatever a person writes later.
+        assert_eq!(
+            since(Some("2026-12-11T00:00:00Z on holiday"), released),
+            at_release
+        );
         assert_eq!(
             since(Some("2026-12-08T00:00:00Z no answer"), released),
             Some("2026-12-08T00:00:00+00:00".to_owned())
@@ -1382,6 +1407,9 @@ mod tests {
 
         // An earlier version only keeps the time of the last failure.
         assert_eq!(since(&[unread, error]), (Condition::Failing, None));
+
+        // There's no telling which turn is the oldest.
+        assert_eq!(since(&[(state::CURSOR, "gone")]), (Condition::Behind, None));
         assert_eq!(since(&[(state::CURSOR, "m2")]), (Condition::Ok, None));
     }
 
@@ -1396,6 +1424,24 @@ mod tests {
         assert!(matches!(locked, Locking::Locked(_)));
         assert!(driving.is_running);
         assert!(driving.is_driven);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_has_no_time_of_what_isnt_so() {
+        let computer = Computer::new(&finished());
+        let time = "2026-12-09T00:00:00Z";
+        computer.write_state(state::FAILING_SINCE, time);
+
+        let state = StateDirectory::new(&computer.path("states/alpha")).unwrap();
+        let _locked = state.lock().unwrap();
+
+        // The program that drives it has yet to see this.
+        computer.write_state(state::STOPPED, time);
+
+        let driving = computer.check().driving.unwrap();
+
+        assert_eq!((driving.stopped_since, driving.failing_since), (None, None));
     }
 
     #[test]

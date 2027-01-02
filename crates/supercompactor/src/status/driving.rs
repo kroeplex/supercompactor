@@ -113,16 +113,25 @@ impl Driving {
         ]
         .map(&mut read);
 
-        let is_running = state.is_driven().map_err(&mut note).unwrap_or_default();
-        let released = (!is_running)
+        // The time is in the same file, so only one of these can say what's wrong with it.
+        let is_running = state.is_driven().map_err(&mut note);
+        let released = matches!(is_running, Ok(false))
             .then(|| state.read(state::LOCK).map_err(&mut note).ok().flatten())
             .flatten();
+        let is_running = is_running.unwrap_or_default();
 
         let mut has = |name| state.has(name).map_err(&mut note).unwrap_or_default();
         let is_driven = is_running || has(state::CONFIG);
 
-        // A person who writes the file may leave the time out.
-        let stopped_since = parse_time(why.as_deref()).or_else(|| parse_time(released.as_deref()));
+        // A person who writes the file may leave the time out, or do so long after `drive` let the
+        // subject go.
+        let stopped_since = [&why, &released]
+            .into_iter()
+            .filter_map(|text| parse_time(text.as_deref()))
+            .min()
+            .filter(|_| !is_running);
+
+        let failing_since = parse_time(failing_since.as_deref()).filter(|_| failure.is_some());
 
         // The file counts even if nothing could be written to it.
         let stop = has(state::STOPPED).then(|| {
@@ -142,7 +151,7 @@ impl Driving {
             is_running,
             error: stop.or(failure).filter(|_| is_driven),
             stopped_since,
-            failing_since: parse_time(failing_since.as_deref()),
+            failing_since,
         }
     }
 }

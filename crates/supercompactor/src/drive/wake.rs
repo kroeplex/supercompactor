@@ -905,6 +905,9 @@ impl Driven<'_> {
         self.leave_window(Some(session), reason)?;
         self.locked.remove(state::OUTCOME)?;
 
+        // Already now, as the next failure isn't in a row with an earlier one.
+        self.clear_error()?;
+
         if outcome.is_backfill {
             Ok(Step::More)
         } else {
