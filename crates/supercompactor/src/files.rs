@@ -29,18 +29,18 @@ pub struct Unreadable {
     pub error: io::Error,
 }
 
-/// Which file a path leads to, and its state.
+/// A file among those of its disk, and its state. This can be saved, and a disk's number
+/// can't, as that can be another one once the computer was restarted.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Identity {
-    device: u64,
-    inode: u64,
+pub struct OnDisk {
+    pub inode: u64,
 
     /// When anything about it last changed, in seconds and nanoseconds since the epoch: what
     /// it holds, or who may read it. `None` where the system doesn't tell.
     pub changed: Option<(u64, u64)>,
 }
 
-impl Identity {
+impl OnDisk {
     #[cfg(unix)]
     pub fn of(metadata: &Metadata) -> Self {
         use std::os::unix::fs::MetadataExt as _;
@@ -49,7 +49,6 @@ impl Identity {
         let nanoseconds = u64::try_from(metadata.ctime_nsec());
 
         Self {
-            device: metadata.dev(),
             inode: metadata.ino(),
             changed: seconds.ok().zip(nanoseconds.ok()),
         }
@@ -60,10 +59,32 @@ impl Identity {
     pub fn of(_: &Metadata) -> Self {
         Self::default()
     }
+}
+
+/// Which file a path leads to, and its state, for as long as the program runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Identity {
+    device: u64,
+    file: OnDisk,
+}
+
+impl Identity {
+    pub fn of(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        let device = std::os::unix::fs::MetadataExt::dev(metadata);
+
+        #[cfg(not(unix))]
+        let device = 0;
+
+        Self {
+            device,
+            file: OnDisk::of(metadata),
+        }
+    }
 
     /// Whether this is the same file as the other, whatever was written to it since.
     pub fn is_file(&self, other: &Self) -> bool {
-        (self.device, self.inode) == (other.device, other.inode)
+        (self.device, self.file.inode) == (other.device, other.file.inode)
     }
 }
 
