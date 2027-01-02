@@ -1,5 +1,5 @@
-//! Whatever could hide a stop holds the session: `status` and `readable` say so, and neither they nor
-//! `turns` give out any of it. `snapshot` doesn't either once the session is marked.
+//! Whatever could hide a stop holds the session: `status` and `readable` say so, and neither they
+//! nor `turns` give out any of it. `snapshot` doesn't either once the session is marked.
 
 use std::path::Path;
 use std::path::PathBuf;
