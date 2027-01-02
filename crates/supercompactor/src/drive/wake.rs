@@ -349,7 +349,7 @@ impl Driven<'_> {
             .write(state::STOPPED, &format!("{} {reason}", Moment::now()))
             .map_err(WakeError::from)
             .and_then(|()| self.leave_window(session, reason))
-            .and_then(|()| Ok(self.locked.remove(state::ERROR)?));
+            .and_then(|()| Ok(self.clear_error()?));
 
         log::error!(
             "{subject}: stopped: {reason}; remove {} to go on after that",
@@ -587,9 +587,21 @@ impl Driven<'_> {
 
     /// Writes down what went wrong, for `status` and people to see.
     pub fn note_error(&self, error: &dyn Error) -> Result<(), StateError> {
-        let note = format!("{} {}", Moment::now(), describe(error));
+        let now = Moment::now().to_string();
 
-        self.locked.write(state::ERROR, &note)
+        // First, so that there's no error without it. What's there from an earlier row goes.
+        if !self.state().has(state::ERROR)? {
+            self.locked.write(state::FAILING_SINCE, &now)?;
+        }
+
+        self.locked
+            .write(state::ERROR, &format!("{now} {}", describe(error)))
+    }
+
+    /// Takes in that nothing is wrong any more.
+    pub fn clear_error(&self) -> Result<(), StateError> {
+        self.locked.remove(state::ERROR)?;
+        self.locked.remove(state::FAILING_SINCE)
     }
 
     /// The end of a window whose records are in the store, but whose cursor wasn't saved, as after a
@@ -1605,6 +1617,30 @@ mod tests {
 
     fn count_told(world: &World) -> usize {
         std::fs::read_to_string(world.path("told")).map_or(0, |told| told.lines().count())
+    }
+
+    #[test]
+    fn note_error_keeps_when_the_first_in_a_row_was() {
+        let world = world(&turns(), NOTHING);
+        let since = || world.read(state::FAILING_SINCE);
+        world.write(state::FAILING_SINCE, "from an earlier row");
+
+        world.with(|driven| {
+            driven.note_error(&WakeError::NoSession).unwrap();
+            let first = since().unwrap();
+
+            assert!(world.read(state::ERROR).unwrap().starts_with(&first));
+
+            std::thread::sleep(Duration::from_secs(1));
+            driven.note_error(&WakeError::NoSession).unwrap();
+
+            assert_eq!(since().unwrap(), first);
+            assert!(!world.read(state::ERROR).unwrap().starts_with(&first));
+
+            driven.clear_error().unwrap();
+
+            assert!(!world.has(state::ERROR) && since().is_none());
+        });
     }
 
     #[test]

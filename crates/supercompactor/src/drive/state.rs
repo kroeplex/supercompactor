@@ -15,6 +15,7 @@ use crate::files::Identity;
 use crate::files::Place;
 use crate::files::Unreadable;
 use crate::name::Subject;
+use crate::time::Moment;
 
 /// The subject's settings. Only a directory that has them is driven.
 pub const CONFIG: &str = "driver.yaml";
@@ -30,6 +31,9 @@ pub const START: &str = "start";
 
 /// The last failure and its time, while the subject fails.
 pub const ERROR: &str = "driver-error";
+
+/// The time of the first failure in a row, while the subject fails.
+pub const FAILING_SINCE: &str = "driver-failing-since";
 
 /// Why and when `drive` stopped with the subject, until a person removes it. A person can write
 /// it too.
@@ -51,8 +55,9 @@ pub const USAGE: &str = "usage.jsonl";
 /// The session that summarizes the subject in place of `drive`, from an earlier version.
 pub const SUMMARIZER: &str = "summarizer";
 
-/// What's locked by whoever drives the subject.
-const LOCK: &str = "driver";
+/// What's locked by whoever drives the subject. It has the time at which the last one let go of it,
+/// and nothing while it's locked, or if that one was killed.
+pub const LOCK: &str = "driver";
 
 /// How often a lock is tried for, as somebody may only be looking whether it's held.
 const TRIES: usize = 5;
@@ -88,15 +93,50 @@ impl StateError {
     }
 }
 
+/// Makes sure that the directory at `path` still has the file `lock`. If it was removed and made
+/// again, or only the file was, another program can have the new one's lock.
+fn check(path: &Path, lock: &File) -> Result<(), StateError> {
+    let error = |error| StateError::of(path, LOCK, error);
+    let found = Identity::of(&path.join(LOCK).metadata().map_err(error)?);
+    let locked = Identity::of(&lock.metadata().map_err(error)?);
+
+    if found.is_file(&locked) {
+        Ok(())
+    } else {
+        Err(StateError::Gone(path.to_path_buf()))
+    }
+}
+
+/// A file that this program has locked.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Drop for Lock {
+    /// Lets go of the lock. A program that's just being started has a copy of each open file, so
+    /// it isn't enough to close this one.
+    fn drop(&mut self) {
+        // If it fails, the lock ends with the copies.
+        let _ = self.0.unlock();
+    }
+}
+
 /// A subject's state directory, which this program drives for as long as it has this. Nothing
 /// else can write to it.
 #[derive(Debug)]
 pub struct LockedDirectory {
     directory: StateDirectory,
-    lock: File,
+    lock: Lock,
 }
 
 impl LockedDirectory {
+    /// Starts to drive the subject. Until it lets go of it, the locked file is empty.
+    fn take(directory: StateDirectory, lock: Lock) -> Result<Self, StateError> {
+        let emptied = lock.0.set_len(0);
+        emptied.map_err(|error| StateError::of(&directory.path, LOCK, error))?;
+
+        Ok(Self { directory, lock })
+    }
+
     pub fn directory(&self) -> &StateDirectory {
         &self.directory
     }
@@ -107,18 +147,9 @@ impl LockedDirectory {
         move |error| StateError::of(path, name, error)
     }
 
-    /// Makes sure that this is still the directory that was locked. If it was removed and made
-    /// again, or only the locked file was, another program can have the new one's lock.
+    /// Makes sure that this is still the directory that was locked.
     pub fn check(&self) -> Result<(), StateError> {
-        let found = self.directory.path(LOCK).metadata();
-        let found = Identity::of(&found.map_err(self.error(LOCK))?);
-        let locked = Identity::of(&self.lock.metadata().map_err(self.error(LOCK))?);
-
-        if found.is_file(&locked) {
-            Ok(())
-        } else {
-            Err(StateError::Gone(self.directory.path.clone()))
-        }
+        check(&self.directory.path, &self.lock.0)
     }
 
     /// Makes the file `name` have `value`, all at once, so that nobody reads half of it. It's on
@@ -153,11 +184,12 @@ impl LockedDirectory {
 }
 
 impl Drop for LockedDirectory {
-    /// Lets go of the lock. A program that's just being started has a copy of each open file, so
-    /// it isn't enough to close this one.
+    /// Writes down when it lets go of the subject, in the locked file itself, as another one in its
+    /// place could be locked at once.
     fn drop(&mut self) {
-        // If it fails, the lock ends with the copies.
-        let _ = self.lock.unlock();
+        if let Err(error) = writeln!(self.lock.0, "{}", Moment::now()) {
+            log::warn!("{}", self.error(LOCK)(error));
+        }
     }
 }
 
@@ -262,19 +294,18 @@ impl StateDirectory {
 
     /// Takes the lock on `file`, or gives `None` if another program has it, or if there's another
     /// file by now.
-    fn try_lock(&self, file: File) -> Result<Option<LockedDirectory>, StateError> {
-        let is_locked = match file.try_lock() {
-            Ok(()) => true,
-            Err(TryLockError::WouldBlock) => false,
+    fn try_lock(&self, file: File) -> Result<Option<Lock>, StateError> {
+        let lock = match file.try_lock() {
+            Ok(()) => Some(Lock(file)),
+            Err(TryLockError::WouldBlock) => None,
             Err(TryLockError::Error(error)) => Err(StateError::of(&self.path, LOCK, error))?,
         };
-        let locked = LockedDirectory {
-            directory: self.clone(),
-            lock: file,
-        };
+        let checked = lock
+            .as_ref()
+            .map_or(Ok(()), |lock| check(&self.path, &lock.0));
 
-        match locked.check() {
-            Ok(()) => Ok(is_locked.then_some(locked)),
+        match checked {
+            Ok(()) => Ok(lock),
             Err(StateError::Gone(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -285,9 +316,9 @@ impl StateDirectory {
     pub fn lock(&self) -> Result<Locking, StateError> {
         let mut tries = 1;
 
-        let locked = loop {
+        let lock = loop {
             match self.try_lock(self.open_lock()?)? {
-                Some(locked) => break Some(locked),
+                Some(lock) => break Some(lock),
                 None if tries == TRIES => break None,
                 None => std::thread::sleep(BETWEEN_TRIES),
             }
@@ -295,9 +326,9 @@ impl StateDirectory {
             tries += 1;
         };
 
-        Ok(match locked {
+        Ok(match lock {
             Some(_) if self.has(STOPPED)? => Locking::Stopped,
-            Some(locked) => Locking::Locked(locked),
+            Some(lock) => Locking::Locked(LockedDirectory::take(self.clone(), lock)?),
             None => Locking::Taken,
         })
     }
@@ -474,10 +505,36 @@ mod tests {
     fn lock_ends_even_if_a_copy_of_its_file_is_open() {
         let (_tree, state) = state();
         let locked = lock(&state);
-        let _copy = locked.lock.try_clone().unwrap();
+        let _copy = locked.lock.0.try_clone().unwrap();
         drop(locked);
 
         assert!(!state.is_driven().unwrap());
+    }
+
+    #[test]
+    fn lock_leaves_behind_when_it_was_let_go_of() {
+        let (_tree, state) = state();
+        let before = Moment::now().to_string();
+        let read = || std::fs::read_to_string(state.path(LOCK)).unwrap();
+
+        // It's empty meanwhile, also if there was something longer.
+        std::fs::write(state.path(LOCK), "x".repeat(100)).unwrap();
+        let locked = lock(&state);
+
+        assert_eq!(read(), "");
+
+        drop(locked);
+        let released = read();
+
+        assert_eq!(released.lines().count(), 1);
+        assert!(*before <= *released && *released <= *format!("{}\n", Moment::now()));
+
+        // Nobody drives it from here on, so this stays.
+        std::fs::write(state.path(LOCK), "2026-12-01T12:55:00Z\n").unwrap();
+        std::fs::write(state.path(STOPPED), "").unwrap();
+
+        assert!(matches!(state.lock().unwrap(), Locking::Stopped));
+        assert_eq!(read(), "2026-12-01T12:55:00Z\n");
     }
 
     #[test]

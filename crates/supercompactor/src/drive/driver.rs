@@ -59,7 +59,7 @@ impl Driven<'_> {
         loop {
             let followed = match self.wake() {
                 Ok(Woken::Done(seen)) => {
-                    self.locked.remove(state::ERROR)?;
+                    self.clear_error()?;
                     backoff.reset();
                     failures = 0;
 
@@ -380,7 +380,9 @@ mod tests {
 
             world.write(state::SESSION, "local_1");
             wait_until("it's read", || is_read(&world, "alpha"));
-            wait_until("nothing's wrong", || !world.has(state::ERROR));
+            wait_until("nothing's wrong", || {
+                !world.has(state::ERROR) && !world.has(state::FAILING_SINCE)
+            });
         });
     }
 
