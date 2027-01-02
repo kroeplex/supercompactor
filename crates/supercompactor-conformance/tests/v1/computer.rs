@@ -32,8 +32,8 @@ pub fn entries() -> Vec<serde_json::Value> {
     ]
 }
 
-/// The session `local_1`, its subject `alpha`, and the store that has a summary of it, on a computer
-/// that holds marked sessions.
+/// The session `local_1`, its subject `alpha`, and the store that has a summary of it, on a
+/// computer that holds marked sessions.
 pub struct Computer<'a> {
     pub harness: &'a Harness,
     pub store: Store<'a>,

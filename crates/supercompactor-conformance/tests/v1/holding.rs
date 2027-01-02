@@ -14,8 +14,8 @@ fn of_beta(record: serde_json::Value) -> serde_json::Value {
     record::with(record, &serde_json::json!({"subject": "beta"}))
 }
 
-/// A computer without the setting goes by any log in the store that says since when. The subject's own
-/// log says it once the stop is recorded, which is all that the Python goes by.
+/// A computer without the setting goes by any log in the store that says since when. The subject's
+/// own log says it once the stop is recorded, which is all that the Python goes by.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn session_is_held_if_another_subjects_log_says_that_holding_is_on() {
@@ -50,7 +50,8 @@ fn session_is_held_if_another_subjects_log_says_that_holding_is_on() {
     });
 }
 
-/// A log that says it, but not in a way that can be read, leaves open that it's since before any stop.
+/// A log that says it, but not in a way that can be read, leaves open that it's since before any
+/// stop.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn marked_session_is_held_if_another_subjects_log_is_unclear_about_since_when() {
@@ -73,26 +74,37 @@ fn marked_session_is_held_if_another_subjects_log_is_unclear_about_since_when() 
     });
 }
 
-/// A session can move from one subject to another, and its mark stays in the earlier one's log.
+/// A session can move from one subject to another, and its mark stays in the earlier one's log. A
+/// program may go by the first entry that it finds for a session, so there's only one.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn session_is_held_by_another_subjects_mark() {
-    Harness::test(|harness| {
-        let computer = Computer::new(harness);
-        let mark = marks::mark("12:02", &serde_json::json!({}));
+    let standing = || marks::mark("12:02", &serde_json::json!({}));
+    let cleared = marks::mark(
+        "12:02",
+        &serde_json::json!({"state": "cleared", "by": "Sam"}),
+    );
 
-        computer.store.append(&[of_beta(mark)]);
-        computer.assert_held("marked by beta");
+    for (own, records) in [
+        ("none", vec![]),
+        ("a cleared one", vec![cleared]),
+        ("one that holds it too", vec![standing()]),
+    ] {
+        Harness::test(|harness| {
+            let computer = Computer::new(harness);
+            computer
+                .store
+                .append(&[vec![of_beta(standing())], records].concat());
 
-        let status = computer.status("alpha");
+            computer.assert_held(own);
 
-        assert!(
-            status["note"]
-                .as_str()
-                .is_some_and(|note| note.contains("beta")),
-            "{status}"
-        );
-    });
+            let status = computer.status("alpha");
+            let note = status["note"].as_str().unwrap_or_default();
+
+            assert_eq!(computer::held(&status), [("local_1", true)], "{own}");
+            assert!(note.contains("beta"), "{own}: {status}");
+        });
+    }
 }
 
 /// The next scan for this subject records the stop anew.
