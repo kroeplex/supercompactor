@@ -34,8 +34,10 @@ impl Driven<'_> {
     fn back_off(&self, error: &WakeError, backoff: &mut Backoff) -> Result<(), StateError> {
         log::warn!("{}: {}", self.state().subject(), wake::describe(error));
 
-        if let Err(StateError::Gone(path)) = self.note_error(error) {
-            Err(StateError::Gone(path))?;
+        match self.note_error(error) {
+            Err(StateError::Gone(path)) => Err(StateError::Gone(path))?,
+            Err(error) => log::warn!("{}: {}", self.state().subject(), wake::describe(&error)),
+            Ok(()) => {}
         }
 
         let deadline = clock::now().saturating_add(backoff.take_delay());

@@ -129,12 +129,14 @@ pub struct LockedDirectory {
 }
 
 impl LockedDirectory {
-    /// Starts to drive the subject. Until it lets go of it, the locked file is empty.
-    fn take(directory: StateDirectory, lock: Lock) -> Result<Self, StateError> {
-        let emptied = lock.0.set_len(0);
-        emptied.map_err(|error| StateError::of(&directory.path, LOCK, error))?;
+    /// Starts to drive the subject. Until it lets go of it, the locked file is empty. If that fails,
+    /// it's only logged, as nothing but `status` goes by what's in there.
+    fn take(directory: StateDirectory, lock: Lock) -> Self {
+        if let Err(error) = lock.0.set_len(0) {
+            log::warn!("{}", StateError::of(&directory.path, LOCK, error));
+        }
 
-        Ok(Self { directory, lock })
+        Self { directory, lock }
     }
 
     pub fn directory(&self) -> &StateDirectory {
@@ -328,7 +330,7 @@ impl StateDirectory {
 
         Ok(match lock {
             Some(_) if self.has(STOPPED)? => Locking::Stopped,
-            Some(lock) => Locking::Locked(LockedDirectory::take(self.clone(), lock)?),
+            Some(lock) => Locking::Locked(LockedDirectory::take(self.clone(), lock)),
             None => Locking::Taken,
         })
     }

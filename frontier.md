@@ -77,7 +77,8 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
   it tells whether all that came since is routine.
 - It tells the model what a window is about, with the subject's topics, makes the call by
   whatever command is given, and turns the answer into records.
-- It reads and writes a subject's state directory, and tells whether a program drives it.
+- It reads and writes a subject's state directory, and tells whether a program drives it. `drive`
+  keeps there since when the subject fails, and when it let go of it.
 - It reads a subject's settings, and sets the order and the pace of the model calls.
 - It drives every subject: it waits for the next turn of each session, and has the model summarize
   what's new.
