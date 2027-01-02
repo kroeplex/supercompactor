@@ -180,7 +180,7 @@ impl Sources {
 
         match driving {
             Some(driving) if !driving.is_running => (Condition::Stopped, driving.stopped_since),
-            Some(driving) if driving.error.is_some() => (Condition::Failing, driving.failing_since),
+            Some(driving) if driving.is_failing => (Condition::Failing, driving.failing_since),
             _ if is_behind => (
                 Condition::Behind,
                 // If the last message that was read isn't found, neither is the oldest unread turn.
@@ -1355,7 +1355,7 @@ mod tests {
         let stopped = error(&[state::ERROR, state::CONFIG, state::STOPPED]).unwrap();
 
         assert!(
-            stopped.starts_with("stopped it failed; remove "),
+            stopped.starts_with("stopped it failed; to go on, run supercompactor resume --failed "),
             "{stopped}"
         );
     }

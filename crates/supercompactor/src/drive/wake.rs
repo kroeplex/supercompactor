@@ -348,18 +348,27 @@ impl Driven<'_> {
     /// is if the call was on no session that's known.
     fn halt(&self, session: Option<&Id>, reason: &str) {
         let subject = self.state().subject();
-        let path = self.state().path(state::STOPPED);
+
+        // A person can have paused the subject meanwhile, and that has to be known once it's resumed.
+        let earlier = self.state().stop().ok().flatten().unwrap_or_default();
+        let earlier: Vec<&str> = earlier.split_whitespace().collect();
+        let before = if earlier.is_empty() {
+            String::new()
+        } else {
+            format!("; before that: {}", earlier.join(" "))
+        };
+        let stop = format!("{} {reason}{before}", Moment::now());
 
         let halted = self
             .locked
-            .write(state::STOPPED, &format!("{} {reason}", Moment::now()))
+            .write(state::STOPPED, &stop)
             .map_err(WakeError::from)
             .and_then(|()| self.leave_window(session, reason))
             .and_then(|()| Ok(self.clear_error()?));
 
         log::error!(
-            "{subject}: stopped: {reason}; remove {} to go on after that",
-            path.display()
+            "{subject}: stopped: {reason}; {}",
+            self.state().how_to_resume(&stop)
         );
 
         if let Err(error) = halted {
@@ -1884,6 +1893,24 @@ mod tests {
 
         assert!(matches!(world.wake(), Ok(Woken::Halted)));
         assert_eq!(world.read(state::CURSOR).as_deref(), Some("m4"));
+    }
+
+    #[test]
+    fn wake_keeps_why_the_subject_was_paused_if_the_call_fails() {
+        let world = world(&turns(), "sleep 0.5; exit 1");
+
+        let woken = world.wake_while(|| {
+            world.state().pause(Some("A move")).unwrap();
+        });
+
+        assert!(matches!(woken, Ok(Woken::Halted)), "{woken:?}");
+        assert!(world.is_stopped_for("failed"));
+        assert!(world.is_stopped_for("; before that: 2"));
+        assert!(world.is_stopped_for("Z paused: A move"));
+        assert!(!matches!(
+            world.state().resume(false).unwrap(),
+            state::Resumed::Resumed(_)
+        ));
     }
 
     #[test]

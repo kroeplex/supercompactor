@@ -52,8 +52,12 @@ pub struct Driving {
     /// Whether a program drives it now.
     pub is_running: bool,
 
-    /// Why `drive` stopped with it, or else what failed last, if that still does.
+    /// Why it's stopped, or else what failed last, if that still does.
     pub error: Option<String>,
+
+    /// Whether what was tried last failed. One that's stopped isn't tried any more, also if a program
+    /// has yet to let go of it.
+    pub is_failing: bool,
 
     /// Since when nothing drives it, if nothing does and that's known.
     pub stopped_since: Option<DateTime<Utc>>,
@@ -134,13 +138,9 @@ impl Driving {
         let failing_since = parse_time(failing_since.as_deref()).filter(|_| failure.is_some());
 
         // The file counts even if nothing could be written to it.
-        let stop = has(state::STOPPED).then(|| {
-            format!(
-                "stopped{}; remove {} to resume after its window",
-                why.map(|why| format!(" {why}")).unwrap_or_default(),
-                state.path(state::STOPPED).display()
-            )
-        });
+        let why = why.map_or_else(String::new, |why| format!(" {why}"));
+        let stop = has(state::STOPPED)
+            .then(|| format!("stopped{why}; {}", state.how_to_resume(why.trim_start())));
 
         Self {
             session: session.ok().flatten().filter(|written| !written.is_empty()),
@@ -149,6 +149,7 @@ impl Driving {
             summarizer,
             is_driven,
             is_running,
+            is_failing: is_driven && stop.is_none() && failure.is_some(),
             error: stop.or(failure).filter(|_| is_driven),
             stopped_since,
             failing_since,

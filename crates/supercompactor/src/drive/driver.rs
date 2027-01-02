@@ -171,11 +171,10 @@ fn why_not(state: &StateDirectory) -> Result<Option<String>, StateError> {
             "a session summarizes it, by {}",
             state.path(state::SUMMARIZER).display()
         ))
-    } else if state.has(state::STOPPED)? {
-        Some(format!(
-            "it's stopped; remove {} to go on",
-            state.path(state::STOPPED).display()
-        ))
+    } else if state.is_stopped()? {
+        let stop = state.stop()?.unwrap_or_default();
+
+        Some(format!("it's stopped; {}", state.how_to_resume(&stop)))
     } else {
         None
     })
@@ -680,6 +679,22 @@ mod tests {
 
         assert!(!is_read(&world, "alpha"));
         assert_eq!(world.prompts().len(), 2);
+    }
+
+    #[test]
+    fn run_carries_out_what_came_of_a_call_on_a_paused_subject() {
+        let world = world(NOTHING);
+        world.write(state::CALLING, "m4");
+        world.write(state::OUTCOME, "{");
+        world.state().pause(Some("A move")).unwrap();
+
+        run_while(&world, || {
+            wait_until("it's carried out", || !world.has(state::OUTCOME));
+        });
+
+        assert_eq!(world.marked(), [["call"]]);
+        assert!(world.is_stopped_for("paused: A move"));
+        assert_eq!(world.prompts(), [""; 0]);
     }
 
     #[test]
