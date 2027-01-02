@@ -3,6 +3,7 @@ import pytest
 import pytest_mock
 from supercompactor import _call
 from supercompactor import _drive
+from supercompactor import _lock
 from tests._botwatch import FakeRun
 from tests._botwatch import patch_botwatch
 from tests._drive import Fixture
@@ -45,7 +46,7 @@ async def test_Driver__drive_subject__stops_after_a_call_that_isn_t_temporary(
     assert (fixture.state / _drive.STOP_NAME).read_text().endswith(f' {reason}\n')
     assert not (fixture.state / _drive.ERROR_NAME).exists()
     assert not (fixture.state / _drive.CALLING_NAME).exists()
-    assert not _drive.is_driving(fixture.state)
+    assert not _lock.is_driving(fixture.state)
     assert f'alpha: stopped: {reason}; remove ' in caplog.text
     fixture.driver.rescan()
     assert 'alpha: skipped: stopped: remove ' in caplog.text
