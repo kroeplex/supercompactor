@@ -454,7 +454,7 @@ impl Driven<'_> {
 
         loop {
             match self.mark_stopped(audience, asked.session, stop) {
-                Err(error) if !(self.is_over)() => {
+                Err(error) if !self.shared.shutdown.is_asked() => {
                     log::error!("{}: {}", self.state().subject(), describe(&error));
                     self.shared.shutdown.sleep(self.shared.options.retry_delay);
                 }
@@ -484,7 +484,8 @@ impl Driven<'_> {
     }
 
     /// Keeps what came of the call until the next step carries it out. It's tried until that works,
-    /// as it's nowhere else yet.
+    /// as it's nowhere else yet. Only the end of the whole program is a reason not to, and not that a
+    /// person paused the subject or took it out.
     fn keep(&self, asked: &Asked<'_>, called: Called) -> Result<(), StateError> {
         let outcome = Outcome {
             session: asked.session.clone(),
@@ -496,7 +497,7 @@ impl Driven<'_> {
 
         loop {
             match self.locked.write(state::OUTCOME, json.as_str()) {
-                Err(error @ StateError::Io { .. }) if !(self.is_over)() => {
+                Err(error @ StateError::Io { .. }) if !self.shared.shutdown.is_asked() => {
                     log::error!("{}: {}", self.state().subject(), describe(&error));
                     self.shared.shutdown.sleep(self.shared.options.retry_delay);
                 }
@@ -1021,7 +1022,13 @@ impl Driven<'_> {
 
             match self.step(turn.take())? {
                 Step::More => {}
-                Step::NeedsTurn => turn = self.shared.calls.wait_for_turn(self.is_over),
+                Step::NeedsTurn => {
+                    // The next step sees that it's paused.
+                    let is_over =
+                        || (self.is_over)() || self.state().is_stopped().unwrap_or_default();
+
+                    turn = self.shared.calls.wait_for_turn(is_over);
+                }
                 Step::Woken(woken) => break Ok(woken),
             }
         }
@@ -1893,6 +1900,84 @@ mod tests {
 
         assert!(matches!(world.wake(), Ok(Woken::Halted)));
         assert_eq!(world.read(state::CURSOR).as_deref(), Some("m4"));
+    }
+
+    #[test]
+    fn step_gives_up_on_a_stop_only_once_the_program_ends() {
+        // When the call ends, neither the store can be added to, nor what came of it kept. The
+        // subject was paused or taken out meanwhile, so it isn't to be driven any longer.
+        for is_removed in [false, true] {
+            let world = world(&turns(), "sleep 0.5; exit 77");
+            let full = Full::new(&world);
+            let directory = world.options.states.join("alpha");
+            let outcome = world.state().path(state::OUTCOME);
+            let is_over = || true;
+
+            world.with(|driven| {
+                let dropped = Driven {
+                    is_over: &is_over,
+                    ..*driven
+                };
+                let turn = driven.shared.calls.wait_for_turn(|| false);
+
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while world.prompts().is_empty() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+
+                        if is_removed {
+                            std::fs::rename(&directory, world.path("old")).unwrap();
+                        } else {
+                            std::fs::create_dir(&outcome).unwrap();
+                        }
+
+                        std::thread::sleep(Duration::from_secs(2));
+
+                        if !is_removed {
+                            std::fs::remove_dir(&outcome).unwrap();
+                        }
+
+                        drop(full);
+                    });
+
+                    let _ = dropped.step(turn);
+                });
+
+                // It was kept, and is carried out now, or it was marked at once.
+                let _ = dropped.step(None);
+            });
+
+            assert_eq!(world.marked(), [["call"]], "{is_removed}");
+
+            // So that a person hears why it's stopped.
+            assert_eq!(
+                world.is_stopped_for("safeguards stopped the call"),
+                !is_removed
+            );
+        }
+    }
+
+    #[test]
+    fn wake_ends_once_the_subject_is_paused_while_it_waits_for_its_turn() {
+        let world = world(&turns(), NOTHING);
+
+        world.with(|driven| {
+            let turn = driven.shared.calls.wait_for_turn(|| false);
+
+            std::thread::scope(|scope| {
+                let woken = scope.spawn(|| driven.wake());
+
+                std::thread::sleep(Duration::from_secs(1));
+                world.state().pause(None).unwrap();
+
+                assert!(matches!(woken.join().unwrap(), Ok(Woken::Halted)));
+            });
+
+            drop(turn);
+        });
+
+        assert_eq!(world.prompts(), [""; 0]);
     }
 
     #[test]

@@ -52,11 +52,11 @@ pub struct Driving {
     /// Whether a program drives it now.
     pub is_running: bool,
 
-    /// Why it's stopped, or else what failed last, if that still does.
+    /// Why it's stopped, and what failed last, if that's still tried.
     pub error: Option<String>,
 
     /// Whether what was tried last failed. One that's stopped isn't tried any more, also if a program
-    /// has yet to let go of it.
+    /// has yet to let go of it, unless it has what came of a call.
     pub is_failing: bool,
 
     /// Since when nothing drives it, if nothing does and that's known.
@@ -142,6 +142,12 @@ impl Driving {
         let stop = has(state::STOPPED)
             .then(|| format!("stopped{why}; {}", state.how_to_resume(why.trim_start())));
 
+        // One that's stopped is still tried until what came of its last call is carried out.
+        let is_tried = stop.is_none() || has(state::OUTCOME);
+        let failure = failure.filter(|_| is_tried);
+        let is_failing = is_driven && failure.is_some();
+        let errors: Vec<String> = stop.into_iter().chain(failure).collect();
+
         Self {
             session: session.ok().flatten().filter(|written| !written.is_empty()),
             current,
@@ -149,8 +155,8 @@ impl Driving {
             summarizer,
             is_driven,
             is_running,
-            is_failing: is_driven && stop.is_none() && failure.is_some(),
-            error: stop.or(failure).filter(|_| is_driven),
+            is_failing,
+            error: (is_driven && !errors.is_empty()).then(|| errors.join("; ")),
             stopped_since,
             failing_since,
         }

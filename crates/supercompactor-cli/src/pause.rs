@@ -95,7 +95,8 @@ type Done = (String, bool);
 fn pause_one(state: &StateDirectory, reason: Option<&str>) -> Result<Done, StateError> {
     let what = match state.pause(reason)? {
         Some(stop) => format!("was stopped already{}", explain(&stop)),
-        None if state.is_driven()? => {
+        // It's paused by now, whether that can be told or not.
+        None if state.is_driven().unwrap_or(true) => {
             "paused; if a model call is running, that's finished first".to_owned()
         }
         None => "paused".to_owned(),
@@ -105,10 +106,12 @@ fn pause_one(state: &StateDirectory, reason: Option<&str>) -> Result<Done, State
 }
 
 fn resume_one(state: &StateDirectory, is_any: bool) -> Result<Done, StateError> {
-    let resumed = state.resume(is_any)?;
+    // `drive` was killed during a call, and has yet to see that. That's looked at first, so that
+    // nothing is done if it can't be told.
+    let is_cut_off =
+        state.has(state::CALLING)? && !state.has(state::OUTCOME)? && !state.is_driven()?;
 
-    // `drive` was killed during it, and has yet to see that.
-    let is_cut_off = state.has(state::CALLING)? && !state.is_driven()?;
+    let resumed = state.resume(is_any)?;
 
     Ok(match resumed {
         Resumed::Resumed(stop) if is_cut_off => {

@@ -1358,6 +1358,17 @@ mod tests {
             stopped.starts_with("stopped it failed; to go on, run supercompactor resume --failed "),
             "{stopped}"
         );
+        assert!(!stopped.ends_with("; it failed"), "{stopped}");
+
+        // What came of its last call has yet to be stored, and that's what fails.
+        let waiting = [state::ERROR, state::CONFIG, state::STOPPED, state::OUTCOME];
+        let both = error(&waiting).unwrap();
+
+        assert!(
+            both.starts_with("stopped it failed; to go on, run "),
+            "{both}"
+        );
+        assert!(both.ends_with("; it failed"), "{both}");
     }
 
     #[test]

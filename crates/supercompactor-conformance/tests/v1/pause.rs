@@ -1,6 +1,8 @@
 //! `pause` and `resume` have `drive` leave a subject alone for a while. The file that says so is the
 //! one that `drive` writes itself, and that people wrote by hand before.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use supercompactor_conformance::drive;
@@ -108,6 +110,44 @@ fn resume_says_if_a_call_was_cut_off() {
 
         resumed.assert_code(0);
         assert!(resumed.text().contains("cut off"), "{}", resumed.text());
+
+        // Its answer was kept, and only waits for the store.
+        states.write("alpha", "driver-outcome", "{}");
+        run(harness, "pause", &["--subject", "alpha"]).assert_code(0);
+        let resumed = run(harness, "resume", &["--subject", "alpha"]);
+
+        assert!(!resumed.text().contains("cut off"), "{}", resumed.text());
+    });
+}
+
+/// It says that it failed only if nothing was done.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn pause_and_resume_say_what_they_did_though_the_lock_cant_be_read() {
+    Harness::test(|harness| {
+        let states = States::new(harness);
+        states.add_driven("alpha", "local_1");
+        states.write("alpha", "driver-calling", "a2");
+        states.write("alpha", "driver", "");
+        let set_mode = |mode| {
+            std::fs::set_permissions(states.path("alpha", "driver"), Permissions::from_mode(mode))
+                .expect("setting who can read the lock");
+        };
+        set_mode(0o000);
+
+        run(harness, "pause", &["--subject", "alpha"]).assert_code(0);
+        let stopped = states.read("alpha", "driver-stopped");
+
+        assert!(stopped.is_some());
+
+        run(harness, "resume", &["--subject", "alpha"]).assert_code(1);
+
+        assert_eq!(states.read("alpha", "driver-stopped"), stopped);
+
+        set_mode(0o644);
+        run(harness, "resume", &["--subject", "alpha"]).assert_code(0);
+
+        assert_eq!(states.read("alpha", "driver-stopped"), None);
     });
 }
 

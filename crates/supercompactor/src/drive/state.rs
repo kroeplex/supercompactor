@@ -339,10 +339,9 @@ impl StateDirectory {
 
     /// What the file that stops the subject says, or `None` if there's none.
     pub fn stop(&self) -> Result<Option<String>, StateError> {
-        let is_there = self.has(STOPPED)?;
-        let stop = self.read(STOPPED)?.unwrap_or_default();
+        let stop = read_text(&self.path(STOPPED))?;
 
-        Ok(is_there.then_some(stop))
+        Ok(stop.map(|stop| stop.trim().to_owned()))
     }
 
     /// Whether the subject is left to a person. What came of a call is carried out before that, as it
@@ -398,21 +397,33 @@ impl StateDirectory {
         let error = |error| StateError::of(&self.path, STOPPED, error);
         let (path, taken) = (self.path(STOPPED), self.path(TAKEN));
 
-        std::fs::rename(&path, &taken).map_err(error)?;
+        let is_there = match std::fs::rename(&path, &taken) {
+            // Somebody else has resumed the subject just now.
+            Err(gone) if gone.kind() == ErrorKind::NotFound => false,
+            renamed => {
+                renamed.map_err(error)?;
 
-        match self.read(TAKEN).map(Option::unwrap_or_default) {
-            Ok(stop) if may_go_on(&stop) => {
-                std::fs::remove_file(&taken).map_err(error)?;
-
-                Ok(Resumed::Resumed(stop))
+                true
             }
+        };
 
-            other => {
-                std::fs::rename(&taken, &path).map_err(error)?;
+        Ok(if is_there {
+            match self.read(TAKEN).map(Option::unwrap_or_default) {
+                Ok(stop) if may_go_on(&stop) => {
+                    std::fs::remove_file(&taken).map_err(error)?;
 
-                other.map(Resumed::Left)
+                    Resumed::Resumed(stop)
+                }
+
+                other => {
+                    std::fs::rename(&taken, &path).map_err(error)?;
+
+                    Resumed::Left(other?)
+                }
             }
-        }
+        } else {
+            Resumed::NotStopped
+        })
     }
 
     /// Has `drive` go on with a subject that was paused, or also with one that was stopped for another
@@ -692,6 +703,9 @@ mod tests {
         }
 
         assert!(!state.has(TAKEN).unwrap());
+
+        // Another `resume` was faster.
+        assert_eq!(state.take_stop(|_| true).unwrap(), Resumed::NotStopped);
     }
 
     #[test]

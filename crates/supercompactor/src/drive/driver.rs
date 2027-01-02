@@ -73,6 +73,7 @@ impl Driven<'_> {
 
         // A person who has mended one of them expects that it's looked at right away.
         while !(self.is_over)()
+            && !self.state().is_stopped().unwrap_or_default()
             && self.look_at_given() == *before
             && let Some(left) = deadline.checked_sub(clock::now())
             && !left.is_zero()
@@ -599,6 +600,20 @@ mod tests {
                 wait_until("it's read", || is_read(&world, "alpha"));
             });
         }
+    }
+
+    #[test]
+    fn run_lets_go_of_a_subject_thats_paused_while_it_fails() {
+        let mut world = world(NOTHING);
+        wait_long(&mut world);
+        world.options.rescan = Duration::from_secs(3600);
+        world.write(state::CONFIG, "audience: shared");
+
+        run_while(&world, || {
+            wait_until("it fails", || world.has(state::ERROR));
+            world.state().pause(None).unwrap();
+            wait_until("it's let go", || !world.state().is_driven().unwrap());
+        });
     }
 
     #[test]
