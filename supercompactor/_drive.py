@@ -77,6 +77,10 @@ LOCK_NAME = 'driver'
 ERROR_NAME = 'driver-error'
 """The last failure and its time, while the subject is failing."""
 
+FAILING_SINCE_NAME = 'driver-failing-since'
+"""When the first failure in a row was. Version 1.0 writes it, and it's wrong
+once this one has recovered from that."""
+
 STOP_NAME = 'driver-stopped'
 """Why and when drive stopped driving the subject, until a person removes it."""
 
@@ -360,6 +364,8 @@ def _stop(state: Path, reason: str) -> None:
 def _clear_error(state: Path) -> None:
     with contextlib.suppress(FileNotFoundError):
         (state / ERROR_NAME).unlink()
+    with contextlib.suppress(OSError):
+        (state / FAILING_SINCE_NAME).unlink()
 
 
 def _log_usage(
@@ -585,6 +591,11 @@ async def _hold_lock(state: Path) -> AsyncIterator[bool]:
             await asyncio.sleep(_LOCK_RETRY_SECONDS)
             locked = _try_lock(descriptor)
             tries += 1
+        if locked:
+            # Version 1.0 leaves there when it let go of the subject, which is
+            # wrong once this one has driven it.
+            with contextlib.suppress(OSError):
+                os.ftruncate(descriptor, 0)
         yield locked
     finally:
         os.close(descriptor)

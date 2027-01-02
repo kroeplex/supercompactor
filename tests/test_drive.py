@@ -455,8 +455,10 @@ async def test_Driver__drive_subject__skips_a_directory_another_driver_holds(
     fixture: Fixture,
 ) -> None:
     fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
+    (fixture.state / 'driver').write_text('the other one\'s\n')
     await fixture.driver.drive_subject(fixture.state)
     assert _drive.is_driving(fixture.state)
+    assert (fixture.state / 'driver').read_text() == 'the other one\'s\n'
     assert not fixture.read_prompts()
     assert fixture.read_cursor() == 'a1'
 
@@ -521,10 +523,22 @@ async def test_Driver__drive_subject__clears_the_error_once_it_succeeds(
         {'output': {'records': [make_model_record(at(3, 1))]}},
     )
     patch_botwatch(mocker, FakeRun(status=143))
+    (fixture.state / 'driver-failing-since').write_text('2026-12-01T12:00:00Z\n')
     await fixture.driver.drive_subject(fixture.state)
     assert len(fixture.read_prompts()) == 2
     assert not (fixture.state / 'driver-error').exists()
+    assert not (fixture.state / 'driver-failing-since').exists()
     assert len(await fixture.store.records('alpha')) == 1
+
+
+async def test_Driver__drive_subject__empties_its_lock(
+    mocker: pytest_mock.MockerFixture, tmp_path: Path
+) -> None:
+    fixture = await make_fixture(tmp_path, TURNS, cursor='a3')
+    patch_botwatch(mocker, FakeRun(status=143))
+    (fixture.state / 'driver').write_text('2026-12-01T12:00:00Z\n')
+    await fixture.driver.drive_subject(fixture.state)
+    assert (fixture.state / 'driver').read_text() == ''
 
 
 async def test_Driver__drive_subject__reports_a_failure(tmp_path: Path) -> None:

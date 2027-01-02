@@ -412,7 +412,8 @@ in a task of its own:
 - **Failure:** a failed wake, or a wait that fails otherwise, writes the error
   and its time to `STATE/driver-error`, on one line, and retries after a delay
   doubling from 30 seconds (`--retry-delay`) up to an hour (`--max-retry-delay`).
-  A wake that succeeds removes the file. Every fifth failure in a row of the
+  A wake that succeeds removes the file, and `STATE/driver-failing-since`, which
+  only version 1.0 writes. Every fifth failure in a row of the
   same window logs an error. A failed call that's the account's also pauses
   every call not yet started, queued ones included, by the same doubling, until
   a call succeeds; failures during a pause don't lengthen it.
