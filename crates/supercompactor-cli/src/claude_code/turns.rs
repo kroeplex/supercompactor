@@ -14,6 +14,7 @@ use supercompactor::id::Id;
 use supercompactor::index::message::MessageId;
 use supercompactor::readable;
 use supercompactor::readable::Readable;
+use supercompactor::session::Session;
 use supercompactor::time;
 use supercompactor::turns;
 use supercompactor::turns::Request;
@@ -71,7 +72,7 @@ impl TurnsArguments {
         &self,
         environment: &Environment,
         given: &Id,
-        session: &Id,
+        session: &Session,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
         let readable = if let Some(store) = self.store.open_any(environment)? {
@@ -109,7 +110,7 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
     let (session, indexes) = arguments.directories.read_indexes(environment, &id)?;
     let history = History::of(&indexes);
 
-    let output = match arguments.judge(environment, &id, &session.id, &history)? {
+    let output = match arguments.judge(environment, &id, &session, &history)? {
         Readable::Free(permit) => {
             let request = Request {
                 after: arguments.after.as_deref().map(MessageId::of),
@@ -120,10 +121,12 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
 
             render(&turns::read(permit, &request)?)
         }
-        Readable::Nothing(stopped) => {
-            let stopped = stopped.map_or("an unknown time".to_owned(), |stopped| {
-                stopped.first.to_rfc3339()
-            });
+        Readable::Nothing(held) => {
+            let stopped = held
+                .stopped
+                .map_or("an unknown time".to_owned(), |stopped| {
+                    stopped.first.to_rfc3339()
+                });
 
             format!(
                 "[flagged: stopped at {stopped}; nothing of this session is printed until a person \

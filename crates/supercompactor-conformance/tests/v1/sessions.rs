@@ -146,19 +146,27 @@ fn decisions_are_on_the_session_by_a_transcripts_id_too() {
     });
 }
 
-/// A program that adds marks itself may know only a transcript's ID.
+/// A program that adds marks itself may know only a transcript's ID, and the session can have gone
+/// on in another one since.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn session_is_held_by_a_mark_on_the_id_thats_given() {
+fn session_is_held_by_a_mark_on_any_of_its_names() {
     Harness::test(|harness| {
         let computer = moved_on(harness);
         let store = ["--store", computer.store.name()];
-        let ask = |command| harness.run(&[&["claude-code", command, "t1"], &store[..]].concat());
         let mark = serde_json::json!({"session": "t1", "topic": "contaminated_refusal_t1"});
         computer.store.append(&[marks::mark("12:30", &mark)]);
 
-        ask("readable").assert_code(3);
-        assert!(!ask("turns").text().contains(SECRET));
+        for held in ask(&computer, "readable", &store) {
+            held.assert_code(3);
+
+            // That's the one to clear.
+            assert!(held.text().contains("the mark is on t1"), "{}", held.text());
+        }
+
+        for turns in ask(&computer, "turns", &store) {
+            assert!(!turns.text().contains(SECRET), "{}", turns.text());
+        }
 
         computer.store.succeed(
             &["contamination", "clear"],
@@ -166,8 +174,13 @@ fn session_is_held_by_a_mark_on_the_id_thats_given() {
         );
 
         // Only what comes after the clear may be read.
-        ask("readable").assert_code(4);
-        assert!(!ask("turns").text().contains(SECRET));
+        for cleared in ask(&computer, "readable", &store) {
+            cleared.assert_code(4);
+        }
+
+        for turns in ask(&computer, "turns", &store) {
+            assert!(!turns.text().contains(SECRET), "{}", turns.text());
+        }
     });
 }
 
@@ -288,6 +301,13 @@ fn scan_passes_without_a_session_only_if_nothing_here_has_the_id() {
         harness.write_session_text("Claude", "account", "local_5", "");
 
         scan("local_9").assert_code(0);
+
+        // Claude Code deletes old transcripts by itself, and a session's record still names them.
+        // With the one that's cut short, there's no telling whether another has it too.
+        let other = Session::with_transcript(harness, "local_2", "t1", &computer::entries());
+        std::fs::remove_file(other.path()).expect("removing a transcript");
+
+        scan("t1").assert_code(1);
         assert!(computer.store.stored_marks().is_empty());
     });
 }
@@ -335,6 +355,33 @@ fn clear_finds_a_session_by_the_transcript_that_its_mark_names() {
             "{}",
             several.stderr
         );
+    });
+}
+
+/// The list of marks has that in place of a transcript for what was stopped elsewhere, or held by
+/// a person. So a program could pass it on.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn clear_takes_unknown_for_no_sessions_transcript() {
+    Harness::test(|harness| {
+        let computer = moved_on(harness);
+        computer
+            .store
+            .append(&[marks::mark("12:30", &serde_json::json!({}))]);
+        computer.store.decide("hold", &[]).assert_code(0);
+        let evidence = computer.store.marks()[0]["evidence"].to_string();
+
+        assert!(evidence.contains(r#""transcript":"unknown""#), "{evidence}");
+
+        computer
+            .store
+            .run(
+                &["contamination", "clear"],
+                &["--subject", "alpha", "--session", "unknown", "--by", "Sam"],
+            )
+            .assert_code(1);
+
+        assert!(computer.store.is_held());
     });
 }
 

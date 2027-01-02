@@ -253,7 +253,7 @@ fn read(place: &Place, session: &Id) -> Result<Option<Session>, SessionError> {
 
 /// The ID of the session that the file here describes, if it's a record that could have this
 /// transcript. The app has other files beside them, which have no `sessionId`.
-fn session_with(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable> {
+fn candidate(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable> {
     let name = place
         .name()
         .to_str()
@@ -277,6 +277,18 @@ fn session_with(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable
         Some(session) => place.read()?.is_some_and(could_have).then_some(session),
         None => None,
     })
+}
+
+/// The ID of the session that has this transcript by its record here, if it's one.
+fn session_with(place: &Place, transcript: &Id) -> Result<Option<Id>, SessionError> {
+    let session = candidate(place, transcript)?
+        .map(|session| read(place, &session))
+        .transpose()?
+        .flatten();
+
+    Ok(session
+        .filter(|session| session.transcript_ids().contains(&transcript))
+        .map(|session| session.id))
 }
 
 impl Records {
@@ -310,16 +322,12 @@ impl Records {
 
     /// The ID of the one session that has this transcript, by any of its records.
     fn find_by_transcript(&self, transcript: &Id) -> Result<Option<Id>, SessionError> {
-        let mut sessions = BTreeSet::new();
-
-        for place in self.files()? {
-            if let Some(session) = session_with(&place, transcript)?
-                && let Some(session) = read(&place, &session)?
-                && session.transcript_ids().contains(&transcript)
-            {
-                sessions.insert(session.id);
-            }
-        }
+        let sessions: Result<BTreeSet<Id>, SessionError> = self
+            .files()?
+            .iter()
+            .filter_map(|place| session_with(place, transcript).transpose())
+            .collect();
+        let mut sessions = sessions?;
 
         let first = sessions.pop_first();
 
@@ -337,6 +345,14 @@ impl Records {
             }
             _ => Ok(first),
         }
+    }
+
+    /// Whether some session has this transcript, by what can be read of the records.
+    pub fn have_transcript(&self, transcript: &Id) -> Result<bool, Unreadable> {
+        Ok(self
+            .files()?
+            .iter()
+            .any(|place| matches!(session_with(place, transcript), Ok(Some(_)))))
     }
 
     /// The session that a person or a program means by this ID: the app's for it, or else one of

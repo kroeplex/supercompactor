@@ -1,6 +1,8 @@
 //! What may be read of a session: nothing while a mark holds it, and once a person cleared
 //! that, only what came since.
 
+use std::collections::BTreeSet;
+
 use chrono::DateTime;
 use chrono::Utc;
 
@@ -15,6 +17,7 @@ use crate::marks::Stopped;
 use crate::marks::Verdict;
 use crate::record::Text;
 use crate::scan;
+use crate::session::Session;
 use crate::time::Moment;
 
 /// That a session may be read, as it's in this history. Only [`readable`] gives one, so that
@@ -43,14 +46,24 @@ impl<'a> Permit<'a> {
     }
 }
 
+/// That a session is held.
+#[derive(Clone, Debug)]
+pub struct Held {
+    /// The ID that it's held by, which is the one to clear.
+    pub id: Id,
+
+    /// Since when it's stopped, if that's known.
+    pub stopped: Option<Stopped>,
+}
+
 /// What may be read of a session.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Readable<'a> {
     /// All that came since a person last cleared it, if that was ever needed.
     Free(Permit<'a>),
 
-    /// Nothing, as it's held, and since when it's stopped, if that's known.
-    Nothing(Option<Stopped>),
+    /// Nothing, as it's held.
+    Nothing(Held),
 }
 
 /// A log that can't be read could have a mark on any session.
@@ -115,37 +128,48 @@ pub fn readable<'a>(
     }
 
     Ok(if is_held {
-        Readable::Nothing(stopped)
+        Readable::Nothing(Held {
+            id: session.clone(),
+            stopped,
+        })
     } else {
         Readable::Free(Permit { history, cleared })
     })
 }
 
-/// What may be read of a session that was asked for by the ID `given`, which can be a transcript's.
-/// Whoever added a mark may have known only that one, so a mark on it counts as well.
+/// What may be read of `session`, which was asked for by the ID `given`. Whoever added a mark may
+/// have known only the ID of one of its transcripts, so a mark on any of those counts as well.
 pub fn readable_as<'a>(
     logs: Option<&AllLogs>,
     holding: &Holding,
     given: &Id,
-    session: &Id,
+    session: &Session,
     history: &'a History<'a>,
 ) -> Result<Readable<'a>, Untold> {
+    // The app can have several records of a session, and the one given may be in another.
+    let others: BTreeSet<&Id> = session
+        .transcript_ids()
+        .into_iter()
+        .chain([given])
+        .filter(|id| **id != session.id)
+        .collect();
+
     // What's in the transcripts is only judged by the session's own ID, whose clears count for it.
     let nothing = History::of(&[]);
-    let by_given = (given != session)
-        .then(|| readable(logs, holding, given, &nothing))
-        .transpose()?;
+    let mut judged = readable(logs, holding, &session.id, history)?;
 
-    Ok(
-        match (readable(logs, holding, session, history)?, by_given) {
-            (Readable::Free(_), Some(Readable::Nothing(stopped))) => Readable::Nothing(stopped),
-            (Readable::Free(permit), Some(Readable::Free(other))) => Readable::Free(Permit {
+    for id in others {
+        judged = match (judged, readable(logs, holding, id, &nothing)?) {
+            (Readable::Free(_), Readable::Nothing(held)) => Readable::Nothing(held),
+            (Readable::Free(permit), Readable::Free(other)) => Readable::Free(Permit {
                 cleared: permit.cleared.max(other.cleared),
                 ..permit
             }),
-            (by_session, _) => by_session,
-        },
-    )
+            (by_earlier, _) => by_earlier,
+        };
+    }
+
+    Ok(judged)
 }
 
 #[cfg(test)]
@@ -159,6 +183,7 @@ mod tests {
     use crate::log::OfBranch;
     use crate::log::UnreadableLog;
     use crate::name::Subject;
+    use crate::session::Records;
     use crate::testing;
     use crate::testing::Session;
     use crate::time;
@@ -238,7 +263,7 @@ mod tests {
         Ok(
             match readable(Some(store), &holding, &id, &session.history())? {
                 Readable::Free(permit) => Ok(permit.cleared()),
-                Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
+                Readable::Nothing(held) => Err(held.stopped.map(|stopped| stopped.first)),
             },
         )
     }
@@ -250,7 +275,7 @@ mod tests {
 
         match readable(None, &holding, &id, &session.history()).unwrap() {
             Readable::Free(permit) => Ok(permit.cleared()),
-            Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
+            Readable::Nothing(held) => Err(held.stopped.map(|stopped| stopped.first)),
         }
     }
 
@@ -314,37 +339,64 @@ mod tests {
         assert_eq!(read_alone(&off, &session), Ok(None));
     }
 
+    /// It can have gone on in another transcript since somebody marked it by the first one's ID.
     #[test]
-    fn readable_as_goes_by_marks_on_either_id() {
-        let of_transcript = |line: String| line.replace("local_1", "t1");
-        let read = |lines: &[String]| {
-            let [given, session] = ["t1", "local_1"].map(|id| Id::parse(id).unwrap());
+    fn readable_as_goes_by_marks_on_any_of_its_ids() {
+        let sessions = tempfile::tempdir().unwrap();
+        testing::write(
+            &sessions.path().join("account/workspace/local_1.json"),
+            r#"{"sessionId":"local_1","cliSessionId":"t2","priorCliSessionIds":["t1"]}"#,
+        );
+        let id = |text: &str| Id::parse(text).unwrap();
+        let session = Records::Directory(sessions.path().to_path_buf())
+            .find(&id("local_1"))
+            .unwrap();
+
+        let read = |given: &str, lines: &[String]| {
             let store = store(&[Some(lines)]);
             let holding = Holding::in_store(&Ok(None), &store);
             let stopped = stopped_on(&[2]);
             let history = stopped.history();
 
-            match readable_as(Some(&store), &holding, &given, &session, &history).unwrap() {
+            match readable_as(Some(&store), &holding, &id(given), &session, &history).unwrap() {
                 Readable::Free(permit) => Ok(permit.cleared()),
-                Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
+                Readable::Nothing(held) => Err((
+                    held.id.to_string(),
+                    held.stopped.map(|stopped| stopped.first),
+                )),
             }
         };
         let [earlier, later] = [cleared_on(3), cleared_on(5)];
         let held = [switch_on(1), mark(2, "contaminated")];
+        let held_by = |id: &str| Err((id.to_owned(), Some(day(2))));
 
-        for (on_session, on_given, expected) in [
-            (&earlier[..], &later[..], Ok(Some(day(5)))),
-            (&later, &earlier, Ok(Some(day(5)))),
-            (&earlier, &held, Err(Some(day(2)))),
-            (&held, &earlier, Err(Some(day(2)))),
-            // The stop that was cleared is in the transcript that was asked for, too.
-            (&earlier, &[], Ok(Some(day(3)))),
+        // The first is on the session's own ID.
+        for (marks, expected) in [
+            ([&earlier[..], &later[..], &[]], Ok(Some(day(5)))),
+            ([&earlier, &[], &later], Ok(Some(day(5)))),
+            ([&later, &earlier, &earlier], Ok(Some(day(5)))),
+            ([&earlier, &held, &later], held_by("t1")),
+            ([&earlier, &later, &held], held_by("t2")),
+            ([&held, &earlier, &held], held_by("local_1")),
+            // The stop that was cleared is in the transcripts, too.
+            ([&earlier, &[], &[]], Ok(Some(day(3)))),
         ] {
-            let on_given = on_given.iter().cloned().map(of_transcript);
-            let lines: Vec<String> = on_session.iter().cloned().chain(on_given).collect();
+            let lines: Vec<String> = ["local_1", "t1", "t2"]
+                .iter()
+                .zip(marks)
+                .flat_map(|(id, lines)| lines.iter().map(|line| line.replace("local_1", id)))
+                .collect();
 
-            assert_eq!(read(&lines), expected);
+            for given in ["local_1", "t1", "t2"] {
+                assert_eq!(read(given, &lines), expected, "{given}");
+            }
         }
+
+        // Another record of the session has that one.
+        let of_other = held.map(|line| line.replace("local_1", "t3"));
+        let lines = [&earlier[..], &of_other].concat();
+
+        assert_eq!(read("t3", &lines), held_by("t3"));
     }
 
     #[test]

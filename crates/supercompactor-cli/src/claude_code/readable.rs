@@ -15,6 +15,7 @@ use supercompactor::id::Id;
 use supercompactor::log::AllLogs;
 use supercompactor::marks::Stopped;
 use supercompactor::readable;
+use supercompactor::readable::Held;
 use supercompactor::readable::Readable;
 use supercompactor::secrets;
 
@@ -53,10 +54,10 @@ fn format(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-/// Why nothing of a session may be read that was stopped then. A clear covers everything, so a
-/// line that could be a stop is only named if there's nothing else.
-fn explain(stopped: Option<Stopped>) -> String {
-    match stopped {
+/// Why nothing of a session may be read that's held. A clear covers everything, so a line that could
+/// be a stop is only named if there's nothing else.
+fn explain(session: &Id, held: &Held) -> String {
+    let reason = match held.stopped {
         None => "it's held until a person clears it".to_owned(),
         Some(Stopped {
             certain: Some(time),
@@ -69,6 +70,13 @@ fn explain(stopped: Option<Stopped>) -> String {
             "a line from about {} is a stopped reply or could be one, and nobody has cleared that",
             format(first)
         ),
+    };
+
+    // A clear takes the ID that the mark is on.
+    if held.id == *session {
+        reason
+    } else {
+        format!("{reason}; the mark is on {}", held.id)
     }
 }
 
@@ -76,7 +84,7 @@ impl Answer {
     fn of(session: &Id, history: &History<'_>, readable: Readable<'_>) -> Self {
         let (reason, since) = match readable {
             Readable::Free(permit) => (None, permit.cleared().map(format)),
-            Readable::Nothing(stopped) => (Some(explain(stopped)), None),
+            Readable::Nothing(held) => (Some(explain(session, &held)), None),
         };
 
         let only_since = since.as_ref().map(|since| {
@@ -161,7 +169,7 @@ impl ReadableArguments {
     ) -> anyhow::Result<Answer> {
         let (session, indexes) = self.directories.read_indexes(environment, id)?;
         let history = History::of(&indexes);
-        let readable = readable::readable_as(Some(logs), holding, id, &session.id, &history)?;
+        let readable = readable::readable_as(Some(logs), holding, id, &session, &history)?;
 
         Ok(Answer::of(&session.id, &history, readable))
     }

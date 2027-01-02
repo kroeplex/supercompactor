@@ -31,6 +31,9 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
 
 - **`drive` waits too long after a row of failures ended** with a call that went through while
   there was more to read. It goes on with the wait of that row, which can be an hour.
+- **`drive` and `status` only go by marks on the app's ID for a session.** `readable` and `turns`
+  also take one on the ID of any of its transcripts, as a program that adds marks itself may
+  know only that.
 - **The user guide** comes before the beta, so that people can move with it.
 - **A `view` command** that leaves out the redacted parts of a transcript, once its
   record type is in the Python.

@@ -86,15 +86,19 @@ impl ScanArguments {
         }
     }
 
-    /// Whether nothing on this machine goes by this ID, neither a session nor a transcript.
+    /// Whether nothing on this machine goes by this ID, neither a session nor a transcript,
+    /// whatever has become of its file.
     fn is_elsewhere(&self, environment: &Environment, id: &Id) -> anyhow::Result<bool> {
-        let session = self.directories.records(environment)?.find(id);
+        let records = self.directories.records(environment)?;
         let listing = self.directories.projects(environment)?.list()?;
         let transcript = listing.find(id)?;
 
-        Ok(matches!(session, Err(SessionError::NoRecord { .. }))
-            && transcript.path.is_none()
-            && transcript.subagents.is_empty())
+        Ok(
+            matches!(records.find(id), Err(SessionError::NoRecord { .. }))
+                && !records.have_transcript(id)?
+                && transcript.path.is_none()
+                && transcript.subagents.is_empty(),
+        )
     }
 
     /// The indexes of the transcripts of the session that `id` means, or none if that's on another

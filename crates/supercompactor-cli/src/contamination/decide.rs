@@ -99,19 +99,24 @@ fn person(arguments: &DecideArguments) -> Result<OneLine, UsageError> {
 }
 
 /// The session whose mark names the transcript `given`, as it does if a reply was stopped there.
+/// What was stopped elsewhere has a word in place of a transcript, which is nobody's ID.
 fn find_by_transcript(subject: &Subject, given: &Text, marks: &Marks<'_>) -> anyhow::Result<Text> {
     let sessions: Vec<&Text> = marks
         .sessions()
         .into_iter()
-        .filter(|session| marks.transcripts(session).any(|named| named == given))
+        .filter(|session| {
+            marks
+                .transcripts(session)
+                .any(|named| named == given && !named.is_unknown())
+        })
         .collect();
     let given = given.as_str();
 
     match sessions[..] {
         [session] => Ok(session.clone()),
         [] => Err(anyhow::anyhow!(
-            "{subject} has no mark on {given}, and this computer knows no session by that ID. If \
-             it's a transcript's, pass the session's own."
+            "{subject} has no mark on {given}, and this computer knows no session by that ID: if \
+             it's a transcript's, pass the session's own"
         )),
         _ => {
             let sessions: Vec<&str> = sessions.into_iter().map(Text::as_str).collect();
