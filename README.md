@@ -29,7 +29,11 @@ reconciler isn't yet. The design is proposal
 
 ## Quick start
 
-Requires Python 3.14 and git.
+Requires Python 3.14 and git. `claude-code drive` and `claude-code wait` also need
+[botwatch](https://github.com/kroeplex/botwatch), 0.12 or later. They use the one in
+supercompactor's virtual environment, or else the one on the `PATH`, and `--botwatch` names
+another. `drive` also needs Claude Code's `claude`, with a login of its own: see
+[Setting it up](docs/summarizer.md#setting-it-up).
 
 ```console
 $ pip install git+https://github.com/kroeplex/supercompactor.git
