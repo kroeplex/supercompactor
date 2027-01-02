@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use crate::clock;
 use crate::drive::config::Config;
+use crate::drive::state;
 use crate::drive::wake::Driven;
 use crate::drive::wake::Seen;
 use crate::drive::wake::WakeError;
@@ -285,6 +286,10 @@ impl Driven<'_> {
             self.shared.shutdown.sleep(INTERVAL);
             self.locked.check()?;
 
+            if self.state().has(state::STOPPED)? {
+                break Ok(Followup::Ended);
+            }
+
             let now = clock::now();
             let is_quiet = now.saturating_sub(started) >= QUIET;
 
@@ -312,7 +317,6 @@ impl Driven<'_> {
 mod tests {
     use super::*;
 
-    use crate::drive::state;
     use crate::drive::state::StateError;
     use crate::drive::testing::World;
     use crate::testing::last_reply;
@@ -478,6 +482,27 @@ mod tests {
 
         assert!(matches!(followup, Ok(Followup::Wake)));
         assert_eq!(world.read(state::CURSOR).as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn follow_ends_once_the_subject_is_paused() {
+        let world = world();
+
+        world.with(|driven| {
+            world.state().pause(None).unwrap();
+
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(A_WHILE);
+                    world.shutdown.ask();
+                });
+
+                let followup = driven.follow(Seen { stops: 0 });
+
+                assert!(matches!(followup, Ok(Followup::Ended)));
+                assert!(!world.shutdown.is_asked());
+            });
+        });
     }
 
     #[test]

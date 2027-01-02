@@ -36,9 +36,16 @@ pub const ERROR: &str = "driver-error";
 /// The time of the first failure in a row, while the subject fails.
 pub const FAILING_SINCE: &str = "driver-failing-since";
 
-/// Why and when `drive` stopped with the subject, until a person removes it. A person can write
-/// it too.
+/// Why and when `drive` stopped with the subject, or a person paused it, until it's
+/// resumed.
 pub const STOPPED: &str = "driver-stopped";
+
+/// That file, while a person resumes the subject.
+const TAKEN: &str = "driver-stopped.taken";
+
+/// What a pause says for itself in that file, after its time. Anything else there is a
+/// failure that a person has to look into.
+const PAUSED: &str = "paused";
 
 /// Where the window ends that a model call is on, from before the call until its answer
 /// is read. If it's there after a restart, a call was cut off.
@@ -121,8 +128,8 @@ impl Drop for Lock {
     }
 }
 
-/// A subject's state directory, which this program drives for as long as it has this. Nothing
-/// else can write to it.
+/// A subject's state directory, which this program drives for as long as it has this.
+/// Nothing else writes to it but a person, who can pause the subject at any time.
 #[derive(Debug)]
 pub struct LockedDirectory {
     directory: StateDirectory,
@@ -196,6 +203,23 @@ impl Drop for LockedDirectory {
     }
 }
 
+/// What came of resuming a subject. Each says what the file said that stopped it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Resumed {
+    Resumed(String),
+    NotStopped,
+
+    /// It wasn't paused, but stopped for another reason.
+    Left(String),
+}
+
+/// Whether what stopped a subject, as its file says it, is a pause.
+fn is_pause(stop: &str) -> bool {
+    stop.split_once(' ')
+        .and_then(|(_, what)| what.strip_prefix(PAUSED))
+        .is_some_and(|reason| reason.is_empty() || reason.starts_with(": "))
+}
+
 /// What came of asking for a subject's lock.
 #[derive(Debug)]
 pub enum Locking {
@@ -219,7 +243,7 @@ pub fn read_text(path: &Path) -> Result<Option<String>, StateError> {
     })
 }
 
-/// A subject's state directory, to look at.
+/// A subject's state directory, to look at, and to pause and resume the subject.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StateDirectory {
     path: PathBuf,
@@ -314,6 +338,108 @@ impl StateDirectory {
         }
     }
 
+    /// What the file that stops the subject says, or `None` if there's none.
+    pub fn stop(&self) -> Result<Option<String>, StateError> {
+        let stop = read_text(&self.path(STOPPED))?;
+
+        Ok(stop.map(|stop| stop.trim().to_owned()))
+    }
+
+    /// Whether the subject is left to a person. What came of a call is carried out before
+    /// that, as it can be a stop that nothing else tells of.
+    pub fn is_stopped(&self) -> Result<bool, StateError> {
+        Ok(self.has(STOPPED)? && !self.has(OUTCOME)?)
+    }
+
+    /// What a person does to have `drive` go on with the subject, if it was stopped with
+    /// this.
+    pub fn how_to_resume(&self, stop: &str) -> String {
+        let option = if is_pause(stop) { "" } else { " --failed" };
+
+        format!(
+            "to go on, run supercompactor resume{option} --subject {}, or remove {}",
+            self.subject,
+            self.path(STOPPED).display()
+        )
+    }
+
+    /// Has `drive` leave the subject alone until it's resumed, for this reason. If it was
+    /// stopped before, that stays as it is, and what it says is given back.
+    pub fn pause(&self, reason: Option<&str>) -> Result<Option<String>, StateError> {
+        let error = |error| StateError::of(&self.path, STOPPED, error);
+        let reason = reason.map_or_else(String::new, |reason| format!(": {reason}"));
+
+        match File::create_new(self.path(STOPPED)) {
+            Ok(mut file) => {
+                let written = writeln!(file, "{} {PAUSED}{reason}", Moment::now())
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| files::sync(&self.path));
+
+                if written.is_err() {
+                    // The first failure is the one that matters.
+                    let _ = std::fs::remove_file(self.path(STOPPED));
+                }
+
+                written.map_err(error)?;
+
+                Ok(None)
+            }
+
+            Err(exists) if exists.kind() == ErrorKind::AlreadyExists => {
+                Ok(Some(self.stop()?.unwrap_or_default()))
+            }
+
+            Err(failed) => Err(error(failed)),
+        }
+    }
+
+    /// Removes the file that stops the subject, if it may go on by what that says. It's
+    /// taken first, and read then, as `drive` can stop with the subject just now.
+    fn take_stop(&self, may_go_on: impl Fn(&str) -> bool) -> Result<Resumed, StateError> {
+        let error = |error| StateError::of(&self.path, STOPPED, error);
+        let (path, taken) = (self.path(STOPPED), self.path(TAKEN));
+
+        let is_there = match std::fs::rename(&path, &taken) {
+            // Somebody else has resumed the subject just now.
+            Err(gone) if gone.kind() == ErrorKind::NotFound => false,
+            renamed => {
+                renamed.map_err(error)?;
+
+                true
+            }
+        };
+
+        Ok(if is_there {
+            match self.read(TAKEN).map(Option::unwrap_or_default) {
+                Ok(stop) if may_go_on(&stop) => {
+                    std::fs::remove_file(&taken).map_err(error)?;
+
+                    Resumed::Resumed(stop)
+                }
+
+                other => {
+                    std::fs::rename(&taken, &path).map_err(error)?;
+
+                    Resumed::Left(other?)
+                }
+            }
+        } else {
+            Resumed::NotStopped
+        })
+    }
+
+    /// Has `drive` go on with a subject that was paused, or also with one that was
+    /// stopped for another reason, if `is_any` says so.
+    pub fn resume(&self, is_any: bool) -> Result<Resumed, StateError> {
+        let may_go_on = |stop: &str| is_any || is_pause(stop);
+
+        Ok(match self.stop()? {
+            None => Resumed::NotStopped,
+            Some(stop) if may_go_on(&stop) => self.take_stop(may_go_on)?,
+            Some(stop) => Resumed::Left(stop),
+        })
+    }
+
     /// Takes the lock of whoever drives the subject. Only what's read from then on is sure to
     /// still be so.
     pub fn lock(&self) -> Result<Locking, StateError> {
@@ -330,7 +456,7 @@ impl StateDirectory {
         };
 
         Ok(match lock {
-            Some(_) if self.has(STOPPED)? => Locking::Stopped,
+            Some(_) if self.is_stopped()? => Locking::Stopped,
             Some(lock) => Locking::Locked(LockedDirectory::take(self.clone(), lock)),
             None => Locking::Taken,
         })
@@ -539,6 +665,62 @@ mod tests {
 
         assert!(matches!(state.lock().unwrap(), Locking::Stopped));
         assert_eq!(read(), "2026-12-01T12:55:00Z\n");
+    }
+
+    #[test]
+    fn resume_goes_on_after_a_pause_alone_unless_its_told_to() {
+        let (_tree, state) = state();
+
+        assert_eq!(state.resume(true).unwrap(), Resumed::NotStopped);
+
+        for (reason, end) in [(None, "Z paused"), (Some("A talk"), "Z paused: A talk")] {
+            assert_eq!(state.pause(reason).unwrap(), None);
+            assert!(matches!(state.lock().unwrap(), Locking::Stopped));
+
+            let paused = state.stop().unwrap().unwrap();
+
+            assert!(paused.ends_with(end), "{paused}");
+            assert_eq!(state.pause(Some("Another")).unwrap(), Some(paused.clone()));
+            assert_eq!(state.resume(false).unwrap(), Resumed::Resumed(paused));
+            assert!(matches!(state.lock().unwrap(), Locking::Locked(_)));
+        }
+
+        // What `drive` or a person wrote, or nothing.
+        for stop in [
+            "2026-12-01T12:00:00Z the call failed",
+            "pausedly",
+            "x paused, or not",
+            "",
+        ] {
+            std::fs::write(state.path(STOPPED), stop).unwrap();
+
+            assert_eq!(state.pause(None).unwrap().as_deref(), Some(stop));
+            assert_eq!(state.resume(false).unwrap(), Resumed::Left(stop.to_owned()));
+            assert_eq!(state.stop().unwrap().as_deref(), Some(stop));
+            assert_eq!(
+                state.resume(true).unwrap(),
+                Resumed::Resumed(stop.to_owned())
+            );
+            assert_eq!(state.stop().unwrap(), None);
+        }
+
+        assert!(!state.has(TAKEN).unwrap());
+
+        // Another `resume` was faster.
+        assert_eq!(state.take_stop(|_| true).unwrap(), Resumed::NotStopped);
+    }
+
+    #[test]
+    fn lock_is_for_a_stopped_subject_too_while_it_has_what_came_of_a_call() {
+        let (_tree, state) = state();
+        state.pause(None).unwrap();
+        std::fs::write(state.path(OUTCOME), "{").unwrap();
+
+        assert!(matches!(state.lock().unwrap(), Locking::Locked(_)));
+
+        std::fs::remove_file(state.path(OUTCOME)).unwrap();
+
+        assert!(matches!(state.lock().unwrap(), Locking::Stopped));
     }
 
     #[test]

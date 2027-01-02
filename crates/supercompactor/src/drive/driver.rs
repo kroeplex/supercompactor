@@ -73,6 +73,7 @@ impl Driven<'_> {
 
         // A person who has mended one of them expects that it's looked at right away.
         while !(self.is_over)()
+            && !self.state().is_stopped().unwrap_or_default()
             && self.look_at_given() == *before
             && let Some(left) = deadline.checked_sub(clock::now())
             && !left.is_zero()
@@ -126,7 +127,12 @@ impl Driven<'_> {
 /// Drives one subject, unless another program does.
 fn drive(shared: &Shared<'_>, state: &StateDirectory, is_dropped: &AtomicBool) {
     let subject = state.subject();
-    let is_over = || shared.shutdown.is_asked() || is_dropped.load(Ordering::Relaxed);
+    let has_outcome = || state.has(state::OUTCOME).unwrap_or_default();
+
+    // What came of its last call is carried out first, as another look would only take it
+    // up again for that, after it was let go.
+    let is_over =
+        || shared.shutdown.is_asked() || is_dropped.load(Ordering::Relaxed) && !has_outcome();
 
     let ended = state.lock().and_then(|locking| match locking {
         Locking::Locked(locked) => {
@@ -171,11 +177,10 @@ fn why_not(state: &StateDirectory) -> Result<Option<String>, StateError> {
             "a session summarizes it, by {}",
             state.path(state::SUMMARIZER).display()
         ))
-    } else if state.has(state::STOPPED)? {
-        Some(format!(
-            "it's stopped; remove {} to go on",
-            state.path(state::STOPPED).display()
-        ))
+    } else if state.is_stopped()? {
+        let stop = state.stop()?.unwrap_or_default();
+
+        Some(format!("it's stopped; {}", state.how_to_resume(&stop)))
     } else {
         None
     })
@@ -603,6 +608,20 @@ mod tests {
     }
 
     #[test]
+    fn run_lets_go_of_a_subject_thats_paused_while_it_fails() {
+        let mut world = world(NOTHING);
+        wait_long(&mut world);
+        world.options.rescan = Duration::from_secs(3600);
+        world.write(state::CONFIG, "audience: shared");
+
+        run_while(&world, || {
+            wait_until("it fails", || world.has(state::ERROR));
+            world.state().pause(None).unwrap();
+            wait_until("it's let go", || !world.state().is_driven().unwrap());
+        });
+    }
+
+    #[test]
     fn run_looks_again_if_the_settings_were_mended_during_the_try() {
         let lines = [prompt("m1", 1), last_reply("m2", 1), stopped_reply("m3", 2)];
         let mut world = World::new(&lines, NOTHING);
@@ -680,6 +699,53 @@ mod tests {
 
         assert!(!is_read(&world, "alpha"));
         assert_eq!(world.prompts().len(), 2);
+    }
+
+    #[test]
+    fn run_carries_out_what_came_of_a_call_on_a_paused_subject() {
+        let world = world(NOTHING);
+        world.write(state::CALLING, "m4");
+        world.write(state::OUTCOME, "{");
+        world.state().pause(Some("A move")).unwrap();
+
+        run_while(&world, || {
+            wait_until("it's carried out", || !world.has(state::OUTCOME));
+        });
+
+        assert_eq!(world.marked(), [["call"]]);
+        assert!(world.is_stopped_for("paused: A move"));
+        assert_eq!(world.prompts(), [""; 0]);
+    }
+
+    #[test]
+    fn run_lets_go_of_a_paused_subject_only_once_its_call_is_carried_out() {
+        let world = world("sleep 2; exit 77");
+
+        // This is in the way of its log.
+        let in_the_way = world.options.store.directory().with_file_name("alpha");
+
+        run_while(&world, || {
+            wait_until("it's called", || !world.prompts().is_empty());
+            world.state().pause(None).unwrap();
+            write(&in_the_way, "");
+            wait_until("the call has ended", || world.has(state::OUTCOME));
+
+            // It was dropped during the call, and isn't let go of for that.
+            let lock = std::fs::File::open(world.state().path("driver")).unwrap();
+            let started = std::time::Instant::now();
+
+            while started.elapsed() < 3 * A_WHILE {
+                assert!(lock.try_lock_shared().is_err());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            std::fs::remove_file(&in_the_way).unwrap();
+            wait_until("it's let go", || lock.try_lock_shared().is_ok());
+
+            assert!(!world.has(state::OUTCOME));
+        });
+
+        assert_eq!(world.marked(), [["call"]]);
     }
 
     #[test]

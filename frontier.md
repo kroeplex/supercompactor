@@ -14,8 +14,8 @@ and when anything about a stopped session is in doubt, it holds the session.
 ## In view
 
 **What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable`, `log`, the settings for
-every subject, `drive --check`, and the current names and `since` in `status` are there, and a
-command takes any ID of a session, or its subject. `pause` and `resume` are next.
+every subject, `drive --check`, `pause` and `resume`, and the current names and `since` in `status`
+are there, and a command takes any ID of a session, or its subject.
 
 ## Next
 
@@ -71,9 +71,9 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
 - It reads a session's turns, after a message, within a time range or up to a size, as
   they're printed for a model.
 - The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
-  `log`, `snapshot`, `status`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`,
-  and `claude-code`'s `transcript`, `stops`, `turns`, `call` and `drive`. `turns` holds back a
-  session that was stopped. The suite also runs against all of them.
+  `log`, `snapshot`, `status`, `pause`, `resume`, `blank`, and `contamination`'s `list`, `scan`,
+  `clear` and `hold`, and `claude-code`'s `transcript`, `stops`, `turns`, `call` and `drive`.
+  `turns` holds back a session that was stopped. The suite also runs against all of them.
 - It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
   like a stopped reply's.
 - It tells a command of each new stop, also if the program that recorded it died before that.
