@@ -109,30 +109,31 @@ enum Command {
 
     /// Have drive leave subjects alone until they're resumed.
     ///
-    /// A model call that's running is finished first, and what came of it is stored. This doesn't wait
-    /// for that, which can take ten minutes: status says stopped once drive has let go. After that,
-    /// nothing of the subject's session is read, and what was said meanwhile is once it's resumed. A
-    /// reply that's stopped meanwhile is marked only then, but turns, readable and status find it by
-    /// themselves, so the session is held all the same.
+    /// A model call that's running is finished first, and what came of it is stored. This
+    /// doesn't wait for that, which can take ten minutes: status says stopped once drive
+    /// has let go. After that, nothing of the subject's session is read, and what was
+    /// said meanwhile is once it's resumed. A reply that's stopped meanwhile is marked
+    /// only then, but turns, readable and status find it by themselves, so the session is
+    /// held all the same.
     ///
-    /// Drive also stops with a subject itself, after a call that failed for a reason that doesn't
-    /// pass. That stays as it is.
+    /// Drive also stops with a subject itself, after a call that failed for a reason that
+    /// doesn't pass. That stays as it is.
     ///
-    /// It exits with 0 if each subject is paused or was stopped before, with 1 if one failed, and with
-    /// 2, before anything is done, if one has no state directory.
+    /// It exits with 0 if each subject is paused or was stopped before, with 1 if one
+    /// failed, and with 2, before anything is done, if one has no state directory.
     Pause(pause::PauseArguments),
 
     /// Have drive go on with subjects that were paused.
     ///
-    /// It goes on after the last part that was read. Drive looks for such subjects each minute, unless
-    /// it was told otherwise.
+    /// It goes on after the last part that was read. Drive looks for such subjects each
+    /// minute, unless it was told otherwise.
     ///
-    /// A subject that drive stopped with itself stays so, as a stopped reply could be hiding in what
-    /// failed. Once a person has looked into that, --failed goes on after the part that the call was
-    /// on.
+    /// A subject that drive stopped with itself stays so, as a stopped reply could be
+    /// hiding in what failed. Once a person has looked into that, --failed goes on after
+    /// the part that the call was on.
     ///
-    /// It exits with 0 if no subject is stopped any more, with 1 if one is or failed, and with 2,
-    /// before anything is done, if one has no state directory.
+    /// It exits with 0 if no subject is stopped any more, with 1 if one is or failed, and
+    /// with 2, before anything is done, if one has no state directory.
     Resume(pause::ResumeArguments),
 
     /// Copy stdin to stdout with keys and tokens blanked.

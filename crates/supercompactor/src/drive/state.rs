@@ -36,14 +36,15 @@ pub const ERROR: &str = "driver-error";
 /// The time of the first failure in a row, while the subject fails.
 pub const FAILING_SINCE: &str = "driver-failing-since";
 
-/// Why and when `drive` stopped with the subject, or a person paused it, until it's resumed.
+/// Why and when `drive` stopped with the subject, or a person paused it, until it's
+/// resumed.
 pub const STOPPED: &str = "driver-stopped";
 
 /// That file, while a person resumes the subject.
 const TAKEN: &str = "driver-stopped.taken";
 
-/// What a pause says for itself in that file, after its time. Anything else there is a failure that a
-/// person has to look into.
+/// What a pause says for itself in that file, after its time. Anything else there is a
+/// failure that a person has to look into.
 const PAUSED: &str = "paused";
 
 /// Where the window ends that a model call is on, from before the call until its answer
@@ -127,8 +128,8 @@ impl Drop for Lock {
     }
 }
 
-/// A subject's state directory, which this program drives for as long as it has this. Nothing else
-/// writes to it but a person, who can pause the subject at any time.
+/// A subject's state directory, which this program drives for as long as it has this.
+/// Nothing else writes to it but a person, who can pause the subject at any time.
 #[derive(Debug)]
 pub struct LockedDirectory {
     directory: StateDirectory,
@@ -344,13 +345,14 @@ impl StateDirectory {
         Ok(stop.map(|stop| stop.trim().to_owned()))
     }
 
-    /// Whether the subject is left to a person. What came of a call is carried out before that, as it
-    /// can be a stop that nothing else tells of.
+    /// Whether the subject is left to a person. What came of a call is carried out before
+    /// that, as it can be a stop that nothing else tells of.
     pub fn is_stopped(&self) -> Result<bool, StateError> {
         Ok(self.has(STOPPED)? && !self.has(OUTCOME)?)
     }
 
-    /// What a person does to have `drive` go on with the subject, if it was stopped with this.
+    /// What a person does to have `drive` go on with the subject, if it was stopped with
+    /// this.
     pub fn how_to_resume(&self, stop: &str) -> String {
         let option = if is_pause(stop) { "" } else { " --failed" };
 
@@ -361,8 +363,8 @@ impl StateDirectory {
         )
     }
 
-    /// Has `drive` leave the subject alone until it's resumed, for this reason. If it was stopped
-    /// before, that stays as it is, and what it says is given back.
+    /// Has `drive` leave the subject alone until it's resumed, for this reason. If it was
+    /// stopped before, that stays as it is, and what it says is given back.
     pub fn pause(&self, reason: Option<&str>) -> Result<Option<String>, StateError> {
         let error = |error| StateError::of(&self.path, STOPPED, error);
         let reason = reason.map_or_else(String::new, |reason| format!(": {reason}"));
@@ -391,8 +393,8 @@ impl StateDirectory {
         }
     }
 
-    /// Removes the file that stops the subject, if it may go on by what that says. It's taken first,
-    /// and read then, as `drive` can stop with the subject just now.
+    /// Removes the file that stops the subject, if it may go on by what that says. It's
+    /// taken first, and read then, as `drive` can stop with the subject just now.
     fn take_stop(&self, may_go_on: impl Fn(&str) -> bool) -> Result<Resumed, StateError> {
         let error = |error| StateError::of(&self.path, STOPPED, error);
         let (path, taken) = (self.path(STOPPED), self.path(TAKEN));
@@ -426,8 +428,8 @@ impl StateDirectory {
         })
     }
 
-    /// Has `drive` go on with a subject that was paused, or also with one that was stopped for another
-    /// reason, if `is_any` says so.
+    /// Has `drive` go on with a subject that was paused, or also with one that was
+    /// stopped for another reason, if `is_any` says so.
     pub fn resume(&self, is_any: bool) -> Result<Resumed, StateError> {
         let may_go_on = |stop: &str| is_any || is_pause(stop);
 

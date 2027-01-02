@@ -349,7 +349,8 @@ impl Driven<'_> {
     fn halt(&self, session: Option<&Id>, reason: &str) {
         let subject = self.state().subject();
 
-        // A person can have paused the subject meanwhile, and that has to be known once it's resumed.
+        // A person can have paused the subject meanwhile, and that has to be known once
+        // it's resumed.
         let earlier = self.state().stop().ok().flatten().unwrap_or_default();
         let earlier: Vec<&str> = earlier.split_whitespace().collect();
         let before = if earlier.is_empty() {
@@ -447,22 +448,6 @@ impl Driven<'_> {
         Ok(())
     }
 
-    /// The same once what came of the call can't be kept. It's tried until that works, as the stop is
-    /// nowhere else then.
-    fn mark_stopped_at_once(&self, asked: &Asked<'_>, stop: &Evidence) -> Result<(), WakeError> {
-        let audience = asked.config.main_audience();
-
-        loop {
-            match self.mark_stopped(audience, asked.session, stop) {
-                Err(error) if !self.shared.shutdown.is_asked() => {
-                    log::error!("{}: {}", self.state().subject(), describe(&error));
-                    self.shared.shutdown.sleep(self.shared.options.retry_delay);
-                }
-                marked => break marked,
-            }
-        }
-    }
-
     /// What the model is told. Nothing of the subject's records is in it that was read from a
     /// session while that was held, or that could have been.
     fn prompt(&self, asked: &Asked<'_>) -> Result<String, WakeError> {
@@ -483,25 +468,59 @@ impl Driven<'_> {
         ))
     }
 
-    /// Keeps what came of the call until the next step carries it out. It's tried until that works,
-    /// as it's nowhere else yet. Only the end of the whole program is a reason not to, and not that a
-    /// person paused the subject or took it out.
-    fn keep(&self, asked: &Asked<'_>, called: Called) -> Result<(), StateError> {
+    /// What's kept of what came of a call, until the next step carries it out.
+    fn note_outcome(&self, asked: &Asked<'_>, called: Called) -> Json {
         let outcome = Outcome {
             session: asked.session.clone(),
             audience: asked.config.main_audience().clone(),
             is_backfill: asked.window.is_backfill(),
             called,
         };
-        let json = outcome.to_json(self.state().subject());
+
+        outcome.to_json(self.state().subject())
+    }
+
+    /// Waits before it's tried again to keep or mark what came of a call, which is
+    /// nowhere else yet. Only the end of the whole program is a reason not to, and not
+    /// that a person paused the subject or took it out.
+    fn wait_to_retry(&self, problems: &[&dyn Error]) {
+        for problem in problems {
+            log::error!("{}: {}", self.state().subject(), describe(*problem));
+        }
+
+        self.shared.shutdown.sleep(self.shared.options.retry_delay);
+    }
+
+    /// Keeps what the model said.
+    fn keep_answer(&self, asked: &Asked<'_>, called: Called) -> Result<(), StateError> {
+        let outcome = self.note_outcome(asked, called);
 
         loop {
-            match self.locked.write(state::OUTCOME, json.as_str()) {
+            match self.locked.write(state::OUTCOME, outcome.as_str()) {
                 Err(error @ StateError::Io { .. }) if !self.shared.shutdown.is_asked() => {
-                    log::error!("{}: {}", self.state().subject(), describe(&error));
-                    self.shared.shutdown.sleep(self.shared.options.retry_delay);
+                    self.wait_to_retry(&[&error]);
                 }
                 kept => break kept,
+            }
+        }
+    }
+
+    /// Keeps that the call was stopped, or else marks the session at once. It fails
+    /// unless it was kept, so that nothing goes on as if it had been.
+    fn keep_stop(&self, asked: &Asked<'_>, stop: &Evidence) -> Result<(), WakeError> {
+        let outcome = self.note_outcome(asked, Called::Stopped(Box::new(stop.clone())));
+        let audience = asked.config.main_audience();
+
+        loop {
+            let Err(unkept) = self.locked.write(state::OUTCOME, outcome.as_str()) else {
+                break Ok(());
+            };
+
+            match self.mark_stopped(audience, asked.session, stop) {
+                Err(unmarked) if !self.shared.shutdown.is_asked() => {
+                    self.wait_to_retry(&[&unkept, &unmarked]);
+                }
+                marked => break marked.and(Err(unkept.into())),
             }
         }
     }
@@ -537,12 +556,13 @@ impl Driven<'_> {
             }
         };
 
-        self.keep(asked, called)
+        self.keep_answer(asked, called)
     }
 
-    /// Has the model summarize a window. Only a call that failed for a reason that passes is made
-    /// again. In any other, a stop could be hiding.
-    fn summarize(&self, asked: &Asked<'_>) -> Result<Step, WakeError> {
+    /// Has the model summarize a window. Only a call that failed for a reason that passes
+    /// is made again. In any other, a stop could be hiding. The turn ends with the call,
+    /// as what came of it can take long to keep.
+    fn summarize(&self, asked: &Asked<'_>, turn: Turn<'_>) -> Result<Step, WakeError> {
         let shared = self.shared;
         let prompt = self.prompt(asked)?;
         let end = asked.window.turns.cursor.as_ref().map(ToString::to_string);
@@ -562,12 +582,15 @@ impl Driven<'_> {
         Ok(match called {
             Ok(answer) => {
                 shared.calls.resume();
+                drop(turn);
                 self.take_in(asked, &answer, took)?;
 
                 Step::More
             }
 
             Err(CallError::Stopped) => {
+                drop(turn);
+
                 // At once, as nothing else says so until the mark is in the store.
                 log::error!(
                     "{}: the model's safeguards stopped a call on {}",
@@ -575,12 +598,7 @@ impl Driven<'_> {
                     asked.session
                 );
 
-                let stop = stopped_call(asked.window, Moment::now());
-
-                if let Err(error) = self.keep(asked, Called::Stopped(Box::new(stop.clone()))) {
-                    self.mark_stopped_at_once(asked, &stop)?;
-                    Err(error)?;
-                }
+                self.keep_stop(asked, &stopped_call(asked.window, Moment::now()))?;
 
                 Step::More
             }
@@ -715,7 +733,7 @@ impl Driven<'_> {
 
         Ok(if !turns.texts.is_empty() {
             match turn {
-                Some(_turn) => self.summarize(asked)?,
+                Some(turn) => self.summarize(asked, turn)?,
                 None => Step::NeedsTurn,
             }
         } else if turns.more {
@@ -1390,6 +1408,62 @@ mod tests {
     }
 
     #[test]
+    fn step_marks_a_stop_at_once_while_only_the_directory_cant_be_written_to() {
+        for is_paused in [false, true] {
+            let world = world(&turns(), "sleep 0.5; exit 77");
+
+            // Another directory is in the place of the file, for good.
+            let woken = world.wake_while(|| {
+                std::fs::create_dir(world.state().path(state::OUTCOME)).unwrap();
+
+                if is_paused {
+                    world.state().pause(None).unwrap();
+                }
+            });
+
+            assert!(matches!(woken, Err(WakeError::State(_))), "{woken:?}");
+            assert_eq!(world.marked(), [["call"]]);
+
+            // So that the window isn't sent again.
+            assert!(world.has(state::CALLING));
+        }
+    }
+
+    #[test]
+    fn step_gives_its_turn_back_while_what_came_of_the_call_cant_be_kept() {
+        for call in ["exit 77".to_owned(), answer("")] {
+            let world = world(&turns(), &format!("sleep 0.5; {call}"));
+            let full = Full::new(&world);
+            let outcome = world.state().path(state::OUTCOME);
+
+            world.with(|driven| {
+                let calls = &driven.shared.calls;
+                let turn = calls.wait_for_turn(|| false);
+
+                std::thread::scope(|scope| {
+                    let stepped = scope.spawn(|| driven.step(turn));
+
+                    while world.prompts().is_empty() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+
+                    std::fs::create_dir(&outcome).unwrap();
+
+                    // It's tried again until the program ends.
+                    let started = clock::now();
+                    let is_over = || clock::now() - started > Duration::from_secs(20);
+                    let has_turn = calls.wait_for_turn(is_over).is_some();
+                    world.shutdown.ask();
+
+                    assert!(has_turn && stepped.join().is_ok());
+                });
+            });
+
+            drop(full);
+        }
+    }
+
+    #[test]
     fn wake_marks_a_stopped_call_though_the_cursor_cant_be_read() {
         let world = world(&turns(), "sleep 0.5; exit 77");
         let cursor = world.state().path(state::CURSOR);
@@ -1904,8 +1978,9 @@ mod tests {
 
     #[test]
     fn step_gives_up_on_a_stop_only_once_the_program_ends() {
-        // When the call ends, neither the store can be added to, nor what came of it kept. The
-        // subject was paused or taken out meanwhile, so it isn't to be driven any longer.
+        // When the call ends, neither the store can be added to, nor what came of it
+        // kept. The subject was paused or taken out meanwhile, so it isn't to be driven
+        // any longer.
         for is_removed in [false, true] {
             let world = world(&turns(), "sleep 0.5; exit 77");
             let full = Full::new(&world);
@@ -1934,8 +2009,13 @@ mod tests {
 
                         std::thread::sleep(Duration::from_secs(2));
 
+                        // It's kept before it can be marked.
                         if !is_removed {
                             std::fs::remove_dir(&outcome).unwrap();
+
+                            while !outcome.exists() {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                         }
 
                         drop(full);

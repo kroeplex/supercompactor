@@ -14,8 +14,8 @@ use supercompactor::name::Subject;
 use supercompactor::secrets;
 
 use crate::output;
-use crate::usage;
 use crate::states::StatesArguments;
+use crate::usage;
 use crate::usage::UsageError;
 
 /// Which subjects, by their state directories.
@@ -75,7 +75,8 @@ pub struct ResumeArguments {
     #[command(flatten)]
     driven: DrivenArguments,
 
-    /// Also go on with subjects that weren't paused, but that drive stopped with for a failure.
+    /// Also go on with subjects that weren't paused, but that drive stopped with for a
+    /// failure.
     #[arg(long)]
     failed: bool,
 }
@@ -106,8 +107,8 @@ fn pause_one(state: &StateDirectory, reason: Option<&str>) -> Result<Done, State
 }
 
 fn resume_one(state: &StateDirectory, is_any: bool) -> Result<Done, StateError> {
-    // `drive` was killed during a call, and has yet to see that. That's looked at first, so that
-    // nothing is done if it can't be told.
+    // `drive` was killed during a call, and has yet to see that. That's looked at first,
+    // so that nothing is done if it can't be told.
     let is_cut_off =
         state.has(state::CALLING)? && !state.has(state::OUTCOME)? && !state.is_driven()?;
 
@@ -136,8 +137,8 @@ fn resume_one(state: &StateDirectory, is_any: bool) -> Result<Done, StateError> 
     })
 }
 
-/// Does this to each subject, and prints what became of it. One that fails doesn't keep the others
-/// from it.
+/// Does this to each subject, and prints what became of it. One that fails doesn't keep
+/// the others from it.
 fn each(
     states: &[StateDirectory],
     act: impl Fn(&StateDirectory) -> Result<Done, StateError>,

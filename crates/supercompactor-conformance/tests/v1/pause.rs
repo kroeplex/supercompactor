@@ -1,5 +1,5 @@
-//! `pause` and `resume` have `drive` leave a subject alone for a while. The file that says so is the
-//! one that `drive` writes itself, and that people wrote by hand before.
+//! `pause` and `resume` have `drive` leave a subject alone for a while. The file that
+//! says so is the one that `drive` writes itself, and that people wrote by hand before.
 
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
@@ -58,8 +58,8 @@ fn pause_says_so_in_the_state_directory_until_its_resumed() {
     });
 }
 
-/// A stopped reply could be hiding in what failed, so a person has to look into it. A script that
-/// pauses and resumes a few subjects doesn't do that.
+/// A stopped reply could be hiding in what failed, so a person has to look into it. A
+/// script that pauses and resumes a few subjects doesn't do that.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn resume_leaves_what_drive_stopped_with_itself() {
@@ -96,7 +96,8 @@ fn resume_leaves_what_drive_stopped_with_itself() {
     });
 }
 
-/// `drive` stops with a subject for that as soon as it's resumed, so that a person has to hear of it.
+/// `drive` stops with a subject for that as soon as it's resumed, so that a person has to
+/// hear of it.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn resume_says_if_a_call_was_cut_off() {
@@ -151,8 +152,8 @@ fn pause_and_resume_say_what_they_did_though_the_lock_cant_be_read() {
     });
 }
 
-/// A program that goes by `status` shouldn't take a pause for a failure, and whoever reads it has to
-/// learn how to end it.
+/// A program that goes by `status` shouldn't take a pause for a failure, and whoever
+/// reads it has to learn how to end it.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn pause_is_no_failure_while_a_call_can_still_run() {
@@ -186,7 +187,8 @@ fn pause_is_no_failure_while_a_call_can_still_run() {
     });
 }
 
-/// What a call that's running finds is stored, and nothing is read after that until it's resumed.
+/// What a call that's running finds is stored, and nothing is read after that until it's
+/// resumed.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn pause_lets_a_call_finish_and_resume_goes_on_after_it() {

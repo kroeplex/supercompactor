@@ -55,8 +55,8 @@ pub struct Driving {
     /// Why it's stopped, and what failed last, if that's still tried.
     pub error: Option<String>,
 
-    /// Whether what was tried last failed. One that's stopped isn't tried any more, also if a program
-    /// has yet to let go of it, unless it has what came of a call.
+    /// Whether what was tried last failed. One that's stopped isn't tried any more, also
+    /// if a program has yet to let go of it, unless it has what came of a call.
     pub is_failing: bool,
 
     /// Since when nothing drives it, if nothing does and that's known.
@@ -142,7 +142,8 @@ impl Driving {
         let stop = has(state::STOPPED)
             .then(|| format!("stopped{why}; {}", state.how_to_resume(why.trim_start())));
 
-        // One that's stopped is still tried until what came of its last call is carried out.
+        // One that's stopped is still tried until what came of its last call is carried
+        // out.
         let is_tried = stop.is_none() || has(state::OUTCOME);
         let failure = failure.filter(|_| is_tried);
         let is_failing = is_driven && failure.is_some();

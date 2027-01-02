@@ -127,7 +127,12 @@ impl Driven<'_> {
 /// Drives one subject, unless another program does.
 fn drive(shared: &Shared<'_>, state: &StateDirectory, is_dropped: &AtomicBool) {
     let subject = state.subject();
-    let is_over = || shared.shutdown.is_asked() || is_dropped.load(Ordering::Relaxed);
+    let has_outcome = || state.has(state::OUTCOME).unwrap_or_default();
+
+    // What came of its last call is carried out first, as another look would only take it
+    // up again for that, after it was let go.
+    let is_over =
+        || shared.shutdown.is_asked() || is_dropped.load(Ordering::Relaxed) && !has_outcome();
 
     let ended = state.lock().and_then(|locking| match locking {
         Locking::Locked(locked) => {
@@ -710,6 +715,37 @@ mod tests {
         assert_eq!(world.marked(), [["call"]]);
         assert!(world.is_stopped_for("paused: A move"));
         assert_eq!(world.prompts(), [""; 0]);
+    }
+
+    #[test]
+    fn run_lets_go_of_a_paused_subject_only_once_its_call_is_carried_out() {
+        let world = world("sleep 2; exit 77");
+
+        // This is in the way of its log.
+        let in_the_way = world.options.store.directory().with_file_name("alpha");
+
+        run_while(&world, || {
+            wait_until("it's called", || !world.prompts().is_empty());
+            world.state().pause(None).unwrap();
+            write(&in_the_way, "");
+            wait_until("the call has ended", || world.has(state::OUTCOME));
+
+            // It was dropped during the call, and isn't let go of for that.
+            let lock = std::fs::File::open(world.state().path("driver")).unwrap();
+            let started = std::time::Instant::now();
+
+            while started.elapsed() < 3 * A_WHILE {
+                assert!(lock.try_lock_shared().is_err());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            std::fs::remove_file(&in_the_way).unwrap();
+            wait_until("it's let go", || lock.try_lock_shared().is_ok());
+
+            assert!(!world.has(state::OUTCOME));
+        });
+
+        assert_eq!(world.marked(), [["call"]]);
     }
 
     #[test]
