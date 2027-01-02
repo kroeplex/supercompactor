@@ -51,14 +51,6 @@ impl Origin {
     }
 }
 
-/// Whether a line's record says that it was read from somewhere, but not where or when in a way that
-/// can be read.
-pub fn is_unclear(line: &LogLine) -> bool {
-    line.source
-        .as_ref()
-        .is_some_and(|source| source.is_unclear || line.written.is_none())
-}
-
 /// The IDs of a session's transcripts, as the app's records of it on this computer have them.
 fn recorded(sessions: &RecordListing, session: &Text) -> Result<Vec<Text>, SessionError> {
     // The app never made one with a name that isn't an ID.

@@ -344,10 +344,13 @@ impl RecordListing {
 
     /// The ID of the one session that has this transcript, by any of its records.
     fn find_by_transcript(&self, transcript: &Id) -> Result<Option<Id>, SessionError> {
-        let sessions: Result<BTreeSet<Id>, SessionError> = self
-            .files()?
-            .values()
-            .flatten()
+        let mut files: Vec<&Place> = self.files()?.values().flatten().collect();
+
+        // If several can't be read, the first by path is the one that's named.
+        files.sort_by_key(|place| place.path());
+
+        let sessions: Result<BTreeSet<Id>, SessionError> = files
+            .into_iter()
             .filter_map(|place| session_with(place, transcript).transpose())
             .collect();
         let mut sessions = sessions?;
@@ -754,6 +757,18 @@ mod tests {
 
         // By the app's own ID, its record is all that's needed.
         assert_eq!(identify(tree.path(), "local_1").unwrap(), "local_1");
+    }
+
+    #[test]
+    fn identify_names_the_first_of_several_broken_records_by_path() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "b", r#""cliSessionId": "#);
+        let first = write_beside(tree.path(), "local_9.json", "");
+
+        assert!(matches!(
+            identify(tree.path(), "a1"),
+            Err(SessionError::BrokenRecord { path, .. }) if path == first
+        ));
     }
 
     #[test]

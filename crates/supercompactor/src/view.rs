@@ -16,7 +16,6 @@ use crate::marks::Hold;
 use crate::marks::Marks;
 use crate::name::Slug;
 use crate::name::Subject;
-use crate::origin;
 use crate::origin::Origin;
 use crate::origin::Origins;
 use crate::record::Kind;
@@ -218,7 +217,7 @@ impl<'a> Showings<'a> {
                 Showing::Instead(Box::new(stand_in(subject, legible, latest)))
             } else if was_held {
                 Showing::Hidden
-            } else if origin::is_unclear(line) && held.were_held_at(line) {
+            } else if line.is_unclear() && held.were_held_at(line) {
                 Showing::Untold
             } else {
                 Showing::Stored

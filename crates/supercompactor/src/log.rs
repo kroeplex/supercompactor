@@ -66,7 +66,7 @@ pub struct LegibleSource {
 
     /// Whether it doesn't say which transcript in a way that can be read, or which session where it
     /// has one.
-    pub is_unclear: bool,
+    is_unclear: bool,
 }
 
 impl LegibleSource {
@@ -142,8 +142,22 @@ impl LogLine {
                 ..
             }) => Some(mark),
             Err(UnreadableRecord::Mark { legible, .. }) => Some(&legible.mark),
-            _ => None,
+            Err(
+                UnreadableRecord::Line
+                | UnreadableRecord::Nameless(_)
+                | UnreadableRecord::Holding(_)
+                | UnreadableRecord::Other(_),
+            )
+            | Ok(_) => None,
         }
+    }
+
+    /// Whether it says that its record was read from somewhere, but not where or when in a way that
+    /// can be read.
+    pub fn is_unclear(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.is_unclear || self.written.is_none())
     }
 
     /// What tells its record from any other, whatever branch it's on. A clear lists a record by it.
