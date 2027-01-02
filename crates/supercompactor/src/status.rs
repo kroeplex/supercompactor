@@ -789,14 +789,18 @@ mod tests {
             mark(3, "local_2", "contaminated", "m9"),
         ];
 
-        let status = Computer::new(&finished())
+        let computer = Computer::new(&finished())
             .with_log("alpha", &own)
-            .with_log("beta", &["{".to_owned()])
-            .check();
+            .with_log("beta", &["{".to_owned()]);
 
-        let about = status.notes.iter().filter(|note| note.contains("line 1"));
+        // That's also news if there's no telling for another reason which session it is.
+        for current in ["local_1", ""] {
+            computer.write_state(state::SESSION, current);
+            let notes = computer.check().notes;
+            let about = notes.iter().filter(|note| note.contains("line 1"));
 
-        assert_eq!(about.count(), 1, "{:?}", status.notes);
+            assert_eq!(about.count(), 1, "{notes:?}");
+        }
     }
 
     #[test]

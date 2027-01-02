@@ -19,17 +19,19 @@ fn of_beta(record: serde_json::Value) -> serde_json::Value {
 }
 
 /// What `alpha`'s log has after `hold_for_beta`, and whether each may be shown.
-const AROUND_A_HOLD: [(&str, bool); 5] = [
+const AROUND_A_HOLD: [(&str, bool); 7] = [
     ("before_it", true),
     ("during_it", false),
     ("during_it_in_common", false),
     ("during_it_elsewhere", true),
+    ("as_it_ended", true),
     ("after_it", true),
+    ("during_it_somewhere", false),
 ];
 
 /// Adds what was recorded before, during and after a hold of `local_1` by a mark of `beta`. Only
 /// `beta`'s records say that one of `alpha`'s is of a transcript that `local_1` had too, and that
-/// another is of a session that never was held.
+/// another is of a session that never was held. One doesn't say what transcript it's of.
 fn hold_for_beta(store: &Store<'_>) {
     let cleared = serde_json::json!({"state": "cleared", "time": session::at("14:00")});
     let mark = marks::mark("12:00", &serde_json::json!({}));
@@ -55,12 +57,23 @@ fn hold_for_beta(store: &Store<'_>) {
             "13:02",
             serde_json::json!({"transcript": "t5"}),
         ),
+        marks::summary("as_it_ended", "14:00"),
         marks::summary("after_it", "15:00"),
         of_beta(summary("of_the_held_one", "10:00", of("t9", "local_1"))),
         of_beta(summary("of_another", "10:00", of("t5", "local_5"))),
         of_beta(mark.clone()),
         of_beta(record::with(mark, &cleared)),
     ]);
+
+    // `append` refuses such a record.
+    let nowhere = summary(
+        "during_it_somewhere",
+        "13:03",
+        serde_json::json!({"session": "local_5"}),
+    );
+    let log = std::fs::read_to_string(store.log("alpha")).expect("the subject has a log");
+
+    store.commit_log("alpha", &(log + &record::lines(&[nowhere])));
 }
 
 /// A computer without the setting goes by any log in the store that says since when. The subject's
@@ -218,19 +231,21 @@ fn record_stays_hidden_that_was_made_while_another_subjects_mark_held_its_sessio
 }
 
 /// Whether one of these marks, as `contamination list` and `status` have them, tells a program to
-/// leave out a record that `read` printed: it's from a hold, and from one of the mark's transcripts.
+/// leave out a record that `read` printed: it's from a hold, and from one of the mark's transcripts
+/// or an unknown one.
 fn is_dropped(record: &serde_json::Value, marks: &[serde_json::Value]) -> bool {
     // These are all in UTC and to the second, so their text has the same order.
     let written = record["time"].as_str();
+    let transcript = &record["source"]["transcript"];
 
     marks.iter().any(|mark| {
         let transcripts = mark["transcripts"].as_array().expect("it has transcripts");
         let mut holds = mark["holds"].as_array().expect("it has holds").iter();
 
-        transcripts.contains(&record["source"]["transcript"])
+        (transcript.is_null() || transcripts.contains(transcript))
             && holds.any(|hold| {
                 written >= hold["start"].as_str()
-                    && (hold["end"].is_null() || written <= hold["end"].as_str())
+                    && (hold["end"].is_null() || written < hold["end"].as_str())
             })
     })
 }

@@ -18,6 +18,7 @@ use crate::origin::Origin;
 use crate::readable;
 use crate::readable::Permit;
 use crate::readable::Readable;
+use crate::readable::Untold;
 use crate::record::Text;
 use crate::scan;
 use crate::status::Sources;
@@ -87,6 +88,16 @@ impl Judged {
     /// Whether any session is held, or could be.
     pub fn is_any_held(&self) -> bool {
         self.is_doubtful || self.marks.iter().any(|mark| mark.overview.is_held)
+    }
+
+    /// Notes why there's no telling whether a session is held, unless the note on the subject's own
+    /// records has that.
+    fn note_unreadable(&mut self, error: &Untold) {
+        let reason = error.reason();
+
+        if !self.notes.iter().any(|note| note.ends_with(reason)) {
+            self.notes.push(error.to_string());
+        }
     }
 
     /// Has `session` held, as it may have a mark that can't be read, or more to one.
@@ -269,9 +280,7 @@ impl Sources {
         match &readable {
             Ok(Readable::Free(_)) => {}
             Ok(Readable::Nothing(_)) => self.add_others(judged, subject, case),
-            // The note on the subject's own records has it then.
-            Err(_) if judged.is_doubtful => {}
-            Err(error) => judged.notes.push(error.to_string()),
+            Err(error) => judged.note_unreadable(error),
         }
 
         let permit = match readable {
