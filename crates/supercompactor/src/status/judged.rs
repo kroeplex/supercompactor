@@ -60,7 +60,7 @@ impl<'a> Case<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Judged {
     /// The marks on its sessions, one for each session and reason. What holds one of them in other
-    /// subjects' logs is part of it, if the subject's own log has nothing that does.
+    /// subjects' logs is part of it.
     pub marks: Vec<ListedMark>,
 
     /// What can't be read, and which other subject a mark is of.
@@ -275,9 +275,9 @@ impl Sources {
         let readable = readable::readable(case.logs, &self.holding, session, history);
 
         match &readable {
-            _ if judged.is_held(&case.name) => {}
             Ok(Readable::Free(_)) => {}
             Ok(Readable::Nothing(_)) => self.add_others(judged, subject, case),
+            Err(_) if judged.is_held(&case.name) => {}
             Err(error) => judged.notes.push(error.to_string()),
         }
 
@@ -293,7 +293,7 @@ impl Sources {
         permit.and_then(Permit::cleared)
     }
 
-    /// Judges the sessions with a mark of the subject that nothing holds so far.
+    /// Judges the other sessions with a mark of the subject.
     fn judge_marked(
         &self,
         judged: &mut Judged,
@@ -303,15 +303,14 @@ impl Sources {
         current: Option<&Id>,
     ) {
         // The app never made one with a name that isn't an ID.
-        let free: BTreeSet<Id> = judged
+        let others: BTreeSet<Id> = judged
             .marks
             .iter()
-            .filter(|mark| !judged.is_held(&mark.overview.session))
             .filter_map(|mark| Id::parse(mark.overview.session.as_str()).ok())
             .filter(|session| Some(session) != current)
             .collect();
 
-        for session in &free {
+        for session in &others {
             let traced = self.trace(session);
             let history = traced.history();
 

@@ -6,6 +6,7 @@ use chrono::Utc;
 use crate::marks::Entry;
 use crate::marks::Hold;
 use crate::marks::Standing;
+use crate::marks::stops;
 use crate::name::Slug;
 use crate::record::Evidence;
 use crate::record::OneLine;
@@ -133,12 +134,17 @@ impl Overview {
         }
     }
 
-    /// The same mark, on a session that `other` holds too, which is another subject's.
+    /// The same mark, on a session that `other` holds too, which is another subject's. It has the
+    /// stops of both then.
     pub fn joined_with(self, other: &Self) -> Self {
+        let more = stops::missing(&other.evidence, &self.evidence);
+        let evidence = self.evidence.iter().chain(more).cloned().collect();
+
         let mut holds = [self.holds.as_slice(), &other.holds].concat();
         holds.sort_by_key(|hold| (hold.start, hold.end));
 
         Self {
+            evidence,
             holds,
             is_unreadable: self.is_unreadable || other.is_unreadable,
             ..self.held_by(other)

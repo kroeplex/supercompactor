@@ -696,15 +696,23 @@ mod tests {
         assert_eq!(marks(&free), []);
         assert_eq!(free.notes, ["no cursor"]);
 
-        // The others only count if the subject has none of its own that holds it.
-        let of_subject = [mark(4, "local_1", "contaminated", "m9")];
-        let held = computer("contaminated").with_log("alpha", &of_subject);
+        // The other's is said too if the subject's own holds it, as it takes a clear of each.
+        for day in [2, 4] {
+            let session = format!("local_{}", day / 2);
+            let of_subject = [mark(day, &session, "contaminated", "m9")];
+            let held = computer("contaminated")
+                .with_log("alpha", &of_subject)
+                .check();
+            let note = format!("{session} is held by a mark of beta");
 
-        assert_eq!(
-            marks(&held.check()),
-            [("local_1", State::Contaminated, true, 1)]
-        );
-        assert_eq!(held.check().notes, ["no cursor"]);
+            assert!(marks(&held).contains(&(session.as_str(), State::Contaminated, true, 1)));
+            assert!(held.notes.contains(&note), "{:?}", held.notes);
+
+            // Both have the same stop.
+            let mut listed = held.marks.iter().map(|mark| &mark.overview);
+
+            assert!(listed.all(|overview| overview.evidence.len() == 1));
+        }
     }
 
     #[test]
@@ -776,6 +784,7 @@ mod tests {
 
         assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 1)]);
         assert_eq!(holds(&status), [(4, None), (5, None)]);
+        assert_eq!(held(&status).overview.times().len(), 2);
         assert_eq!(transcripts(&held(&status)), ["t1", "t4", "t5"]);
         assert_eq!(
             status.notes[1..],
@@ -797,8 +806,21 @@ mod tests {
             ]
         );
         assert_eq!(holds(&status), [(2, Some(3)), (4, None), (5, None)]);
+        assert_eq!(held(&status).overview.times().len(), 3);
         assert_eq!(transcripts(&held(&status)), ["t1", "t4", "t5"]);
         assert!(!held(&status).overview.is_unreadable);
+
+        // If it was stopped again, the others have still held it from before that.
+        let of_subject = [
+            mark(2, "local_1", "contaminated", "m2").replace(r#""by":"Ada","#, ""),
+            mark(3, "local_1", "cleared", "m2"),
+            of_other(6, "t1"),
+        ];
+        let computer = Computer::new(&finished()).with_log("alpha", &of_subject);
+        let status = computer.with_log("beta", &[of_other(5, "t5")]).check();
+
+        assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 3)]);
+        assert_eq!(holds(&status), [(2, Some(3)), (5, None), (6, None)]);
 
         // One of them may say more than can be read.
         let status = Computer::new(&finished())
