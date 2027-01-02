@@ -115,7 +115,7 @@ pub fn run(
 
     let logs = store.all_logs()?;
     let holding = usage::read_holding(environment, &logs);
-    let log = logs.into_log(&target.subject);
+    let log = logs.log(&target.subject);
 
     // What's missing could be a mark.
     log.whole()?;

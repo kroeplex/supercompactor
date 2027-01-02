@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use crate::git::Git;
 use crate::git::GitError;
@@ -190,9 +193,28 @@ fn absolute(path: &Path) -> Result<PathBuf, StoreError> {
     })
 }
 
+/// These logs, which are of all subjects that a store is known to have.
+fn collect(logs: BTreeMap<&Subject, Log>) -> AllLogs {
+    AllLogs::new(
+        logs.into_iter()
+            .map(|(subject, log)| (subject.clone(), log))
+            .collect(),
+    )
+}
+
+/// The logs of all subjects as they were last read.
+struct Kept {
+    /// The commit that each branch was at.
+    tips: BTreeMap<String, String>,
+    logs: Arc<AllLogs>,
+}
+
 /// A store on this computer.
 pub struct Store {
     git: Git,
+
+    /// What `all_logs` gives for as long as no branch moves, as reading all of them takes long.
+    kept: Mutex<Option<Kept>>,
 }
 
 impl Store {
@@ -214,6 +236,7 @@ impl Store {
         } else {
             Ok(Self {
                 git: Git::new(&path),
+                kept: Mutex::default(),
             })
         }
     }
@@ -258,10 +281,10 @@ impl Store {
         Ok(subjects(&self.git.files(commit)?))
     }
 
-    /// Each branch that can be read, and what's wrong with the others.
-    fn branches(&self) -> Result<(Vec<Branch>, Vec<String>), GitError> {
+    /// Each of these branches that can be read, and what's wrong with the others.
+    fn branches(&self, refs: Refs) -> (Vec<Branch>, Vec<String>) {
         let prefix = format!("{BRANCHES}/");
-        let Refs { tips, mut broken } = self.git.refs(BRANCHES)?;
+        let Refs { tips, mut broken } = refs;
         let mut branches = Vec::new();
 
         for (name, commit) in tips {
@@ -276,21 +299,28 @@ impl Store {
             }
         }
 
-        Ok((branches, broken))
+        (branches, broken)
+    }
+
+    /// The same, if all of them can be read.
+    fn whole_branches(&self, refs: Refs) -> Result<Vec<Branch>, StoreError> {
+        let (branches, broken) = self.branches(refs);
+
+        if broken.is_empty() {
+            Ok(branches)
+        } else {
+            Err(StoreError::BrokenBranch(broken.join("; ")))
+        }
     }
 
     /// The subjects with a log on any branch.
     pub fn subjects(&self) -> Result<BTreeSet<Subject>, StoreError> {
-        let (branches, broken) = self.branches()?;
+        let branches = self.whole_branches(self.git.refs(BRANCHES)?)?;
 
-        if broken.is_empty() {
-            Ok(branches
-                .into_iter()
-                .flat_map(|branch| branch.subjects)
-                .collect())
-        } else {
-            Err(StoreError::BrokenBranch(broken.join("; ")))
-        }
+        Ok(branches
+            .into_iter()
+            .flat_map(|branch| branch.subjects)
+            .collect())
     }
 
     /// The name of the branch `name`, or else of the one that's checked out, and the commit that
@@ -429,13 +459,13 @@ impl Store {
             .find(has_end))
     }
 
-    /// The log of each of `subjects`, from every branch. One without a log has an empty one.
-    pub(crate) fn logs<'a>(
+    /// The log of each of `subjects` from these branches, with what's wrong with the others.
+    fn logs_on<'a>(
         &self,
+        branches: &[Branch],
+        broken: &[String],
         subjects: &'a BTreeSet<Subject>,
-    ) -> Result<BTreeMap<&'a Subject, Log>, StoreError> {
-        let (branches, broken) = self.branches()?;
-
+    ) -> BTreeMap<&'a Subject, Log> {
         let on_branches: Vec<OnBranch<'_, '_>> = branches
             .iter()
             .flat_map(|branch| {
@@ -448,7 +478,7 @@ impl Store {
 
         let mut of_branches: BTreeMap<&Subject, Vec<OfBranch>> = subjects
             .iter()
-            .map(|subject| (subject, of_broken(&broken)))
+            .map(|subject| (subject, of_broken(broken)))
             .collect();
 
         for (log, contents) in on_branches.iter().zip(self.contents(&on_branches)) {
@@ -458,40 +488,73 @@ impl Store {
             });
         }
 
-        Ok(of_branches
+        of_branches
             .into_iter()
             .map(|(subject, of_branches)| (subject, Log::new(of_branches)))
-            .collect())
+            .collect()
     }
 
-    /// The logs of `subjects`, which are all that the store is known to have.
-    fn collect_logs(&self, subjects: &BTreeSet<Subject>) -> Result<AllLogs, StoreError> {
-        let logs = self.logs(subjects)?;
+    /// The log of each of `subjects`, from every branch. One without a log has an empty one.
+    pub(crate) fn logs<'a>(
+        &self,
+        subjects: &'a BTreeSet<Subject>,
+    ) -> Result<BTreeMap<&'a Subject, Log>, StoreError> {
+        let (branches, broken) = self.branches(self.git.refs(BRANCHES)?);
 
-        Ok(AllLogs::new(
-            logs.into_iter()
-                .map(|(subject, log)| (subject.clone(), log))
-                .collect(),
-        ))
+        Ok(self.logs_on(&branches, &broken, subjects))
     }
 
-    /// The logs of all subjects with one on any branch.
-    pub fn all_logs(&self) -> Result<AllLogs, StoreError> {
-        self.collect_logs(&self.subjects()?)
+    /// Reads the logs of all subjects on these branches, and keeps them. If one can't be read in
+    /// full, they're read again the next time, as somebody may have mended it.
+    fn read_all_logs(&self, refs: Refs) -> Result<Arc<AllLogs>, StoreError> {
+        let tips = refs.tips.clone();
+        let branches = self.whole_branches(refs)?;
+
+        let subjects = branches
+            .iter()
+            .flat_map(|branch| branch.subjects.iter().cloned())
+            .collect();
+
+        let logs = Arc::new(collect(self.logs_on(&branches, &[], &subjects)));
+
+        let kept = logs.are_whole().then(|| Kept {
+            tips,
+            logs: Arc::clone(&logs),
+        });
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = kept;
+
+        Ok(logs)
+    }
+
+    /// The logs of all subjects with one on any branch. What git has lost since they were last read
+    /// is noticed only once a branch moves.
+    pub fn all_logs(&self) -> Result<Arc<AllLogs>, StoreError> {
+        let refs = self.git.refs(BRANCHES)?;
+
+        let kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|kept| refs.broken.is_empty() && kept.tips == refs.tips)
+            .map(|kept| Arc::clone(&kept.logs));
+
+        kept.map_or_else(|| self.read_all_logs(refs), Ok)
     }
 
     /// The logs of all subjects with one on a branch that can be read, and those of `named`. Each
     /// says if there's a branch that can't be.
     pub fn legible_logs(&self, named: &BTreeSet<Subject>) -> Result<AllLogs, StoreError> {
-        let (branches, _) = self.branches()?;
+        let (branches, broken) = self.branches(self.git.refs(BRANCHES)?);
 
-        let mut subjects: BTreeSet<Subject> = branches
-            .into_iter()
-            .flat_map(|branch| branch.subjects)
+        let subjects = branches
+            .iter()
+            .flat_map(|branch| &branch.subjects)
+            .chain(named)
+            .cloned()
             .collect();
-        subjects.extend(named.iter().cloned());
 
-        self.collect_logs(&subjects)
+        Ok(collect(self.logs_on(&branches, &broken, &subjects)))
     }
 }
 
@@ -934,6 +997,87 @@ mod tests {
             read(&open(&repo), &["alpha", "beta", "gamma"]),
             [r#"{"a":1}{"a":2}"#, r#"{"b":1}"#, ""]
         );
+    }
+
+    #[test]
+    fn all_logs_reads_them_again_once_a_branch_has_moved() {
+        let repo = Repo::new();
+        repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
+
+        let store = open(&repo);
+        let count = |logs: &AllLogs| logs.iter().map(|log| log.whole().unwrap().len()).sum();
+        let mut last = store.all_logs().unwrap();
+        let mut counts: Vec<usize> = vec![count(&last)];
+
+        let moves: [&dyn Fn(); 5] = [
+            &|| {
+                repo.commit("alpha/log.jsonl", "{\"a\":1}\n{\"a\":2}\n");
+            },
+            &|| {
+                repo.commit("beta/log.jsonl", "{\"b\":1}\n");
+            },
+            &|| {
+                repo.git(&["checkout", "-q", "-b", "laptop"]);
+                repo.commit("beta/log.jsonl", "{\"b\":2}\n");
+            },
+            &|| {
+                repo.git(&["checkout", "-q", "main"]);
+                repo.git(&["branch", "-q", "-D", "laptop"]);
+            },
+            &|| {
+                repo.git(&["branch", "-m", "main", "studio"]);
+            },
+        ];
+
+        for act in moves {
+            assert!(Arc::ptr_eq(&last, &store.all_logs().unwrap()));
+
+            act();
+            let logs = store.all_logs().unwrap();
+            counts.push(count(&logs));
+
+            assert!(!Arc::ptr_eq(&last, &logs));
+            last = logs;
+        }
+
+        assert_eq!(counts, [1, 2, 3, 4, 3, 3]);
+    }
+
+    #[test]
+    fn all_logs_reads_what_came_while_it_read() {
+        let repo = Repo::new();
+        repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
+
+        let store = open(&repo);
+        let refs = store.git.refs(BRANCHES).unwrap();
+        repo.commit("alpha/log.jsonl", "{\"a\":1}\n{\"a\":2}\n");
+        store.read_all_logs(refs).unwrap();
+
+        let logs = store.all_logs().unwrap();
+        let counts: Vec<usize> = logs.iter().map(|log| log.whole().unwrap().len()).collect();
+
+        assert_eq!(counts, [2]);
+    }
+
+    #[test]
+    fn all_logs_keeps_none_while_something_cant_be_read() {
+        let repo = Repo::new();
+        repo.commit("alpha/log.jsonl", "{\"a\":1}\n");
+
+        let store = open(&repo);
+        let is_whole = || store.all_logs().unwrap().are_whole();
+        repo.lose("main:alpha/log.jsonl");
+
+        assert!(!is_whole());
+
+        // Somebody mends it, and no branch moves for that.
+        repo.git(&["hash-object", "-w", "alpha/log.jsonl"]);
+
+        assert!(is_whole());
+
+        testing::write(&repo.path().join(".git/refs/heads/laptop"), "?");
+
+        assert!(matches!(store.all_logs(), Err(StoreError::BrokenBranch(_))));
     }
 
     #[test]

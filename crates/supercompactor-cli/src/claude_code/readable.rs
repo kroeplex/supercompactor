@@ -1,6 +1,7 @@
 //! `claude-code readable`: whether sessions may be read, for a program that's about to.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use chrono::DateTime;
 use chrono::SecondsFormat;
@@ -160,7 +161,7 @@ impl ReadableArguments {
     }
 
     /// Reads the logs of the store, and since when they have marked sessions held.
-    fn read_store(&self, environment: &Environment) -> anyhow::Result<(AllLogs, Holding)> {
+    fn read_store(&self, environment: &Environment) -> anyhow::Result<(Arc<AllLogs>, Holding)> {
         let logs = self.store.open(environment)?.all_logs()?;
         let holding = usage::read_holding(environment, &logs);
 

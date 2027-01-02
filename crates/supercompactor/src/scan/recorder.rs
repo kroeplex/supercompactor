@@ -106,11 +106,11 @@ impl<'a> Recorder<'a> {
     }
 
     /// The subject's log, if all of it can be read, and since when marked sessions are held.
-    fn read_log(&self) -> Result<(Log, Holding), RecordError> {
+    fn read_log(&self) -> Result<(Arc<Log>, Holding), RecordError> {
         let logs = self.store.all_logs()?;
         let holding = Holding::in_store(self.setting, &logs);
 
-        let log = logs.into_log(self.subject);
+        let log = logs.log(self.subject);
         log.whole()?;
 
         Ok((log, holding))

@@ -276,30 +276,39 @@ impl Log {
 /// The logs of all subjects in a store. Only a store gives them, so that nothing goes by some of
 /// them where the others count too.
 #[derive(Debug, Default)]
-pub struct AllLogs(BTreeMap<Subject, Log>);
+pub struct AllLogs(BTreeMap<Subject, Arc<Log>>);
 
 impl AllLogs {
     pub(crate) fn new(logs: BTreeMap<Subject, Log>) -> Self {
-        Self(logs)
+        Self(
+            logs.into_iter()
+                .map(|(subject, log)| (subject, Arc::new(log)))
+                .collect(),
+        )
+    }
+
+    /// Whether each log can be read in full.
+    pub(crate) fn are_whole(&self) -> bool {
+        self.iter().all(|log| log.whole().is_ok())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Log> {
-        self.0.values()
+        self.0.values().map(|log| &**log)
     }
 
     /// Each log, with its subject.
     pub fn by_subject(&self) -> impl Iterator<Item = (&Subject, &Log)> {
-        self.0.iter()
+        self.0.iter().map(|(subject, log)| (subject, &**log))
     }
 
     /// The log of this subject, if it has one.
     pub fn get(&self, subject: &Subject) -> Option<&Log> {
-        self.0.get(subject)
+        self.0.get(subject).map(|log| &**log)
     }
 
-    /// The log of this subject alone, which is empty if it has none.
-    pub fn into_log(mut self, subject: &Subject) -> Log {
-        self.0.remove(subject).unwrap_or_default()
+    /// The log of this subject, which is empty if it has none.
+    pub fn log(&self, subject: &Subject) -> Arc<Log> {
+        self.0.get(subject).cloned().unwrap_or_default()
     }
 }
 
