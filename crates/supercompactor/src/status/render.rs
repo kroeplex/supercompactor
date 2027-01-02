@@ -59,8 +59,8 @@ impl Status {
         })
     }
 
-    /// The JSON of the subject's status. `flags`, `note`, `context` and `roll` are only there for
-    /// programs that know earlier versions.
+    /// The JSON of the subject's status. `flags`, `note`, `summarizer`, `context` and `roll` are
+    /// only there for programs that know earlier versions.
     pub fn to_json(&self) -> Json {
         let driving = self.driving.as_ref();
         let note = self.notes.join("; ");
@@ -98,6 +98,7 @@ impl Status {
             "session",
             &optional(driving.and_then(|driving| driving.session.as_deref())),
         );
+        json.add("held", &self.is_held.map_or_else(Json::null, Json::boolean));
         json.add(
             "summarizer",
             &optional(driving.and_then(|driving| driving.summarizer.as_deref())),

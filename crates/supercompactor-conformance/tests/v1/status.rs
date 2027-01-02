@@ -197,6 +197,37 @@ fn status_gives_marks_as_contamination_list_does() {
     }
 }
 
+/// What `status` showed of a mark is all that a clear by its digest may cover, also if nothing of
+/// it was recorded then.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_has_a_digest_before_anything_is_recorded() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let first = [computer::entries(), vec![session::stopped("r1", "12:04")]].concat();
+        computer.session.write(&first);
+
+        let status = computer.status("alpha");
+        let mark = &status["marks"][0];
+        let digest = mark["digest"].as_str().expect("a digest is text");
+        let clear = || computer.store.decide("clear", &["--seen", digest]);
+
+        assert_eq!(mark["evidence"][0]["message"], "r1");
+
+        clear().assert_code(1);
+
+        let second = session::stopped("r2", "12:05");
+        computer
+            .session
+            .write(&[first.clone(), vec![second]].concat());
+
+        assert!(computer.store.has_change("local_1"));
+
+        clear().assert_code(1);
+        computer.assert_held("after both");
+    });
+}
+
 /// `note` has them all in one text, for programs that know earlier versions.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]

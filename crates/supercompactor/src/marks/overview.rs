@@ -47,8 +47,9 @@ pub struct Overview {
     /// When its latest record was written. Another machine's can turn up later that's from before.
     pub since: DateTime<Utc>,
 
-    /// What tells its records from any others, or `None` if none of them has been written.
-    pub digest: Option<Text>,
+    /// What tells its records from any others. A mark without any has one too, which a clear can be
+    /// held to: it's refused once there are some.
+    pub digest: String,
 
     /// Each time over which it held its session, the earliest first.
     pub holds: Vec<Hold>,
@@ -97,7 +98,7 @@ impl Overview {
             is_unreadable: true,
             evidence: Vec::new(),
             since: DateTime::UNIX_EPOCH,
-            digest: None,
+            digest: super::digest_all(&[]),
             holds: vec![Hold::WHOLE],
             history: Vec::new(),
         }
@@ -107,7 +108,7 @@ impl Overview {
     pub fn unrecorded(self) -> Self {
         Self {
             since: DateTime::UNIX_EPOCH,
-            digest: None,
+            digest: super::digest_all(&[]),
             history: Vec::new(),
             ..self
         }

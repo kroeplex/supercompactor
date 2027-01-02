@@ -133,12 +133,7 @@ impl ListedMark {
                 &Json::array(evidence.iter().map(Evidence::to_json)),
             );
             json.add("unreadable", &Json::boolean(*is_unreadable));
-            json.add(
-                "digest",
-                &digest
-                    .as_ref()
-                    .map_or_else(Json::null, |digest| Json::text(digest.as_str())),
-            );
+            json.text("digest", digest);
         }
     }
 
@@ -326,7 +321,6 @@ mod tests {
         ];
         let subject = Subject::parse("alpha").unwrap();
         let mark = only(&marks);
-        let digest = mark.overview.digest.clone().unwrap();
 
         assert_eq!(
             mark.to_json(Some(&subject), Names::Current).as_str(),
@@ -343,7 +337,7 @@ mod tests {
                 r#","time":"2026-12-01T09:00:00.5Z","transcript":"t-2","kind":"reply"}]"#,
                 r#","unreadable":false,"digest":"?"}"#,
             )
-            .replace('?', digest.as_str())
+            .replace('?', &mark.overview.digest)
         );
     }
 

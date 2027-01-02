@@ -84,6 +84,13 @@ enum Command {
     /// turn that ended more than --stale ago hasn't been read, unknown if that can't be told, or
     /// else ok. Below the table is what a person has to know: the marks on sessions, errors, what's
     /// missing, and what a session left open.
+    ///
+    /// In the JSON, held says whether the subject's current session is held, and each of its marks
+    /// has the fields that contamination list has. Here, they also count what isn't recorded yet,
+    /// and what can't be read counts as held. A session can have several marks, for different
+    /// reasons or from different subjects. It's held if any of them holds it, and that one comes
+    /// first. To clear one, pass its session, reason and subject, and its digest as --seen. The
+    /// fields flags and note are for programs from before 1.0, and go in 1.1.
     Status(status::StatusArguments),
 
     /// Copy stdin to stdout with keys and tokens blanked.

@@ -98,6 +98,10 @@ pub struct Status {
     /// What its state directory says, if it has one.
     pub driving: Option<Driving>,
 
+    /// Whether its current session is held, if it has one. It is if there's no telling which one
+    /// that is.
+    pub is_held: Option<bool>,
+
     /// When its session's turns ended, if that can be read.
     pub times: Option<Times>,
 
@@ -107,7 +111,8 @@ pub struct Status {
     /// When its latest record was written.
     pub last_record: Option<Moment>,
 
-    /// The marks on its sessions: its own, and those of other subjects that hold one.
+    /// The marks on its sessions: its own, and those of other subjects that hold one. Those that
+    /// hold their session come first, as a program may go by the first that it finds for a session.
     pub marks: Vec<ListedMark>,
 
     /// What's missing, can't be read, or needs an explanation.
@@ -123,17 +128,14 @@ impl Status {
             .is_some_and(|driving| driving.current == Current::Unknown)
     }
 
-    /// The marks with only one for each session and reason, which has what every subject's says.
-    /// Those that hold their session come first, as a program may go by the first that it finds for
-    /// a session.
+    /// One mark for each session, which has what every mark on it says.
     fn joined_marks(&self) -> Vec<ListedMark> {
         let mut joined: Vec<ListedMark> = Vec::new();
 
         for mark in &self.marks {
-            let same = joined.iter_mut().find(|same| {
-                same.overview.session == mark.overview.session
-                    && same.overview.reason == mark.overview.reason
-            });
+            let same = joined
+                .iter_mut()
+                .find(|same| same.overview.session == mark.overview.session);
 
             if let Some(same) = same {
                 same.overview = same.overview.clone().joined_with(&mark.overview);
@@ -142,8 +144,6 @@ impl Status {
                 joined.push(mark.clone());
             }
         }
-
-        joined.sort_by_key(|mark| !mark.overview.is_held);
 
         joined
     }
@@ -208,10 +208,14 @@ impl Sources {
             .as_ref()
             .is_none_or(|driving| driving.current != Current::Unknown);
 
-        let judged = self.judge(subject, current, is_known);
+        let mut judged = self.judge(subject, current, is_known);
+        judged.marks.sort_by_key(|mark| !mark.overview.is_held);
 
-        let is_held = session.is_some_and(|session| judged.is_held(&scan::name(session)));
-        hide(&mut work, is_held, judged.cleared);
+        let is_held = match session {
+            Some(session) => Some(judged.is_held(&scan::name(session))),
+            None => (!is_known).then_some(true),
+        };
+        hide(&mut work, is_held == Some(true), judged.cleared);
 
         // Two things can need the same file.
         let mut seen = BTreeSet::new();
@@ -223,6 +227,7 @@ impl Sources {
             subject: subject.clone(),
             condition: self.condition(driving.as_ref(), times.as_ref()),
             driving,
+            is_held,
             times,
             work,
             last_record: judged.last_record,
@@ -654,8 +659,8 @@ mod tests {
         assert_eq!(
             marks(&status),
             [
-                ("local_2", State::Cleared, false, 1),
-                ("local_2", State::Contaminated, true, 1)
+                ("local_2", State::Contaminated, true, 1),
+                ("local_2", State::Cleared, false, 1)
             ]
         );
         assert_eq!(
@@ -779,8 +784,8 @@ mod tests {
         assert_eq!(
             marks(&held.check()),
             [
-                ("local_1", State::Cleared, false, 1),
-                ("local_1", State::Contaminated, true, 1)
+                ("local_1", State::Contaminated, true, 1),
+                ("local_1", State::Cleared, false, 1)
             ]
         );
     }
@@ -882,17 +887,15 @@ mod tests {
 
         assert_eq!(held(&check(&doubtful)).overview.holds, [Hold::WHOLE]);
 
-        // Each reason has an entry of its own, and the one that holds the session comes first.
+        // Programs from before marks had reasons can't tell two of them apart.
         let of_two_reasons = Computer::new(&finished())
             .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
             .with_log("beta", &[of_other(5, "t5").replace("refusal", "leak")]);
         let status = check(&of_two_reasons);
-        let reasons = status
-            .marks
-            .iter()
-            .map(|mark| mark.overview.reason.as_str());
 
-        assert_eq!(reasons.collect::<Vec<_>>(), ["leak", "refusal"]);
+        assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 1)]);
+        assert_eq!(held(&status).overview.reason.as_str(), "leak");
+        assert_eq!(held(&status).overview.times().len(), 2);
     }
 
     /// A reader leaves out what was recorded from them during the hold.
@@ -990,12 +993,14 @@ mod tests {
         let session = computer.path("states/alpha/session");
 
         assert!(!computer.check().is_session_unknown());
+        assert_eq!(computer.check().is_held, Some(false));
 
         for text in [&b"local 1"[..], b"", b"local_\xff"] {
             std::fs::write(&session, text).unwrap();
             let status = computer.check();
 
             assert!(status.is_session_unknown(), "{text:?}");
+            assert_eq!(status.is_held, Some(true), "{text:?}");
             assert_eq!(status.notes.len(), 1, "{:?}", status.notes);
             assert_eq!(
                 marks(&status),
@@ -1011,6 +1016,7 @@ mod tests {
         let status = computer.check();
 
         assert!(!status.is_session_unknown());
+        assert_eq!(status.is_held, None);
         assert_eq!(marks(&status), [("local_2", State::Cleared, false, 1)]);
         assert_eq!(status.notes, ["no session file"]);
     }
@@ -1046,11 +1052,11 @@ mod tests {
         assert_eq!(
             marks(&status),
             [
-                ("local_2", State::Cleared, false, 1),
-                ("local_2", State::Contaminated, true, 1)
+                ("local_2", State::Contaminated, true, 1),
+                ("local_2", State::Cleared, false, 1)
             ]
         );
-        assert!(transcripts(&status.marks[1]).contains(&"t8"));
+        assert!(transcripts(&status.marks[0]).contains(&"t8"));
 
         let computer = computer.with_log("beta", &[]);
         computer.write("sessions/a/b/local_2.json", "{}");

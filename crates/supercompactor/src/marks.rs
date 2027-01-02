@@ -96,20 +96,15 @@ impl Entry<'_> {
     }
 }
 
-/// What tells this from any other.
-fn digest(contents: &[u8]) -> Option<Text> {
-    Text::parse(&log::digest(contents))
-}
-
-/// What tells these records of a mark from any others, whatever branches they're on, or `None` if
-/// none of them has been written.
-fn digest_all(entries: &[Entry<'_>]) -> Option<Text> {
+/// What tells these records of a mark from any others, whatever branches they're on. One that
+/// isn't written yet doesn't count.
+fn digest_all(entries: &[Entry<'_>]) -> String {
     let lines: Vec<&[u8]> = entries
         .iter()
         .filter_map(|entry| Some(&entry.line?.text[..]))
         .collect();
 
-    digest(&lines.join(&b'\n')).filter(|_| !lines.is_empty())
+    log::digest(&lines.join(&b'\n'))
 }
 
 /// What a hold that was `written` then lists itself by. Another machine can have one from the same
