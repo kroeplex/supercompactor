@@ -272,16 +272,25 @@ impl Config {
     /// The settings of the subject with this state directory.
     pub fn read(state: &StateDirectory) -> Result<Self, UnusableConfig> {
         let [path, shared_path] = state.configs();
-        let (own, shared) = (Settings::read(&path)?, Shared::read(&shared_path)?);
-
-        let audiences = match own.audiences {
-            Some(Audiences::These(audiences)) => Ok(audiences),
-            Some(Audiences::Shared) => shared.audiences.ok_or(InvalidConfig::NothingShared),
-            None => Err(InvalidConfig::NoAudience),
+        let invalid = |error| UnusableConfig::Invalid {
+            path: path.clone(),
+            error,
         };
 
+        // All that's wrong with its own file comes before the one for all subjects.
+        let own = Settings::read(&path)?;
+        let audiences = own
+            .audiences
+            .ok_or_else(|| invalid(InvalidConfig::NoAudience))?;
+        let shared = Shared::read(&shared_path)?;
+
         Ok(Self {
-            audiences: audiences.map_err(|error| UnusableConfig::Invalid { path, error })?,
+            audiences: match audiences {
+                Audiences::These(audiences) => audiences,
+                Audiences::Shared => shared
+                    .audiences
+                    .ok_or_else(|| invalid(InvalidConfig::NothingShared))?,
+            },
             routine: own.routine.unwrap_or(shared.routine),
         })
     }
@@ -495,6 +504,12 @@ mod tests {
                 "alpha/driver.yaml can't be used: it isn't a map",
             ),
             (good, Some("a"), "driver.yaml can't be used: it isn't a map"),
+            (
+                Some(""),
+                Some("a"),
+                "alpha/driver.yaml can't be used: there's no audience in it; the one for all \
+                 subjects takes `audience: shared`",
+            ),
             (
                 shared,
                 shared,

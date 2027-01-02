@@ -446,7 +446,7 @@ pub fn write(path: &Path, text: &str) -> PathBuf {
 
 /// Sets what may be done with the file or directory at `path`.
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
+pub fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let permissions = std::fs::Permissions::from_mode(mode);
