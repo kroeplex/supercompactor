@@ -60,17 +60,25 @@ pub struct StoreArguments {
 }
 
 impl StoreArguments {
+    fn path(&self, environment: &Environment) -> Option<PathBuf> {
+        self.store.clone().or_else(|| environment.path(STORE))
+    }
+
     /// The store, if there's one to use.
     pub fn open_any(&self, environment: &Environment) -> anyhow::Result<Option<Store>> {
-        let path = self.store.clone().or_else(|| environment.path(STORE));
+        let path = self.path(environment);
 
         Ok(path.map(|path| Store::open(&path)).transpose()?)
     }
 
-    pub fn open(&self, environment: &Environment) -> anyhow::Result<Store> {
-        let store = self.open_any(environment)?;
+    /// The path of the store to use, whether there's one there or not.
+    pub fn find(&self, environment: &Environment) -> Result<PathBuf, UsageError> {
+        self.path(environment)
+            .ok_or_else(|| UsageError(format!("no store: pass --store or set ${STORE}")))
+    }
 
-        Ok(store.ok_or_else(|| UsageError(format!("no store: pass --store or set ${STORE}")))?)
+    pub fn open(&self, environment: &Environment) -> anyhow::Result<Store> {
+        Ok(Store::open(&self.find(environment)?)?)
     }
 }
 

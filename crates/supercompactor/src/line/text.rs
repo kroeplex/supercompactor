@@ -34,6 +34,20 @@ pub fn one_line(text: &str) -> String {
     words.join(" ")
 }
 
+/// `text`, cut to this many characters. The cut says by how much.
+pub fn cut(text: &str, limit: usize) -> String {
+    let end = text.char_indices().nth(limit);
+
+    end.map_or_else(
+        || text.to_owned(),
+        |(end, _)| {
+            let more = text[end..].chars().count();
+
+            format!("{}… [{more} more]", &text[..end])
+        },
+    )
+}
+
 /// Whether `character` can be in a word, or in an ID besides a hyphen.
 pub fn is_word(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
@@ -158,6 +172,12 @@ mod tests {
             "cargo test \\ --release"
         );
         assert_eq!(one_line(" \n"), "");
+    }
+
+    #[test]
+    fn cut_counts_characters_and_says_how_many_are_missing() {
+        assert_eq!(cut("caf\u{e9}", 4), "caf\u{e9}");
+        assert_eq!(cut("caf\u{e9}s!", 4), "caf\u{e9}\u{2026} [2 more]");
     }
 
     #[test]

@@ -6,6 +6,7 @@ use chrono::Utc;
 use crate::marks::Entry;
 use crate::marks::Hold;
 use crate::marks::Standing;
+use crate::marks::stops;
 use crate::name::Slug;
 use crate::record::Evidence;
 use crate::record::OneLine;
@@ -86,8 +87,72 @@ impl Overview {
         })
     }
 
-    /// The same mark, if its log may have more records of it than could be read.
-    pub(super) fn in_doubt(self) -> Self {
+    /// How a mark has to be taken of which nothing is known, not even whether there is one.
+    pub fn unknown(session: Text) -> Self {
+        Self {
+            session,
+            reason: Slug::REFUSAL,
+            state: State::Contaminated,
+            is_held: true,
+            is_unreadable: true,
+            evidence: Vec::new(),
+            since: DateTime::UNIX_EPOCH,
+            digest: None,
+            holds: vec![Hold::WHOLE],
+            history: Vec::new(),
+        }
+    }
+
+    /// The same mark, of which nothing is recorded yet.
+    pub fn unrecorded(self) -> Self {
+        Self {
+            since: DateTime::UNIX_EPOCH,
+            digest: None,
+            history: Vec::new(),
+            ..self
+        }
+    }
+
+    /// The same mark, which holds its session if `stopped` does. That's the mark as it will be once
+    /// all stops are recorded.
+    pub fn held_by(self, stopped: &Self) -> Self {
+        let is_cleared = self.state == State::Cleared;
+
+        if stopped.is_held {
+            Self {
+                state: if is_cleared {
+                    stopped.state
+                } else {
+                    self.state
+                },
+                is_held: true,
+                holds: stopped.holds.clone(),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// The same mark, on a session that `other` holds too, which is another subject's. It has the
+    /// stops of both then.
+    pub fn joined_with(self, other: &Self) -> Self {
+        let more = stops::missing(&other.evidence, &self.evidence);
+        let evidence = self.evidence.iter().chain(more).cloned().collect();
+
+        let mut holds = [self.holds.as_slice(), &other.holds].concat();
+        holds.sort_by_key(|hold| (hold.start, hold.end));
+
+        Self {
+            evidence,
+            holds,
+            is_unreadable: self.is_unreadable || other.is_unreadable,
+            ..self.held_by(other)
+        }
+    }
+
+    /// The same mark, if there may be more to it than could be read.
+    pub fn in_doubt(self) -> Self {
         Self {
             state: match self.state {
                 State::Cleared => State::Contaminated,

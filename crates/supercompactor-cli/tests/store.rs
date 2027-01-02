@@ -31,7 +31,8 @@ touch "${0%/*}/../ended"
 exit $status
 "#;
 
-/// `name`, to work on the store in `directory` with the git there.
+/// `name`, to work on the store in `directory` with the git there. It gets none of this computer's
+/// own settings.
 fn command(directory: &Path, name: &str, arguments: &[&str]) -> Command {
     let mut path = directory.join("bin").into_os_string();
     path.push(":");
@@ -41,6 +42,7 @@ fn command(directory: &Path, name: &str, arguments: &[&str]) -> Command {
     command
         .args(arguments)
         .current_dir(directory)
+        .env_clear()
         .env("SUPERCOMPACTOR_STORE", directory.join("store"))
         .env("PATH", path)
         .env("HOME", directory)
@@ -866,4 +868,147 @@ fn clear_and_hold_refuse_if_the_mark_is_not_as_it_was_seen() {
     let cleared = run(decide(directory, "clear", &["--seen", &after]));
 
     assert!(cleared.status.success(), "{cleared:?}");
+}
+
+#[test]
+fn status_goes_on_past_what_isnt_a_subjects() {
+    let directory = tempfile::tempdir().unwrap();
+    let states = directory.path().join("states");
+    make_store(directory.path());
+
+    for name in ["alpha", "docs.site", "notes.txt"] {
+        std::fs::create_dir_all(states.join(name)).unwrap();
+    }
+
+    std::fs::write(
+        states.join("docs.site/driver.yaml"),
+        "audience: {team: T}\n",
+    )
+    .unwrap();
+
+    let arguments = ["status", "--json", "--roll-at", "1", "--states", "states"];
+    let output = run(program(directory.path(), &arguments));
+    let printed = String::from_utf8(output.stdout).unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(printed.matches(r#""subject":"#).count(), 1, "{printed}");
+    assert!(printed.contains(r#""subject": "alpha""#), "{printed}");
+    assert!(printed.contains(r#""roll": false"#), "{printed}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "supercompactor: states/docs.site is skipped, as its name can't be a subject's\n"
+    );
+}
+
+/// What `status --json` prints with these options, and its exit status.
+fn print_status(directory: &Path, options: &[&str]) -> (String, Option<i32>) {
+    let arguments = [&["status", "--json", "--states", "states"], options].concat();
+    let output = run(program(directory, &arguments));
+
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        output.status.code(),
+    )
+}
+
+/// Has `alpha` be the subject of `local_1`, whose transcript has these lines.
+fn add_session(directory: &Path, lines: &[&str]) {
+    let records = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+
+    for (path, text) in [
+        (
+            format!("{records}/Claude/claude-code-sessions/a/b/local_1.json"),
+            r#"{"sessionId": "local_1", "cliSessionId": "t1"}"#.to_owned(),
+        ),
+        (
+            ".claude/projects/p/t1.jsonl".to_owned(),
+            lines.iter().map(|line| format!("{line}\n")).collect(),
+        ),
+        ("states/alpha/session".to_owned(), "local_1\n".to_owned()),
+    ] {
+        let path = directory.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+#[test]
+fn status_holds_a_stopped_session_of_a_subject_without_a_log() {
+    let directory = tempfile::tempdir().unwrap();
+    make_store(directory.path());
+
+    // Only the log of another subject says that stopped sessions are held.
+    let switch_on = r#"{"time":"2026-12-01T00:00:00Z","subject":"beta","type":"holding","topic":"holding","title":"On","text":"On.","audience":"team","enforce_from":"2026-12-01T00:00:00Z"}"#;
+    std::fs::create_dir_all(directory.path().join("store/beta")).unwrap();
+    std::fs::write(
+        directory.path().join("store/beta/log.jsonl"),
+        format!("{switch_on}\n"),
+    )
+    .unwrap();
+    git(directory.path(), &["add", "--all"]);
+    git(directory.path(), &["commit", "--message=Log"]);
+
+    let stop = r#"{"type": "assistant", "uuid": "m1", "timestamp": "2026-12-02T12:00:00Z", "message": {"stop_reason": "refusal"}}"#;
+    add_session(directory.path(), &[stop]);
+
+    for options in [&[][..], &["--subject", "alpha"], &["--all"]] {
+        let (printed, status) = print_status(directory.path(), options);
+
+        assert_eq!(status, Some(0));
+        assert_eq!(printed.matches(r#""held": true"#).count(), 1, "{printed}");
+    }
+}
+
+#[test]
+fn status_goes_by_the_marks_of_subjects_it_doesnt_show() {
+    let directory = tempfile::tempdir().unwrap();
+    make_store(directory.path());
+    let switch_on = r#"{"time":"2026-12-01T00:00:00Z","subject":"alpha","type":"holding","topic":"holding","title":"On","text":"On.","audience":"team","enforce_from":"2026-12-01T00:00:00Z"}"#;
+    let evidence = r#""state":"contaminated","evidence":[{"message":"m9","time":"2026-12-01T12:00:00Z","transcript":"t1"}]"#;
+    let mark = mark("refusal").replace(r#""state":"contaminated""#, evidence);
+    commit_log(directory.path(), &format!("{switch_on}\n{mark}\n"));
+    add_session(directory.path(), &[]);
+
+    // `gamma` is about the same session.
+    std::fs::rename(
+        directory.path().join("states/alpha"),
+        directory.path().join("states/gamma"),
+    )
+    .unwrap();
+
+    let (printed, _) = print_status(directory.path(), &["--subject", "gamma"]);
+
+    assert_eq!(printed.matches(r#""held": true"#).count(), 1, "{printed}");
+    assert!(printed.contains("held by a mark of alpha"), "{printed}");
+}
+
+#[test]
+fn status_fails_if_theres_no_telling_which_session_is_current() {
+    let directory = tempfile::tempdir().unwrap();
+    let states = directory.path().join("states");
+    make_store(directory.path());
+
+    for (subject, session) in [("alpha", "local 1"), ("beta", "local_2")] {
+        std::fs::create_dir_all(states.join(subject)).unwrap();
+        std::fs::write(states.join(subject).join("session"), session).unwrap();
+    }
+
+    let count = |options: &[&str]| {
+        let (printed, status) = print_status(directory.path(), options);
+
+        (printed.matches(r#""subject":"#).count(), status)
+    };
+
+    assert_eq!(count(&[]), (2, Some(1)));
+    assert_eq!(count(&["--subject", "beta"]), (1, Some(0)));
+
+    // A directory that isn't there just now isn't left out either.
+    std::fs::remove_dir_all(states.join("alpha")).unwrap();
+    std::os::unix::fs::symlink("nowhere", states.join("alpha")).unwrap();
+
+    assert_eq!(count(&[]), (2, Some(1)));
 }

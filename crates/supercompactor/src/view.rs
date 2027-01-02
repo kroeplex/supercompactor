@@ -48,7 +48,9 @@ fn hidden(
 
     // If the app's records can't be read, that only matters where they could tell something.
     if !over_a_hold.iter().all(is_known) {
-        transcripts = origin::possible(session, origins, marks, sessions)?;
+        let (possible, error) = origin::possible(session, &holds, origins, marks, sessions);
+
+        transcripts = error.map_or(Ok(possible), Err)?;
     }
 
     Ok(over_a_hold

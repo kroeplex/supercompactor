@@ -191,20 +191,28 @@ impl Session {
         }
     }
 
+    /// Its transcripts that are there, oldest first, also if the current one isn't. One can be gone
+    /// while some of its subagents' are still there.
+    pub fn remains(&self, projects: &Listing) -> Result<Vec<Transcript>, Unreadable> {
+        let transcripts: Result<Vec<Transcript>, Unreadable> = self
+            .transcript_ids()
+            .into_iter()
+            .map(|id| projects.find(id))
+            .collect();
+
+        let mut transcripts = transcripts?;
+        transcripts
+            .retain(|transcript| transcript.path.is_some() || !transcript.subagents.is_empty());
+
+        Ok(transcripts)
+    }
+
     /// Its transcripts, oldest first, the one that it's writing last. An earlier one that's gone
     /// is left out, unless transcripts of its subagents are still there.
     pub fn transcripts(&self, projects: &Listing) -> Result<Vec<Transcript>, SessionError> {
-        let current = self.current_transcript(projects)?;
+        self.current_transcript(projects)?;
 
-        let earlier: Result<Vec<Transcript>, Unreadable> =
-            self.prior.iter().map(|id| projects.find(id)).collect();
-
-        let mut transcripts = earlier?;
-        transcripts
-            .retain(|transcript| transcript.path.is_some() || !transcript.subagents.is_empty());
-        transcripts.push(current);
-
-        Ok(transcripts)
+        Ok(self.remains(projects)?)
     }
 }
 

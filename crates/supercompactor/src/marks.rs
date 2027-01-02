@@ -336,7 +336,7 @@ pub struct Hold {
 
 impl Hold {
     /// One over everything that a session ever did.
-    const WHOLE: Self = Self {
+    pub const WHOLE: Self = Self {
         start: DateTime::UNIX_EPOCH,
         end: None,
     };

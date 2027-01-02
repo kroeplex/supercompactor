@@ -8,6 +8,7 @@ mod read;
 mod needs_refs;
 mod snapshot;
 mod contamination;
+mod status;
 mod blank;
 mod claude_code;
 
@@ -54,6 +55,14 @@ enum Command {
     #[command(subcommand)]
     Flag(ContaminationCommand),
 
+    /// Show whether the records of each subject keep up with its session.
+    ///
+    /// A subject is stopped if no program drives it, failing if the last try failed, behind if a
+    /// turn that ended more than --stale ago hasn't been read, unknown if that can't be told, or
+    /// else ok. Below the table is what a person has to know: the marks on sessions, errors, what's
+    /// missing, and what a session left open.
+    Status(status::StatusArguments),
+
     /// Copy stdin to stdout with keys and tokens blanked.
     #[command(long_about = blank::description())]
     Blank,
@@ -89,6 +98,7 @@ fn main() -> ExitCode {
             contamination::run(&command, Names::Current, &environment)
         }
         Command::Flag(command) => contamination::run(&command, Names::Early, &environment),
+        Command::Status(arguments) => status::run(&arguments, &environment),
         Command::Blank => blank::run(),
         Command::ClaudeCode(command) => claude_code::run(&command, &environment),
     };

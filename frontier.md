@@ -13,20 +13,20 @@ and when anything about a stopped session is in doubt, it holds the session.
 
 ## In view
 
-**`status`,** the last command that reads a store. It has to hold a session in every case in
-which another command would, as it's what people look at.
+**`drive`'s loop,** the last command that's left. It follows every subject's session, has a
+model write the records, and adds them to the store. Its parts are there: what it reads next,
+what the model gets, the call, and the state directory.
 
 ## Next
 
-The suite covers every command. What's left is mostly `status`, and `drive`'s loop. From
-here to 1.0:
+The suite covers every command, and the Rust has all of them but `drive`. From here to 1.0:
 
 - **Tests for what only 1.0 promises,** each with the Rust that keeps the promise. They
   go into a file of their own in the suite, which the job that runs it against the
   Python leaves out.
-- **The store,** and beside it **transcripts:** two people, one each. Each ends in
-  an alpha.
-- **`drive`** and its model call, then a beta.
+- **The first alpha,** with every command but `drive`. Its versions are the first to write to
+  a store that the Python reads too, so the Python is released as 0.1.0 before it.
+- **A beta,** once `drive` is in.
 - **A week on a real fleet,** then the switch and 1.0.0.
 
 ## Further out
@@ -67,9 +67,9 @@ here to 1.0:
 - It reads a session's turns, after a message, within a time range or up to a size, as
   they're printed for a model.
 - The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
-  `snapshot`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`, and
-  `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a session that
-  was stopped. The suite also runs against all of them.
+  `snapshot`, `status`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`,
+  and `claude-code`'s `transcript`, `stops`, `turns` and `call`. `turns` holds back a session
+  that was stopped. The suite also runs against all of them.
 - It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
   like a stopped reply's. The suite has no test of such a line yet, as only 1.0 promises that.
 - It tells a command of each new stop, also if the program that recorded it died before that.
