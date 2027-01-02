@@ -80,6 +80,11 @@ impl<'a> Computer<'a> {
         self.store.run(&["claude-code", "turns"], &arguments)
     }
 
+    /// What `readable` says of these sessions.
+    pub fn readable(&self, sessions: &[&str]) -> Finished {
+        self.store.run(&["claude-code", "readable"], sessions)
+    }
+
     /// What `status` says of `subject` as JSON.
     #[track_caller]
     pub fn status(&self, subject: &str) -> serde_json::Value {
@@ -109,8 +114,21 @@ impl<'a> Computer<'a> {
             .any(|flag| flag["session"] == "local_1" && flag["held"] == true)
     }
 
-    /// Checks that `status` has the session held, and that neither it nor `turns` gives out
-    /// anything of it.
+    /// Checks that `readable` doesn't let a program read the session, and says so by its exit
+    /// status.
+    #[track_caller]
+    fn assert_unreadable(&self, case: &str) {
+        let finished = self.readable(&["local_1", "--json"]);
+
+        let answer = finished.json()[0]["readable"].clone();
+
+        finished.assert_code(if answer == false { 3 } else { 1 });
+        assert_ne!(answer, true, "{case}");
+        assert!(!finished.text().contains(SECRET), "{case}");
+    }
+
+    /// Checks that `status` has the session held, that `readable` says so too, and that neither
+    /// they nor `turns` give out anything of it.
     #[track_caller]
     pub fn assert_held(&self, case: &str) {
         let status = self.status("alpha");
@@ -120,6 +138,8 @@ impl<'a> Computer<'a> {
         for printed in [&status.to_string(), &self.table(), self.turns().text()] {
             assert!(!printed.contains(SECRET), "{case}: {printed}");
         }
+
+        self.assert_unreadable(case);
     }
 }
 

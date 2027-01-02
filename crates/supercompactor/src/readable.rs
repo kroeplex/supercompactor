@@ -11,6 +11,7 @@ use crate::log::AllLogs;
 use crate::log::Log;
 use crate::marks::Doubt;
 use crate::marks::Marks;
+use crate::marks::Stopped;
 use crate::marks::Verdict;
 use crate::record::Text;
 use crate::scan;
@@ -48,8 +49,8 @@ pub enum Readable<'a> {
     /// All that came since a person last cleared it, if that was ever needed.
     Free(Permit<'a>),
 
-    /// Nothing, as it's held. The time is that of its first stop, if it's known.
-    Nothing(Option<DateTime<Utc>>),
+    /// Nothing, as it's held, and since when it's stopped, if that's known.
+    Nothing(Option<Stopped>),
 }
 
 /// A log that can't be read could have a mark on any session.
@@ -102,7 +103,12 @@ pub fn readable<'a>(
             } => return Err(Untold(error.to_string())),
             Verdict::Held { .. } => {
                 is_held = true;
-                stopped = stopped.into_iter().chain(marks.first_stop(&name)).min();
+                let of_log = marks.stopped(&name);
+
+                stopped = stopped
+                    .into_iter()
+                    .chain(of_log)
+                    .reduce(Stopped::or_earlier);
             }
             Verdict::Free { from } => cleared = cleared.max(from),
         }
@@ -205,7 +211,7 @@ mod tests {
         Ok(
             match readable(Some(store), &holding, &id, &session.history())? {
                 Readable::Free(permit) => Ok(permit.cleared()),
-                Readable::Nothing(stopped) => Err(stopped),
+                Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
             },
         )
     }
@@ -217,7 +223,7 @@ mod tests {
 
         match readable(None, &holding, &id, &session.history()).unwrap() {
             Readable::Free(permit) => Ok(permit.cleared()),
-            Readable::Nothing(stopped) => Err(stopped),
+            Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
         }
     }
 
@@ -292,6 +298,22 @@ mod tests {
         ] {
             assert_eq!(
                 read(&store, &Ok(None), &stopped_on(&[2])).unwrap(),
+                Err(Some(day(2)))
+            );
+        }
+    }
+
+    #[test]
+    fn readable_gives_the_earliest_stop_of_any_log() {
+        // Each log has the reply of the fourth, and only one still has that of the second.
+        let (cleared, held) = (cleared_on(3), [switch_on(1), mark(2, "contaminated")]);
+
+        for logs in [
+            [Some(&cleared[..]), Some(&held[..])],
+            [Some(&held[..]), Some(&cleared[..])],
+        ] {
+            assert_eq!(
+                read(&store(&logs), &Ok(None), &stopped_on(&[2, 4])).unwrap(),
                 Err(Some(day(2)))
             );
         }
