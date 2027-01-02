@@ -143,7 +143,10 @@ fn name(
     // Without a home directory, there are no records.
     let records = Records::of(environment).ok();
 
-    match id.zip(records).map(|(id, records)| records.identify(&id)) {
+    match id
+        .zip(records)
+        .map(|(id, records)| records.list().identify(&id))
+    {
         Some(Ok(session)) => Ok(scan::name(&session.id)),
         Some(Err(error)) if !matches!(error, SessionError::NoRecord { .. }) => Err(error)?,
         _ if is_name => Ok(given.clone()),

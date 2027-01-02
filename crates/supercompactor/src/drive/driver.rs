@@ -228,6 +228,7 @@ pub fn check(
 ) -> Result<Vec<String>, WakeError> {
     let found = Found::read(states)?;
     let listing = projects.list()?;
+    let sessions = records.list();
 
     let of_all = config::Shared::read(&states.join(state::CONFIG))
         .err()
@@ -247,7 +248,7 @@ pub fn check(
         .flat_map(|state| {
             let config = Config::read(state).err().map(WakeError::from);
             let session = wake::session(state)
-                .and_then(|session| Ok(records.find(&session)?.transcripts(&listing)?))
+                .and_then(|session| Ok(sessions.find(&session)?.transcripts(&listing)?))
                 .err();
 
             // What's wrong for all is said once.

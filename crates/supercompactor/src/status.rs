@@ -28,7 +28,7 @@ use crate::projects::Projects;
 use crate::record::State;
 use crate::scan;
 use crate::secrets::Raw;
-use crate::session::Records;
+use crate::session::RecordListing;
 use crate::status::driving::Current;
 use crate::status::driving::Driving;
 use crate::status::judged::Followed;
@@ -70,7 +70,7 @@ pub struct Sources {
     /// Whose the transcripts are, by those logs.
     pub origins: Origins,
 
-    pub sessions: Records,
+    pub sessions: RecordListing,
     pub projects: Projects,
 
     /// What the projects held a moment ago.
@@ -287,6 +287,7 @@ mod tests {
     use crate::marks::Hold;
     use crate::projects::Projects;
     use crate::record::Text;
+    use crate::session::Records;
     use crate::testing;
     use crate::time;
 
@@ -362,7 +363,7 @@ mod tests {
                 ),
                 origins: logs.as_ref().map(Origins::of).unwrap_or_default(),
                 logs,
-                sessions: Records::Directory(self.path("sessions")),
+                sessions: Records::Directory(self.path("sessions")).list(),
                 listing: self.listing.clone().map_or_else(|| projects.list(), Ok),
                 projects,
                 cache: Cache(None),

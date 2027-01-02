@@ -89,7 +89,7 @@ impl ScanArguments {
     /// Whether nothing on this machine goes by this ID, neither a session nor a transcript,
     /// whatever has become of its file.
     fn is_elsewhere(&self, environment: &Environment, id: &Id) -> anyhow::Result<bool> {
-        let records = self.directories.records(environment)?;
+        let records = self.directories.records(environment)?.list();
         let listing = self.directories.projects(environment)?.list()?;
         let transcript = listing.find(id)?;
 

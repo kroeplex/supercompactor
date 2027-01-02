@@ -13,7 +13,9 @@ use crate::git::GitError;
 use crate::json::Object;
 use crate::name::Subject;
 use crate::record::Kind;
+use crate::record::Mark;
 use crate::record::Record;
+use crate::record::Text;
 use crate::record::UnreadableRecord;
 use crate::time;
 
@@ -56,6 +58,41 @@ impl fmt::Display for LinePlace {
     }
 }
 
+/// Where a line says that its record was read from, which one that isn't valid can say too.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegibleSource {
+    pub transcript: Option<Text>,
+    pub session: Option<Text>,
+
+    /// Whether it doesn't say which transcript in a way that can be read, or which session where it
+    /// has one.
+    is_unclear: bool,
+}
+
+impl LegibleSource {
+    fn read(record: &Object<'_>) -> Option<Self> {
+        let source = record.get("source").filter(|source| !source.is_null())?;
+        let fields = source.object();
+
+        let field = |name| {
+            fields
+                .as_ref()
+                .and_then(|fields| fields.get(name))
+                .filter(|value| !value.is_null())
+        };
+        let text = |name| Text::parse(&field(name)?.text()?);
+
+        let (transcript, session) = (text("transcript"), text("session"));
+        let is_unclear = transcript.is_none() || (session.is_none() && field("session").is_some());
+
+        Some(Self {
+            transcript,
+            session,
+            is_unclear,
+        })
+    }
+}
+
 /// A line of a log that can be read, as far as it says what it's about.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogLine {
@@ -64,6 +101,12 @@ pub struct LogLine {
 
     /// Its record, or what a reader has to make of it without one.
     pub record: Result<Record, UnreadableRecord>,
+
+    /// When it says that its record was written, if that can be read.
+    pub written: Option<DateTime<Utc>>,
+
+    /// Where it says that its record was read from, if it does.
+    pub source: Option<LegibleSource>,
 }
 
 /// What tells these bytes from any others, in hexadecimal.
@@ -75,6 +118,48 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 
 impl LogLine {
+    /// The line here with this text, or `None` if that isn't a JSON object.
+    fn read(place: &LinePlace, text: &[u8]) -> Option<Self> {
+        let object = Object::parse(text)?;
+        let record = Record::read_stored(text);
+
+        (record != Err(UnreadableRecord::Line)).then(|| Self {
+            place: place.clone(),
+            text: text.to_vec(),
+            record,
+            written: object
+                .get("time")
+                .and_then(|time| time::parse(&time.text()?)),
+            source: LegibleSource::read(&object),
+        })
+    }
+
+    /// The mark that its record is, even if it can't be read in full.
+    pub fn mark(&self) -> Option<&Mark> {
+        match &self.record {
+            Ok(Record {
+                kind: Kind::Contaminated(mark),
+                ..
+            }) => Some(mark),
+            Err(UnreadableRecord::Mark { legible, .. }) => Some(&legible.mark),
+            Err(
+                UnreadableRecord::Line
+                | UnreadableRecord::Nameless(_)
+                | UnreadableRecord::Holding(_)
+                | UnreadableRecord::Other(_),
+            )
+            | Ok(_) => None,
+        }
+    }
+
+    /// Whether it says that its record was read from somewhere, but not where or when in a way that
+    /// can be read.
+    pub fn is_unclear(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.is_unclear || self.written.is_none())
+    }
+
     /// What tells its record from any other, whatever branch it's on. A clear lists a record by it.
     pub fn name(&self) -> String {
         digest(&self.text)
@@ -98,15 +183,7 @@ pub(crate) fn lines(
                 line,
             };
 
-            match Record::read_stored(text) {
-                Err(UnreadableRecord::Line) => Err(place),
-
-                record => Ok(LogLine {
-                    place,
-                    text: text.to_vec(),
-                    record,
-                }),
-            }
+            LogLine::read(&place, text).ok_or(place)
         })
 }
 
@@ -174,13 +251,6 @@ impl OfBranch {
     }
 }
 
-/// When a line says that its record was written, if that can be read.
-pub(crate) fn written(line: &LogLine) -> Option<DateTime<Utc>> {
-    Object::parse(&line.text)
-        .and_then(|record| record.get("time")?.text())
-        .and_then(|time| time::parse(&time))
-}
-
 /// The lines of several branches' logs, in the order that they were written in. Each branch
 /// keeps its own order, and of two lines from the same time, the earlier branch's comes first.
 /// A line that's on more than one branch, as when one branch began as a copy of another, is
@@ -194,7 +264,7 @@ fn merge(branches: Vec<Vec<LogLine>>) -> Vec<LogLine> {
         let mut copies: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
 
         for line in lines {
-            latest = written(&line).map_or(latest, |time| time.max(latest));
+            latest = line.written.map_or(latest, |time| time.max(latest));
 
             let copy = copies.entry(line.text.clone()).or_default();
             *copy += 1;
@@ -259,6 +329,14 @@ impl Log {
             .iter()
             .find(|line| matches!(line.record, Err(UnreadableRecord::Holding(_))))
             .map(|line| &line.place)
+    }
+
+    /// Whether a line that can be read has a mark on `session`, whatever its state.
+    pub fn is_marked(&self, session: &Text) -> bool {
+        self.lines
+            .iter()
+            .filter_map(LogLine::mark)
+            .any(|mark| mark.session == *session)
     }
 
     /// Every line of the log, or why some can't be read.

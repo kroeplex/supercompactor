@@ -4,7 +4,10 @@
 //! copies of the app can run at once, each with a profile of its own. None of it is a
 //! documented contract, so this reads only the fields it needs.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -294,7 +297,22 @@ fn session_with(place: &Place, transcript: &Id) -> Result<Option<Id>, SessionErr
         .map(|session| session.id))
 }
 
-impl Records {
+/// What was where the records are when they were listed, which answers for any number of sessions.
+/// What a record says is read only when it's asked for. Make a new one for each look.
+#[derive(Clone, Debug)]
+pub struct RecordListing {
+    records: Records,
+
+    /// The files by name, each time by path. A directory that can't be read could hold any record,
+    /// so that's an error for every session.
+    files: Result<BTreeMap<OsString, Vec<Place>>, Unreadable>,
+}
+
+impl RecordListing {
+    fn files(&self) -> Result<&BTreeMap<OsString, Vec<Place>>, Unreadable> {
+        self.files.as_ref().map_err(Clone::clone)
+    }
+
     /// The session with this ID as each of its records has it, sorted by path.
     pub fn all(&self, session: &Id) -> Result<Vec<Session>, SessionError> {
         let file = format!("{session}.json");
@@ -302,8 +320,9 @@ impl Records {
         // By the names that the directory has, as some systems open a file by its name in other
         // letter case, and then the session's marks wouldn't be found.
         self.files()?
-            .iter()
-            .filter(|place| *place.name() == *file)
+            .get(OsStr::new(&file))
+            .into_iter()
+            .flatten()
             .filter_map(|place| read(place, session).transpose())
             .collect()
     }
@@ -319,15 +338,19 @@ impl Records {
             .max_by_key(|session| session.last_active)
             .ok_or_else(|| SessionError::NoRecord {
                 id: session.clone(),
-                records: self.clone(),
+                records: self.records.clone(),
             })
     }
 
     /// The ID of the one session that has this transcript, by any of its records.
     fn find_by_transcript(&self, transcript: &Id) -> Result<Option<Id>, SessionError> {
-        let sessions: Result<BTreeSet<Id>, SessionError> = self
-            .files()?
-            .iter()
+        let mut files: Vec<&Place> = self.files()?.values().flatten().collect();
+
+        // If several can't be read, the first by path is the one that's named.
+        files.sort_by_key(|place| place.path());
+
+        let sessions: Result<BTreeSet<Id>, SessionError> = files
+            .into_iter()
             .filter_map(|place| session_with(place, transcript).transpose())
             .collect();
         let mut sessions = sessions?;
@@ -367,7 +390,8 @@ impl Records {
 
         Ok(self
             .files()?
-            .iter()
+            .values()
+            .flatten()
             .any(|place| match session_with(place, transcript) {
                 Ok(session) => session.is_some(),
                 Err(_) => is_named(place),
@@ -382,6 +406,28 @@ impl Records {
                 .find_by_transcript(id)?
                 .map_or(Err(missing), |session| self.find(&session)),
             found => found,
+        }
+    }
+}
+
+impl Records {
+    /// Lists what's where records are. Not all of it is one.
+    pub fn list(&self) -> RecordListing {
+        let files = self.files().map(|files| {
+            let mut by_name: BTreeMap<OsString, Vec<Place>> = BTreeMap::new();
+
+            for place in files {
+                let name = place.name().to_os_string();
+
+                by_name.entry(name).or_default().push(place);
+            }
+
+            by_name
+        });
+
+        RecordListing {
+            records: self.clone(),
+            files,
         }
     }
 }
@@ -435,6 +481,7 @@ mod tests {
     /// Which session `records` has for this ID, or why it has none.
     fn identify(records: &Path, text: &str) -> Result<String, SessionError> {
         Records::Directory(records.to_path_buf())
+            .list()
             .identify(&id(text))
             .map(|session| session.id.to_string())
     }
@@ -528,7 +575,14 @@ mod tests {
     fn find_takes_the_record_last_active_or_the_first_by_path() {
         let tree = tempfile::tempdir().unwrap();
         let records = Records::Directory(tree.path().to_path_buf());
-        let current = || records.find(&id("local_1")).unwrap().current.unwrap();
+        let current = || {
+            records
+                .list()
+                .find(&id("local_1"))
+                .unwrap()
+                .current
+                .unwrap()
+        };
         let at_5 = |current| format!(r#""cliSessionId": "{current}", "lastActivityAt": 5"#);
 
         record(tree.path(), "b", r#""cliSessionId": "b2""#);
@@ -564,7 +618,7 @@ mod tests {
             r#""cliSessionId": "c3", "lastActivityAt": 9"#,
         );
 
-        let found = records.find(&id("local_1")).unwrap();
+        let found = records.list().find(&id("local_1")).unwrap();
         assert_eq!(found.current, Some(id("b2")));
     }
 
@@ -576,9 +630,12 @@ mod tests {
         testing::write(&tree.path().join("notes.txt"), "");
 
         let missing = Records::Directory(tree.path().to_path_buf())
+            .list()
             .find(&id("local_2"))
             .unwrap_err();
-        let nowhere = Records::Profiles(tree.path().join("gone")).find(&id("local_1"));
+        let nowhere = Records::Profiles(tree.path().join("gone"))
+            .list()
+            .find(&id("local_1"));
 
         assert_eq!(
             missing.to_string(),
@@ -661,6 +718,7 @@ mod tests {
         );
 
         let found = Records::Directory(tree.path().to_path_buf())
+            .list()
             .identify(&id("a1"))
             .unwrap();
 
@@ -702,6 +760,18 @@ mod tests {
     }
 
     #[test]
+    fn identify_names_the_first_of_several_broken_records_by_path() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "b", r#""cliSessionId": "#);
+        let first = write_beside(tree.path(), "local_9.json", "");
+
+        assert!(matches!(
+            identify(tree.path(), "a1"),
+            Err(SessionError::BrokenRecord { path, .. }) if path == first
+        ));
+    }
+
+    #[test]
     fn find_takes_no_id_in_other_letter_case() {
         let tree = tempfile::tempdir().unwrap();
         testing::write(
@@ -710,11 +780,11 @@ mod tests {
         );
         let records = Records::Directory(tree.path().to_path_buf());
 
-        assert!(records.find(&id("local_1")).is_ok());
+        assert!(records.list().find(&id("local_1")).is_ok());
 
         // Some systems would open the file by this name too.
         assert!(matches!(
-            records.find(&id("LOCAL_1")),
+            records.list().find(&id("LOCAL_1")),
             Err(SessionError::NoRecord { .. })
         ));
     }
@@ -726,6 +796,7 @@ mod tests {
         record(tree.path(), "b", r#""cliSessionId": "b2""#);
 
         let failed = Records::Directory(tree.path().to_path_buf())
+            .list()
             .find(&id("local_1"))
             .unwrap_err();
 
@@ -760,7 +831,7 @@ mod tests {
             if let Some(_locked) = testing::Locked::new(path) {
                 assert!(
                     matches!(
-                        profiles.find(&id("local_1")),
+                        profiles.list().find(&id("local_1")),
                         Err(SessionError::Unreadable(_))
                     ),
                     "{}",
@@ -784,7 +855,7 @@ mod tests {
             kept.parent().unwrap().join("local_2.json"),
         ] {
             std::os::unix::fs::symlink(&unmounted, &link).unwrap();
-            let found = records.find(&id("local_2"));
+            let found = records.list().find(&id("local_2"));
 
             assert!(
                 matches!(found, Err(SessionError::Unreadable(_))),

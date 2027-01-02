@@ -12,6 +12,7 @@ use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
@@ -20,13 +21,22 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// A file or a directory that can't be read, so what it holds isn't known.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("reading {}: {error}", path.display())]
 pub struct Unreadable {
     pub path: PathBuf,
 
     /// What failed.
-    pub error: io::Error,
+    pub error: Arc<io::Error>,
+}
+
+impl Unreadable {
+    pub fn new(path: &Path, error: io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            error: Arc::new(error),
+        }
+    }
 }
 
 /// A file among those of its disk, and its state. This can be saved, and a disk's number
@@ -202,12 +212,7 @@ impl Place {
                 Some(self.path())
             };
 
-            hiding.map_or(Ok(None), |path| {
-                Err(Unreadable {
-                    path: path.to_path_buf(),
-                    error,
-                })
-            })
+            hiding.map_or(Ok(None), |path| Err(Unreadable::new(path, error)))
         })
     }
 
@@ -240,10 +245,7 @@ impl Place {
         self.path
             .metadata()
             .and_then(|metadata| metadata.modified())
-            .map_err(|error| Unreadable {
-                path: self.path.clone(),
-                error,
-            })
+            .map_err(|error| Unreadable::new(&self.path, error))
     }
 }
 

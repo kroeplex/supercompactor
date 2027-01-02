@@ -131,7 +131,7 @@ fn check(arguments: &StatusArguments, environment: &Environment) -> anyhow::Resu
         holding: usage::read_holding(environment, logs.as_ref().unwrap_or(&AllLogs::default())),
         origins: logs.as_ref().map(Origins::of).unwrap_or_default(),
         logs,
-        sessions: Records::of(environment)?,
+        sessions: Records::of(environment)?.list(),
         listing: projects.list(),
         projects,
         cache: Cache::of(environment),

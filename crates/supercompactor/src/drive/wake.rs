@@ -274,7 +274,7 @@ impl Driven<'_> {
     /// The indexes of a session's transcripts, up to date, the oldest first.
     pub fn read_indexes(&self, session: &Id) -> Result<Vec<Index>, WakeError> {
         let options = self.shared.options;
-        let session = options.records.find(session)?;
+        let session = options.records.list().find(session)?;
         let listing = options.projects.list()?;
 
         let indexes: Result<Vec<Index>, Unreadable> = session
@@ -458,7 +458,7 @@ impl Driven<'_> {
     /// session while that was held, or that could have been.
     fn prompt(&self, asked: &Asked<'_>) -> Result<String, WakeError> {
         let (subject, options) = (self.state().subject(), self.shared.options);
-        let held = HeldSessions::of(asked.logs, asked.holding, &options.records)?;
+        let held = HeldSessions::of(asked.logs, asked.holding, &options.records.list())?;
         let view = View::new(subject.clone(), &asked.logs.log(subject), &held)?;
         let doubt = view.doubt.as_ref().map(ToString::to_string);
 

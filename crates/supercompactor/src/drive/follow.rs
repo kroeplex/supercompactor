@@ -132,7 +132,7 @@ impl Driven<'_> {
     fn look_up(&self, seen: Seen) -> Result<Option<Followed>, WakeError> {
         let options = self.shared.options;
         let id = self.session()?;
-        let session = options.records.find(&id)?;
+        let session = options.records.list().find(&id)?;
         let record_look = look(&session.record);
         let listing = options.projects.list()?;
         let transcripts = session.transcripts(&listing)?;
@@ -186,7 +186,7 @@ impl Driven<'_> {
         Ok(if is_other || !is_due {
             is_other
         } else {
-            let session = self.shared.options.records.find(&followed.session)?;
+            let session = self.shared.options.records.list().find(&followed.session)?;
             let listing = self.shared.options.projects.list()?;
             let transcripts = session.transcripts(&listing)?;
             let current = transcripts.last();

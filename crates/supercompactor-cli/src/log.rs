@@ -64,7 +64,7 @@ pub fn run(arguments: &LogArguments, environment: &Environment) -> anyhow::Resul
     let subjects = arguments.subjects.of(&store)?;
     let logs = store.all_logs()?;
     let holding = usage::read_holding(environment, &logs);
-    let held = HeldSessions::of(&logs, &holding, &Records::of(environment)?)?;
+    let held = HeldSessions::of(&logs, &holding, &Records::of(environment)?.list())?;
     let mut output = String::new();
 
     for subject in &subjects {

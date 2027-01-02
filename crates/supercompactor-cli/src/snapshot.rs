@@ -64,7 +64,7 @@ fn read_views(
 ) -> anyhow::Result<Vec<View>> {
     let logs = store.all_logs()?;
     let holding = usage::read_holding(environment, &logs);
-    let held = HeldSessions::of(&logs, &holding, &Records::of(environment)?)?;
+    let held = HeldSessions::of(&logs, &holding, &Records::of(environment)?.list())?;
 
     subjects
         .into_iter()

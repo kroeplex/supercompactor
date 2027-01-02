@@ -81,7 +81,7 @@ impl Untold {
 fn concerns(log: &Log, session: &Text) -> bool {
     let (_, unreadable) = log.legible();
 
-    unreadable.is_some() || Marks::new(log, &Holding::NEVER).is_marked(session)
+    unreadable.is_some() || log.is_marked(session)
 }
 
 /// What may be read of a session, by the logs of a store, if there's one. It goes by each log with a

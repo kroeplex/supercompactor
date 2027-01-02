@@ -48,7 +48,7 @@ fn read_marks(
 
     let holding = usage::read_holding(environment, &logs);
     let origins = Origins::of(&logs);
-    let sessions = Records::of(environment)?;
+    let sessions = Records::of(environment)?.list();
     let mut marks = Vec::new();
 
     for subject in subjects {
