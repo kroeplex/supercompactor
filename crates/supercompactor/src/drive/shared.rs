@@ -97,6 +97,9 @@ pub struct Shared<'a> {
 
     /// Why there's no telling since when the sessions of subjects are held.
     pub in_doubt: Said,
+
+    /// Why the prompts of subjects lack records that may not be from a held session.
+    pub lacking: Said,
 }
 
 impl<'a> Shared<'a> {
@@ -107,6 +110,7 @@ impl<'a> Shared<'a> {
             shutdown,
             left_out: Said::default(),
             in_doubt: Said::default(),
+            lacking: Said::default(),
         }
     }
 
@@ -131,6 +135,16 @@ impl<'a> Shared<'a> {
             && let Some(doubt) = doubt
         {
             log::warn!("{subject}: {doubt}");
+        }
+    }
+
+    /// Takes in why a subject's prompt lacks records that may not be from a held session, if it
+    /// does. It says so once for as long as that lasts.
+    pub fn note_lack(&self, subject: &Subject, doubt: Option<&str>) {
+        if self.lacking.take_in(subject.as_str(), doubt)
+            && let Some(doubt) = doubt
+        {
+            log::warn!("{subject}: the model isn't told of what could be from a hold: {doubt}");
         }
     }
 }

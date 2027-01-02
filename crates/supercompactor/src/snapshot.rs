@@ -361,6 +361,7 @@ mod tests {
             subject: Subject::parse("alpha").unwrap(),
             records,
             skipped: 0,
+            doubt: None,
         }
     }
 

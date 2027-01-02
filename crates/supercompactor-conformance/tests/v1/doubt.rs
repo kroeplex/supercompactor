@@ -451,6 +451,14 @@ fn every_session_is_held_over_a_log_that_cant_be_read() {
 
                     readable.assert_code(1);
                     assert!(readable.json()[0]["readable"].is_null(), "{case}");
+
+                    // What was recorded of a session can be in any subject's log, too.
+                    for command in ["snapshot", "log"] {
+                        let finished = computer.store.run(&[command], &["--subject", subject]);
+
+                        finished.assert_code(1);
+                        assert_eq!(finished.text(), "", "{case}");
+                    }
                 }
 
                 for command in [

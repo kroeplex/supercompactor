@@ -10,8 +10,9 @@ use supercompactor::json::Value;
 use supercompactor::log::LogLine;
 use supercompactor::name::Subject;
 use supercompactor::session::Records;
-use supercompactor::view;
+use supercompactor::view::HeldSessions;
 use supercompactor::view::Showing;
+use supercompactor::view::Showings;
 
 use crate::output;
 use crate::usage;
@@ -63,12 +64,17 @@ pub fn run(arguments: &LogArguments, environment: &Environment) -> anyhow::Resul
     let subjects = arguments.subjects.of(&store)?;
     let logs = store.all_logs()?;
     let holding = usage::read_holding(environment, &logs);
-    let sessions = Records::of(environment)?;
+    let held = HeldSessions::of(&logs, &holding, &Records::of(environment)?)?;
     let mut output = String::new();
 
     for subject in &subjects {
         if let Some(log) = logs.get(subject) {
-            for (line, showing) in view::lines(subject, log, &holding, &sessions)? {
+            let Showings { lines, doubt } = Showings::new(subject, log, &held)?;
+
+            // Whoever goes by it would take what's hidden in case for what was held.
+            doubt.map_or(Ok(()), Err)?;
+
+            for (line, showing) in lines {
                 output += &output::render_json(to_json(subject, line, &showing).as_str());
             }
         }

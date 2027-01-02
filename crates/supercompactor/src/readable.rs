@@ -70,6 +70,13 @@ pub enum Readable<'a> {
 #[error("there's no telling whether the session is held: {0}")]
 pub struct Untold(String);
 
+impl Untold {
+    /// What can't be read, and why.
+    pub fn reason(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Whether `log` has a mark on `session`, or could have one that can't be read.
 fn concerns(log: &Log, session: &Text) -> bool {
     let (_, unreadable) = log.legible();

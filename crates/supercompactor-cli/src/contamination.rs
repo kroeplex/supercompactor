@@ -16,9 +16,13 @@ pub enum ContaminationCommand {
     /// List the mark of every session in the store that has one.
     ///
     /// It says whether the mark holds its session, when it did, what was decided on it, and which
-    /// transcripts are the session's, or could be. A record that was read from one of those, and
-    /// written during a hold, stays out of view. Marks hold from the earliest time that this
+    /// transcripts are the session's, or could be. Marks hold from the earliest time that this
     /// machine's setting or any subject's log says.
+    ///
+    /// A record that was read from one of those transcripts, and written from a hold's start until
+    /// before its end, stays out of view, whichever subject it's of. So does one from any hold
+    /// whose source doesn't clearly name a transcript. So a program that reads any records needs
+    /// the marks of all subjects.
     List(list::ListArguments),
 
     /// Record a session's mark, for one that drive doesn't summarize.

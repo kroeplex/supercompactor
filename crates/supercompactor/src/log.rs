@@ -175,7 +175,7 @@ impl OfBranch {
 }
 
 /// When a line says that its record was written, if that can be read.
-fn written(line: &LogLine) -> Option<DateTime<Utc>> {
+pub(crate) fn written(line: &LogLine) -> Option<DateTime<Utc>> {
     Object::parse(&line.text)
         .and_then(|record| record.get("time")?.text())
         .and_then(|time| time::parse(&time))
