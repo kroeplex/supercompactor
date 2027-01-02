@@ -1,15 +1,18 @@
 //! What may be shown of a subject's log. Nothing may be that was read from a session while it
-//! was held, and that doesn't change once it's cleared.
+//! was held, by whichever subject's mark, and that doesn't change once it's cleared.
 //!
 //! What can't be read counts as what hides more.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::holding::Holding;
+use crate::log::AllLogs;
 use crate::log::Log;
 use crate::log::LogLine;
 use crate::log::UnreadableLog;
+use crate::marks::Hold;
 use crate::marks::Marks;
 use crate::name::Slug;
 use crate::name::Subject;
@@ -29,28 +32,86 @@ use crate::time::Moment;
 const UNREADABLE: &str = "This mark can't be read. It may be from a newer version of \
                           supercompactor. It stands until a person clears it.";
 
+/// What's known of a session that was held.
+#[derive(Debug)]
+struct Held {
+    /// Each time over which it was. They can overlap.
+    holds: Vec<Hold>,
+
+    /// The transcripts that its marks name.
+    named: BTreeSet<Text>,
+
+    /// The transcripts that the app's records of it on this computer have.
+    recorded: Result<Vec<Text>, Arc<SessionError>>,
+}
+
+/// The sessions that were held, by any subject's marks.
+#[derive(Debug)]
+pub struct HeldSessions(BTreeMap<Text, Held>);
+
+impl HeldSessions {
+    /// Those that the marks in a store's `logs` held, on a machine with these `sessions`.
+    pub fn of(
+        logs: &AllLogs,
+        holding: &Holding,
+        sessions: &Records,
+    ) -> Result<Self, Arc<UnreadableLog>> {
+        let mut held: BTreeMap<Text, (Vec<Hold>, BTreeSet<Text>)> = BTreeMap::new();
+
+        for log in logs.iter() {
+            // What's missing could be a mark.
+            log.whole()?;
+
+            let marks = Marks::new(log, holding);
+
+            for session in marks.sessions() {
+                let (holds, named) = held.entry(session.clone()).or_default();
+
+                holds.extend(marks.holds(session));
+                named.extend(marks.transcripts(session).cloned());
+            }
+        }
+
+        Ok(Self(
+            held.into_iter()
+                .filter(|(_, (holds, _))| !holds.is_empty())
+                .map(|(session, (holds, named))| {
+                    let recorded = origin::recorded(sessions, &session).map_err(Arc::new);
+
+                    (
+                        session,
+                        Held {
+                            holds,
+                            named,
+                            recorded,
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+}
+
 /// Which of `origins`' lines were read from `session` while it was held. That goes by the
 /// transcript, as two sessions can have one in common.
 fn hidden(
     session: &Text,
+    held: &Held,
     origins: &[Origin],
-    marks: &Marks<'_>,
-    sessions: &Records,
-) -> Result<Vec<usize>, SessionError> {
-    let holds = marks.holds(session);
+) -> Result<Vec<usize>, Arc<SessionError>> {
     let over_a_hold: Vec<&Origin> = origins
         .iter()
-        .filter(|origin| origin.is_during(&holds))
+        .filter(|origin| origin.is_during(&held.holds))
         .collect();
 
-    let mut transcripts = origin::named(session, origins, marks);
+    let mut transcripts = origin::named(session, origins, held.named.iter());
     let is_known = |origin: &&Origin| transcripts.contains(&origin.transcript);
 
     // If the app's records can't be read, that only matters where they could tell something.
     if !over_a_hold.iter().all(is_known) {
-        let (possible, error) = origin::possible(session, &holds, origins, marks, sessions);
+        let recorded = held.recorded.as_ref().map_err(Arc::clone)?;
 
-        transcripts = error.map_or(Ok(possible), Err)?;
+        transcripts = origin::possible(session, &held.holds, origins, held.named.iter(), recorded);
     }
 
     Ok(over_a_hold
@@ -102,7 +163,7 @@ pub enum UnreadableView {
 
     /// The app's record of a held session could name a transcript that something was read from.
     #[error(transparent)]
-    Session(#[from] SessionError),
+    Session(#[from] Arc<SessionError>),
 }
 
 /// What may be shown of a line's record.
@@ -121,22 +182,18 @@ pub enum Showing {
     Untold,
 }
 
-/// Each line of `subject`'s `log`, and what may be shown of it on a machine with these sessions.
+/// Each line of `subject`'s `log`, and what may be shown of it if these sessions were held.
 pub fn lines<'a>(
     subject: &Subject,
     log: &'a Log,
-    holding: &Holding,
-    sessions: &Records,
+    held: &HeldSessions,
 ) -> Result<Vec<(&'a LogLine, Showing)>, UnreadableView> {
     let lines = log.whole()?;
-    let marks = Marks::new(log, holding);
     let origins = Origin::of(lines);
     let mut hidden = BTreeSet::new();
-    let mut is_any_held = false;
 
-    for session in marks.sessions() {
-        hidden.extend(self::hidden(session, &origins, &marks, sessions)?);
-        is_any_held |= !marks.holds(session).is_empty();
+    for (session, held) in &held.0 {
+        hidden.extend(self::hidden(session, held, &origins)?);
     }
 
     let mut latest = Moment::EPOCH;
@@ -150,7 +207,7 @@ pub fn lines<'a>(
             Showing::Stored
         } else if hidden.contains(&index) {
             Showing::Hidden
-        } else if is_any_held && origin::is_unclear(line) {
+        } else if !held.0.is_empty() && origin::is_unclear(line) {
             Showing::Untold
         } else {
             Showing::Stored
@@ -218,16 +275,13 @@ impl View {
             }));
     }
 
-    /// What may be shown of `subject`'s `log`, on a machine with these sessions.
-    pub fn new(
-        subject: Subject,
-        log: &Log,
-        holding: &Holding,
-        sessions: &Records,
-    ) -> Result<Self, UnreadableView> {
-        let marks = Marks::new(log, holding);
+    /// What may be shown of `subject`'s `log` if these sessions were held.
+    pub fn new(subject: Subject, log: &Log, held: &HeldSessions) -> Result<Self, UnreadableView> {
+        let lines = lines(&subject, log, held)?;
+
+        // Whether a mark was cleared is the same since whenever sessions are held.
+        let marks = Marks::new(log, &Holding::NEVER);
         let cleared = marks.cleared();
-        let lines = lines(&subject, log, holding, sessions)?;
 
         let mut view = Self {
             subject,
@@ -296,26 +350,40 @@ mod tests {
         )
     }
 
-    /// The log that has these lines.
-    fn log(lines: &[String]) -> Log {
-        Log::new(vec![OfBranch {
-            name: "the log".into(),
-            contents: Ok(lines.join("\n").into_bytes()),
-        }])
+    fn alpha() -> Subject {
+        Subject::parse("alpha").unwrap()
     }
 
-    /// What may be shown of these lines on a machine with these sessions, with holding switched on
-    /// before all of them.
-    fn view(lines: &[String], sessions: &tempfile::TempDir) -> Result<View, UnreadableView> {
+    /// The logs of a store in which `alpha`'s has the first of these lines, and `beta`'s the
+    /// others.
+    fn logs(of_alpha: &[String], of_beta: &[String]) -> AllLogs {
+        let log = |lines: &[String]| {
+            Log::new(vec![OfBranch {
+                name: "the log".into(),
+                contents: Ok(lines.join("\n").into_bytes()),
+            }])
+        };
+        let beta = Subject::parse("beta").unwrap();
+
+        AllLogs::new(BTreeMap::from([
+            (alpha(), log(of_alpha)),
+            (beta, log(of_beta)),
+        ]))
+    }
+
+    /// What may be shown of `alpha`'s log on a machine with these sessions, with holding switched
+    /// on before all of its lines.
+    fn view_among(logs: &AllLogs, sessions: &tempfile::TempDir) -> Result<View, UnreadableView> {
         let holding = testing::holding(Some(DateTime::UNIX_EPOCH));
         let sessions = Records::Directory(sessions.path().to_path_buf());
+        let held = HeldSessions::of(logs, &holding, &sessions)?;
 
-        View::new(
-            Subject::parse("alpha").unwrap(),
-            &log(lines),
-            &holding,
-            &sessions,
-        )
+        View::new(alpha(), &logs.log(&alpha()), &held)
+    }
+
+    /// The same if its log has these lines, and no other has any.
+    fn view(lines: &[String], sessions: &tempfile::TempDir) -> Result<View, UnreadableView> {
+        view_among(&logs(lines, &[]), sessions)
     }
 
     /// The topics of the records that may be shown of these lines on a machine without sessions.
@@ -364,10 +432,87 @@ mod tests {
         );
 
         let sessions = Records::Directory("nowhere".into());
-        let subject = Subject::parse("alpha").unwrap();
-        let never_held = View::new(subject, &log(&lines), &Holding::NEVER, &sessions).unwrap();
+        let logs = logs(&lines, &[]);
+        let held = HeldSessions::of(&logs, &Holding::NEVER, &sessions).unwrap();
+        let view = View::new(alpha(), &logs.log(&alpha()), &held).unwrap();
 
-        assert!(topics(&never_held).contains(&"during".to_owned()));
+        assert!(topics(&view).contains(&"during".to_owned()));
+    }
+
+    /// As when a session was another subject's before, or is followed by two.
+    #[test]
+    fn new_hides_what_was_read_while_another_subjects_mark_held_the_session() {
+        let of = |time, topic| summary(time, topic, "t-9", Some("local_1"));
+
+        let of_alpha = [
+            of("10:59", "before"),
+            of("13:00", "during"),
+            summary("13:00", "of_a_transcript_that_it_names", "t-1", None),
+            summary("13:00", "elsewhere", "t-2", Some("local_2")),
+            of("15:00", "after"),
+        ];
+        let of_beta = [
+            mark("12:01", "local_1", "contaminated", &["12:00"]),
+            mark("14:00", "local_1", "cleared", &["12:00"]),
+        ];
+
+        let sessions = tempfile::tempdir().unwrap();
+        let view = view_among(&logs(&of_alpha, &of_beta), &sessions).unwrap();
+
+        assert_eq!(topics(&view), ["before", "elsewhere", "after"]);
+    }
+
+    #[test]
+    fn new_hides_what_was_read_until_every_subjects_mark_was_cleared() {
+        let marked = || mark("12:01", "local_1", "contaminated", &["12:00"]);
+        let cleared_at = |time| mark(time, "local_1", "cleared", &["12:00"]);
+        let of = |time, topic| summary(time, topic, "t-1", Some("local_1"));
+
+        for (own, other) in [("14:00", "15:00"), ("15:00", "14:00")] {
+            let of_alpha = [
+                marked(),
+                cleared_at(own),
+                of("14:30", "between_the_clears"),
+                of("15:30", "after"),
+            ];
+            let of_beta = [marked(), cleared_at(other)];
+
+            let sessions = tempfile::tempdir().unwrap();
+            let view = view_among(&logs(&of_alpha, &of_beta), &sessions).unwrap();
+
+            assert_eq!(
+                topics(&view),
+                ["contaminated_refusal_local_1", "after"],
+                "{own}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_hides_what_was_read_from_a_transcript_that_any_subjects_mark_names() {
+        let marked = mark("12:01", "local_1", "contaminated", &["12:00"]);
+        let of_alpha = [
+            marked.clone(),
+            summary("12:30", "of_its_own", "t-1", None),
+            summary("12:30", "of_the_other", "t-2", None),
+            summary("12:30", "of_neither", "t-3", None),
+        ];
+        let of_beta = [marked.replace("t-1", "t-2")];
+
+        // As the app knows the session, one that nothing names isn't of it.
+        let sessions = tempfile::tempdir().unwrap();
+        write_session(
+            &sessions,
+            "one",
+            r#"{"sessionId":"local_1","cliSessionId":"t-4"}"#,
+        );
+
+        let view = view_among(&logs(&of_alpha, &of_beta), &sessions).unwrap();
+
+        assert_eq!(
+            topics(&view),
+            ["contaminated_refusal_local_1", "of_neither"]
+        );
     }
 
     #[test]
@@ -506,11 +651,11 @@ mod tests {
         let known = summary("12:30", "known", "t-1", None);
         let of_another = |time| summary(time, "of_another", "t-2", None);
 
-        let is_error = |lines: &[String]| {
-            matches!(
-                view(lines, &sessions),
-                Err(UnreadableView::Session(SessionError::BrokenRecord { .. }))
-            )
+        let is_error = |lines: &[String]| match view(lines, &sessions) {
+            Err(UnreadableView::Session(error)) => {
+                matches!(*error, SessionError::BrokenRecord { .. })
+            }
+            _ => false,
         };
 
         assert!(is_error(&[marked.clone(), of_another("12:30")]));
@@ -536,6 +681,19 @@ mod tests {
         assert_eq!(
             failed.to_string(),
             "line 2 of the log on main isn't a JSON object"
+        );
+    }
+
+    /// What's missing could be a mark on a session that this subject's records were read from.
+    #[test]
+    fn of_fails_on_any_log_that_may_have_more() {
+        let logs = logs(&[], &["{".to_owned()]);
+        let sessions = Records::Directory("nowhere".into());
+        let failed = HeldSessions::of(&logs, &Holding::NEVER, &sessions).unwrap_err();
+
+        assert_eq!(
+            failed.to_string(),
+            "line 1 of the log on main isn't a JSON object"
         );
     }
 
@@ -664,11 +822,12 @@ mod tests {
         switched_on: Option<DateTime<Utc>>,
         lines: &[String],
     ) -> Showing {
-        let log = log(lines);
+        let logs = logs(lines, &[]);
         let holding = testing::holding(switched_on);
         let sessions = Records::Directory(sessions.to_path_buf());
-        let subject = Subject::parse("alpha").unwrap();
-        let mut lines = self::lines(&subject, &log, &holding, &sessions).unwrap();
+        let held = HeldSessions::of(&logs, &holding, &sessions).unwrap();
+        let log = logs.log(&alpha());
+        let mut lines = self::lines(&alpha(), &log, &held).unwrap();
 
         lines.pop().unwrap().1
     }

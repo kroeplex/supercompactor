@@ -10,7 +10,6 @@ use crate::id::Id;
 use crate::json::Object;
 use crate::log::LogLine;
 use crate::marks::Hold;
-use crate::marks::Marks;
 use crate::record::Text;
 use crate::session::Records;
 use crate::session::SessionError;
@@ -84,21 +83,21 @@ pub fn is_unclear(line: &LogLine) -> bool {
 
 /// The IDs of a session's transcripts, as its marks and the records that were read from it name
 /// them.
-pub fn named(session: &Text, origins: &[Origin], marks: &Marks<'_>) -> BTreeSet<Text> {
+pub fn named<'a>(
+    session: &Text,
+    origins: &'a [Origin],
+    of_marks: impl Iterator<Item = &'a Text>,
+) -> BTreeSet<Text> {
     let of_records = origins
         .iter()
         .filter(|origin| origin.session.as_ref() == Some(session))
         .map(|origin| &origin.transcript);
 
-    marks
-        .transcripts(session)
-        .chain(of_records)
-        .cloned()
-        .collect()
+    of_marks.chain(of_records).cloned().collect()
 }
 
 /// The IDs of a session's transcripts, as the app's records of it on this computer have them.
-fn recorded(sessions: &Records, session: &Text) -> Result<Vec<Text>, SessionError> {
+pub fn recorded(sessions: &Records, session: &Text) -> Result<Vec<Text>, SessionError> {
     // The app never made one with a name that isn't an ID.
     let records = match Id::parse(session.as_str()) {
         Ok(id) => sessions.all(&id)?,
@@ -130,29 +129,23 @@ fn unclaimed(origins: &[Origin], holds: &[Hold]) -> BTreeSet<Text> {
         .collect()
 }
 
-/// The IDs of the transcripts that are a session's, or could be. If the app has no record of it,
-/// as on a computer that it never ran on, that goes for any that something was read from during
-/// one of its `holds`, unless a line says whose it is. If the app's records can't be read, there can
-/// be more, and the error comes with them.
-pub fn possible(
+/// The IDs of the transcripts that are a session's, or could be, by those that its marks name and
+/// those that the app's records of it have. If there are none of the latter, as on a computer that
+/// it never ran on, that goes for any that something was read from during one of its `holds`,
+/// unless a line says whose it is.
+pub fn possible<'a>(
     session: &Text,
     holds: &[Hold],
-    origins: &[Origin],
-    marks: &Marks<'_>,
-    sessions: &Records,
-) -> (BTreeSet<Text>, Option<SessionError>) {
-    let (recorded, error) = match recorded(sessions, session) {
-        Ok(recorded) => (recorded, None),
-        Err(error) => (Vec::new(), Some(error)),
-    };
-
-    let mut transcripts = named(session, origins, marks);
+    origins: &'a [Origin],
+    of_marks: impl Iterator<Item = &'a Text>,
+    recorded: &[Text],
+) -> BTreeSet<Text> {
+    let mut transcripts = named(session, origins, of_marks);
 
     if recorded.is_empty() {
         transcripts.extend(unclaimed(origins, holds));
     }
 
-    transcripts.extend(recorded);
-
-    (transcripts, error)
+    transcripts.extend(recorded.iter().cloned());
+    transcripts
 }

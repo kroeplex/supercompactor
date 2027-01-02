@@ -1,9 +1,12 @@
 //! Holding counts for the whole store, and so does a mark, whichever subject's log has it.
 
+use supercompactor_conformance::drive;
+use supercompactor_conformance::drive::Driven;
 use supercompactor_conformance::harness::Harness;
 use supercompactor_conformance::marks;
 use supercompactor_conformance::record;
 use supercompactor_conformance::session;
+use supercompactor_conformance::store::Store;
 
 use crate::computer;
 use crate::computer::Computer;
@@ -12,6 +15,21 @@ use crate::computer::SECRET;
 /// This record as one of `beta`'s.
 fn of_beta(record: serde_json::Value) -> serde_json::Value {
     record::with(record, &serde_json::json!({"subject": "beta"}))
+}
+
+/// Adds to `alpha`'s log what was recorded of `local_1` before, during and after a hold by a mark
+/// of `beta`.
+fn hold_for_beta(store: &Store<'_>) {
+    let cleared = serde_json::json!({"state": "cleared", "time": session::at("14:00")});
+    let mark = marks::mark("12:00", &serde_json::json!({}));
+
+    store.append(&[
+        marks::summary("before_it", "10:00"),
+        marks::summary("during_it", "13:00"),
+        marks::summary("after_it", "15:00"),
+        of_beta(mark.clone()),
+        of_beta(record::with(mark, &cleared)),
+    ]);
 }
 
 /// A computer without the setting goes by any log in the store that says since when. The subject's
@@ -139,5 +157,61 @@ fn session_is_held_over_a_stop_that_was_cleared_for_another_subject_alone() {
         assert!(computer.is_held());
         assert!(computer.store.has_change("local_1"));
         computer.assert_held("after a scan");
+    });
+}
+
+/// The record could be on what the model was stopped for, whoever noticed that.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn record_stays_hidden_that_was_made_while_another_subjects_mark_held_its_session() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        hold_for_beta(&store);
+
+        let topics = ["before_it", "during_it", "after_it"];
+
+        assert_eq!(topics.map(|topic| store.shows(topic)), [true, false, true]);
+
+        let hidden: Vec<bool> = store
+            .succeed(&["log"], &["--subject", "alpha"])
+            .json_lines()
+            .iter()
+            .map(|line| line["hidden"] == true)
+            .collect();
+
+        assert_eq!(hidden, [false, true, false]);
+    });
+}
+
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn drive_sends_no_record_that_was_made_while_another_subjects_mark_held_its_session() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        // Its turn came after the clear, so it may be read.
+        let entries = [
+            session::prompt("p1", "14:30", "Ask"),
+            session::reply("m1", "14:31", "Answer"),
+        ];
+        let driven = Driven::new(harness, &entries, None);
+        hold_for_beta(&driven.store);
+
+        let drive = driven.start(&[]);
+        driven.wait_for("cursor", Some("m1"));
+        drive::stop(drive);
+
+        let prompts = driven.prompts();
+
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("Answer"), "{}", prompts[0]);
+        assert_eq!(
+            ["before_it", "during_it", "after_it"].map(|topic| prompts[0].contains(topic)),
+            [true, false, true],
+            "{}",
+            prompts[0]
+        );
     });
 }

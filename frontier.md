@@ -59,7 +59,7 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
 - It judges which sessions a subject's marks hold, and over which times. Since when sessions
   are held counts for the whole store, by every subject's log and this machine's setting.
 - It shows how a subject stands, as Markdown or JSON, and leaves out what was read from a
-  session while it was held.
+  session while it was held by any subject's mark.
 - It indexes a transcript, with its subagents', and keeps that in a cache, so that only
   what was added is read.
 - From the indexes of a session's transcripts, it tells when its turns ended, what the
@@ -70,8 +70,7 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
 - The `supercompactor-cli` crate has the commands `init`, `append`, `read`, `needs-refs`,
   `log`, `snapshot`, `status`, `blank`, and `contamination`'s `list`, `scan`, `clear` and `hold`,
   and `claude-code`'s `transcript`, `stops`, `turns`, `call` and `drive`. `turns` holds back a
-  session that was stopped. The suite also runs against all of them but `log`, which the Python
-  doesn't have.
+  session that was stopped. The suite also runs against all of them.
 - It makes the records of a mark and of a switch-on, and a line that can't be read has a mark
   like a stopped reply's.
 - It tells a command of each new stop, also if the program that recorded it died before that.

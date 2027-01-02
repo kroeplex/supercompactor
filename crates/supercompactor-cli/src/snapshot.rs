@@ -14,6 +14,7 @@ use supercompactor::session::Records;
 use supercompactor::snapshot::Snapshot;
 use supercompactor::snapshot::TopicState;
 use supercompactor::store::Store;
+use supercompactor::view::HeldSessions;
 use supercompactor::view::View;
 
 use crate::output;
@@ -50,12 +51,12 @@ fn read_views(
 ) -> anyhow::Result<Vec<View>> {
     let logs = store.all_logs()?;
     let holding = usage::read_holding(environment, &logs);
-    let sessions = Records::of(environment)?;
+    let held = HeldSessions::of(&logs, &holding, &Records::of(environment)?)?;
 
     subjects
         .into_iter()
         .filter_map(|subject| Some((logs.get(&subject)?, subject)))
-        .map(|(log, subject)| Ok(View::new(subject, log, &holding, &sessions)?))
+        .map(|(log, subject)| Ok(View::new(subject, log, &held)?))
         .collect()
 }
 

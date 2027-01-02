@@ -202,9 +202,19 @@ pub fn list_each(
         .filter(|overview| session.is_none_or(|session| overview.session == *session))
         .map(|overview| {
             let holds = marks.holds(&overview.session);
-            let (mut transcripts, error) =
-                origin::possible(&overview.session, &holds, &origins, marks, sessions);
 
+            let (recorded, error) = match origin::recorded(sessions, &overview.session) {
+                Ok(recorded) => (recorded, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+
+            let mut transcripts = origin::possible(
+                &overview.session,
+                &holds,
+                &origins,
+                marks.transcripts(&overview.session),
+                &recorded,
+            );
             transcripts.retain(|id| !id.is_unknown());
 
             (

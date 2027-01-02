@@ -36,7 +36,7 @@ use crate::index::message::MessageId;
 use crate::json::Builder;
 use crate::json::Json;
 use crate::json::Value;
-use crate::log::Log;
+use crate::log::AllLogs;
 use crate::log::UnreadableLog;
 use crate::name::Slug;
 use crate::readable;
@@ -55,6 +55,7 @@ use crate::store::Appended;
 use crate::store::StoreError;
 use crate::time::Moment;
 use crate::turns::message;
+use crate::view::HeldSessions;
 use crate::view::UnreadableView;
 use crate::view::View;
 
@@ -96,7 +97,7 @@ pub enum WakeError {
     #[error(transparent)]
     Store(#[from] StoreError),
 
-    /// What's missing of the subject's log could be a mark.
+    /// What's missing of a subject's log could be a mark.
     #[error(transparent)]
     Log(#[from] Arc<UnreadableLog>),
 
@@ -154,7 +155,7 @@ enum Step {
 struct Asked<'a> {
     config: &'a Config,
     session: &'a Id,
-    log: &'a Log,
+    logs: &'a AllLogs,
     holding: &'a Holding,
     window: &'a Window,
 }
@@ -452,7 +453,8 @@ impl Driven<'_> {
     /// session was held.
     fn prompt(&self, asked: &Asked<'_>) -> Result<String, WakeError> {
         let (subject, options) = (self.state().subject(), self.shared.options);
-        let view = View::new(subject.clone(), asked.log, asked.holding, &options.records)?;
+        let held = HeldSessions::of(asked.logs, asked.holding, &options.records)?;
+        let view = View::new(subject.clone(), &asked.logs.log(subject), &held)?;
 
         let topics = Snapshot::new(&view, None).map_or_else(Vec::new, |snapshot| snapshot.topics);
 
@@ -731,9 +733,7 @@ impl Driven<'_> {
         // Read after the transcripts, so that they have every clear of a stop that's in them.
         let logs = options.store.all_logs()?;
         let holding = Holding::in_store(&holding::setting(&options.environment), &logs);
-        let no_log = Log::default();
-        let log = logs.get(state.subject()).unwrap_or(&no_log);
-        log.whole()?;
+        logs.log(state.subject()).whole()?;
 
         Ok(
             match readable::readable(Some(&logs), &holding, session, history)? {
@@ -762,7 +762,7 @@ impl Driven<'_> {
                     let asked = Asked {
                         config,
                         session,
-                        log,
+                        logs: &logs,
                         holding: &holding,
                         window: &window,
                     };
