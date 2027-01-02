@@ -41,24 +41,22 @@ that the directory is still there, so a retired subject is never recreated.
 
 import asyncio
 import contextlib
-import fcntl
 import functools
 import json
 import logging
-import os
 import pydantic
 import re
 import time
 import yaml
 from . import _call
 from . import _flagging
+from . import _lock
 from . import _prompt
 from . import _record
 from . import _snapshot
 from . import _store
 from . import _wait
 from . import claude_code
-from collections.abc import AsyncIterator
 from collections.abc import Coroutine
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -71,11 +69,11 @@ from typing import Self
 CONFIG_NAME = 'driver.yaml'
 """A driven subject's config, in its state directory."""
 
-LOCK_NAME = 'driver'
-"""The file a driver holds an ``flock`` on while it drives the directory."""
-
 ERROR_NAME = 'driver-error'
 """The last failure and its time, while the subject is failing."""
+
+FAILING_SINCE_NAME = 'driver-failing-since'
+"""When the first failure in a row was, which version 1.0 writes."""
 
 STOP_NAME = 'driver-stopped'
 """Why and when drive stopped driving the subject, until a person removes it."""
@@ -97,11 +95,6 @@ REPLACED_STATUS = 143
 _MAX_DOUBLINGS = 32
 """Past this many, a backoff's delay is at its cap anyway, and the doubling
 stops before it overflows."""
-
-_LOCK_TRIES = 5
-"""How many times a task tries for its lock before skipping the directory."""
-
-_LOCK_RETRY_SECONDS = 0.2
 
 _REPEATED_FAILURES = 5
 """Every this many failures in a row of one window, the driver logs an error."""
@@ -360,6 +353,10 @@ def _stop(state: Path, reason: str) -> None:
 def _clear_error(state: Path) -> None:
     with contextlib.suppress(FileNotFoundError):
         (state / ERROR_NAME).unlink()
+    # Or version 1.0 takes it for the start of the next failure. Nothing else
+    # goes by it.
+    with contextlib.suppress(OSError):
+        (state / FAILING_SINCE_NAME).unlink()
 
 
 def _log_usage(
@@ -559,37 +556,6 @@ def _describe_call(window: _Window) -> _record.Evidence:
     )
 
 
-def _try_lock(descriptor: int) -> bool:
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        locked = True
-    except BlockingIOError:
-        locked = False
-    return locked
-
-
-@contextlib.asynccontextmanager
-async def _hold_lock(state: Path) -> AsyncIterator[bool]:
-    """Hold an ``flock`` on ``STATE/driver``, if no other process does; yields
-    whether it's held. Closing the file releases it, as a process's end does.
-
-    A lock held only briefly, as by ``status`` testing it or a task still
-    ending, is tried again for :data:`_LOCK_TRIES` tries.
-    """
-    _check_dir(state)
-    descriptor = os.open(state / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        locked = _try_lock(descriptor)
-        tries = 1
-        while not locked and tries < _LOCK_TRIES:
-            await asyncio.sleep(_LOCK_RETRY_SECONDS)
-            locked = _try_lock(descriptor)
-            tries += 1
-        yield locked
-    finally:
-        os.close(descriptor)
-
-
 async def _finish(subject: str, coroutine: Coroutine[object, object, None]) -> None:
     """Run ``coroutine`` to its end even if the caller is cancelled meanwhile,
     then pass the cancellation on, so the caller ends only once it's done.
@@ -611,27 +577,6 @@ async def _finish(subject: str, coroutine: Coroutine[object, object, None]) -> N
             )
         raise asyncio.CancelledError
     task.result()
-
-
-def is_driving(state: Path) -> bool:
-    """Whether a process holds the driver's lock on ``state``.
-
-    Raises:
-        OSError: The lock file exists but can't be opened.
-    """
-    try:
-        descriptor = os.open(state / LOCK_NAME, os.O_RDONLY)
-    except FileNotFoundError:
-        descriptor = None
-    held = False
-    if descriptor is not None:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            held = True
-        finally:
-            os.close(descriptor)
-    return held
 
 
 @dataclass
@@ -927,13 +872,16 @@ class Driver:
         """Drive one subject until its task is cancelled, its directory leaves,
         or a newer writer replaces its wait."""
         try:
-            async with _hold_lock(state) as locked:
+            _check_dir(state)
+            async with _lock.hold(state) as locked:
                 if locked:
                     self._skipped.pop(state.name, None)
                     _LOGGER.info('%s: driving', state.name)
                     await self._loop(state)
                 else:
-                    self._skip(state.name, f'its lock, {state / LOCK_NAME}, is held')
+                    self._skip(
+                        state.name, f'its lock, {state / _lock.LOCK_NAME}, is held'
+                    )
         except _Retired:
             _LOGGER.info('%s: stopped: its state directory is gone', state.name)
         except _Stopped as stopped:

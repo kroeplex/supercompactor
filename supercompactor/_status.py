@@ -43,6 +43,7 @@ import socket
 from . import _drive
 from . import _flagging
 from . import _git_store
+from . import _lock
 from . import _record
 from . import _store
 from . import _wait
@@ -457,7 +458,7 @@ def _check_watch(state_dir: Path) -> _Watch:
     Raises:
         OSError: A lock file exists but can't be read.
     """
-    driving = _drive.is_driving(state_dir)
+    driving = _lock.is_driving(state_dir)
     driven = driving or (state_dir / _drive.CONFIG_NAME).is_file()
     return (
         _Watch(
