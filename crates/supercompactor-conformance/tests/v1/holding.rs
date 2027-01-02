@@ -75,7 +75,8 @@ fn marked_session_is_held_if_another_subjects_log_is_unclear_about_since_when() 
 }
 
 /// A session can move from one subject to another, and its mark stays in the earlier one's log. A
-/// program may go by the first entry that it finds for a session, so there's only one.
+/// program may go by the first entry that it finds for a session, so there's only one for each
+/// reason.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn session_is_held_by_another_subjects_mark() {
@@ -107,7 +108,8 @@ fn session_is_held_by_another_subjects_mark() {
     }
 }
 
-/// The next scan for this subject records the stop anew.
+/// The next scan for this subject records the stop anew. Until then, only `status` has the session
+/// held, and `turns` prints it.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn session_is_held_over_a_stop_that_was_cleared_for_another_subject_alone() {
