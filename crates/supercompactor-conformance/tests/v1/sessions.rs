@@ -147,41 +147,55 @@ fn decisions_are_on_the_session_by_a_transcripts_id_too() {
 }
 
 /// A program that adds marks itself may know only a transcript's ID, and the session can have gone
-/// on in another one since.
+/// on in another one since. The app can also have several records of a session, which needn't name
+/// the same transcripts.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn session_is_held_by_a_mark_on_any_of_its_names() {
-    Harness::test(|harness| {
-        let computer = moved_on(harness);
-        let store = ["--store", computer.store.name()];
-        let mark = serde_json::json!({"session": "t1", "topic": "contaminated_refusal_t1"});
-        computer.store.append(&[marks::mark("12:30", &mark)]);
+fn session_is_held_by_a_mark_on_any_of_its_transcripts() {
+    for marked in ["t1", "t3"] {
+        Harness::test(|harness| {
+            let computer = moved_on(harness);
+            let store = ["--store", computer.store.name()];
+            harness.write_session_text(
+                "Claude-Other",
+                "account",
+                "local_1",
+                r#"{"sessionId": "local_1", "cliSessionId": "t3", "lastActivityAt": 0}"#,
+            );
 
-        for held in ask(&computer, "readable", &store) {
-            held.assert_code(3);
+            let mark = serde_json::json!({
+                "session": marked,
+                "topic": format!("contaminated_refusal_{marked}"),
+            });
+            computer.store.append(&[marks::mark("12:30", &mark)]);
 
-            // That's the one to clear.
-            assert!(held.text().contains("the mark is on t1"), "{}", held.text());
-        }
+            for held in ask(&computer, "readable", &store) {
+                held.assert_code(3);
 
-        for turns in ask(&computer, "turns", &store) {
-            assert!(!turns.text().contains(SECRET), "{}", turns.text());
-        }
+                // That's the one to clear.
+                let reason = format!("the mark is on {marked}");
+                assert!(held.text().contains(&reason), "{}", held.text());
+            }
 
-        computer.store.succeed(
-            &["contamination", "clear"],
-            &["--subject", "alpha", "--session", "t1", "--by", "Sam"],
-        );
+            for turns in ask(&computer, "turns", &store) {
+                assert!(!turns.text().contains(SECRET), "{}", turns.text());
+            }
 
-        // Only what comes after the clear may be read.
-        for cleared in ask(&computer, "readable", &store) {
-            cleared.assert_code(4);
-        }
+            computer.store.succeed(
+                &["contamination", "clear"],
+                &["--subject", "alpha", "--session", marked, "--by", "Sam"],
+            );
 
-        for turns in ask(&computer, "turns", &store) {
-            assert!(!turns.text().contains(SECRET), "{}", turns.text());
-        }
-    });
+            // Only what comes after the clear may be read.
+            for cleared in ask(&computer, "readable", &store) {
+                cleared.assert_code(4);
+            }
+
+            for turns in ask(&computer, "turns", &store) {
+                assert!(!turns.text().contains(SECRET), "{}", turns.text());
+            }
+        });
+    }
 }
 
 /// The app has no record of it on this computer then.
@@ -308,6 +322,13 @@ fn scan_passes_without_a_session_only_if_nothing_here_has_the_id() {
         std::fs::remove_file(other.path()).expect("removing a transcript");
 
         scan("t1").assert_code(1);
+
+        // The record that can't be made out can also be that of the session itself.
+        let cut_short = r#"{"sessionId": "local_5", "cliSessionId": "t5", "#;
+        harness.write_session_text("Claude", "account", "local_5", cut_short);
+
+        scan("t5").assert_code(1);
+        scan("local_9").assert_code(0);
         assert!(computer.store.stored_marks().is_empty());
     });
 }

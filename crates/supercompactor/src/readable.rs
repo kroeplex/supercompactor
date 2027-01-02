@@ -17,7 +17,6 @@ use crate::marks::Stopped;
 use crate::marks::Verdict;
 use crate::record::Text;
 use crate::scan;
-use crate::session::Session;
 use crate::time::Moment;
 
 /// That a session may be read, as it's in this history. Only [`readable`] gives one, so that
@@ -137,28 +136,20 @@ pub fn readable<'a>(
     })
 }
 
-/// What may be read of `session`, which was asked for by the ID `given`. Whoever added a mark may
-/// have known only the ID of one of its transcripts, so a mark on any of those counts as well.
-pub fn readable_as<'a>(
+/// What may be read of a session, all of whose transcripts these are. Whoever added a mark may have
+/// known only the ID of one of them, so a mark on any of those counts as well.
+pub fn readable_by_any<'a>(
     logs: Option<&AllLogs>,
     holding: &Holding,
-    given: &Id,
-    session: &Session,
+    session: &Id,
+    transcripts: &BTreeSet<Id>,
     history: &'a History<'a>,
 ) -> Result<Readable<'a>, Untold> {
-    // The app can have several records of a session, and the one given may be in another.
-    let others: BTreeSet<&Id> = session
-        .transcript_ids()
-        .into_iter()
-        .chain([given])
-        .filter(|id| **id != session.id)
-        .collect();
-
     // What's in the transcripts is only judged by the session's own ID, whose clears count for it.
     let nothing = History::of(&[]);
-    let mut judged = readable(logs, holding, &session.id, history)?;
+    let mut judged = readable(logs, holding, session, history)?;
 
-    for id in others {
+    for id in transcripts {
         judged = match (judged, readable(logs, holding, id, &nothing)?) {
             (Readable::Free(_), Readable::Nothing(held)) => Readable::Nothing(held),
             (Readable::Free(permit), Readable::Free(other)) => Readable::Free(Permit {
@@ -183,7 +174,6 @@ mod tests {
     use crate::log::OfBranch;
     use crate::log::UnreadableLog;
     use crate::name::Subject;
-    use crate::session::Records;
     use crate::testing;
     use crate::testing::Session;
     use crate::time;
@@ -341,24 +331,25 @@ mod tests {
 
     /// It can have gone on in another transcript since somebody marked it by the first one's ID.
     #[test]
-    fn readable_as_goes_by_marks_on_any_of_its_ids() {
-        let sessions = tempfile::tempdir().unwrap();
-        testing::write(
-            &sessions.path().join("account/workspace/local_1.json"),
-            r#"{"sessionId":"local_1","cliSessionId":"t2","priorCliSessionIds":["t1"]}"#,
-        );
+    fn readable_by_any_goes_by_marks_on_any_of_its_ids() {
         let id = |text: &str| Id::parse(text).unwrap();
-        let session = Records::Directory(sessions.path().to_path_buf())
-            .find(&id("local_1"))
-            .unwrap();
+        let transcripts = BTreeSet::from([id("t1"), id("t2")]);
 
-        let read = |given: &str, lines: &[String]| {
+        let read = |lines: &[String]| {
             let store = store(&[Some(lines)]);
             let holding = Holding::in_store(&Ok(None), &store);
             let stopped = stopped_on(&[2]);
             let history = stopped.history();
 
-            match readable_as(Some(&store), &holding, &id(given), &session, &history).unwrap() {
+            let readable = readable_by_any(
+                Some(&store),
+                &holding,
+                &id("local_1"),
+                &transcripts,
+                &history,
+            );
+
+            match readable.unwrap() {
                 Readable::Free(permit) => Ok(permit.cleared()),
                 Readable::Nothing(held) => Err((
                     held.id.to_string(),
@@ -387,16 +378,8 @@ mod tests {
                 .flat_map(|(id, lines)| lines.iter().map(|line| line.replace("local_1", id)))
                 .collect();
 
-            for given in ["local_1", "t1", "t2"] {
-                assert_eq!(read(given, &lines), expected, "{given}");
-            }
+            assert_eq!(read(&lines), expected);
         }
-
-        // Another record of the session has that one.
-        let of_other = held.map(|line| line.replace("local_1", "t3"));
-        let lines = [&earlier[..], &of_other].concat();
-
-        assert_eq!(read("t3", &lines), held_by("t3"));
     }
 
     #[test]

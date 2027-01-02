@@ -251,6 +251,14 @@ fn read(place: &Place, session: &Id) -> Result<Option<Session>, SessionError> {
     place.read()?.map(parse).transpose()
 }
 
+/// Whether the text of a record names this transcript.
+fn names(json: &[u8], transcript: &Id) -> bool {
+    let transcript = transcript.as_str().as_bytes();
+
+    json.windows(transcript.len())
+        .any(|window| window == transcript)
+}
+
 /// The ID of the session that the file here describes, if it's a record that could have this
 /// transcript. The app has other files beside them, which have no `sessionId`.
 fn candidate(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable> {
@@ -261,16 +269,11 @@ fn candidate(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable> {
     let session = name.and_then(|name| Id::parse(name).ok());
 
     let could_have = |json: Vec<u8>| {
-        let transcript = transcript.as_str().as_bytes();
-        let has_it = json
-            .windows(transcript.len())
-            .any(|window| window == transcript);
-
         let is_record =
             || Object::parse(&json).is_some_and(|object| object.get("sessionId").is_some());
 
         // One that was cut short can have lost the ID.
-        Value::parse(&json).is_none() || (has_it && is_record())
+        Value::parse(&json).is_none() || (names(&json, transcript) && is_record())
     };
 
     Ok(match session {
@@ -347,12 +350,28 @@ impl Records {
         }
     }
 
-    /// Whether some session has this transcript, by what can be read of the records.
+    /// The IDs of the transcripts that any of the session's records names.
+    pub fn transcript_ids(&self, session: &Id) -> Result<BTreeSet<Id>, SessionError> {
+        Ok(self
+            .all(session)?
+            .iter()
+            .flat_map(Session::transcript_ids)
+            .cloned()
+            .collect())
+    }
+
+    /// Whether some session has this transcript, or a record that can't be made out names it.
     pub fn have_transcript(&self, transcript: &Id) -> Result<bool, Unreadable> {
+        let is_named =
+            |place: &Place| matches!(place.read(), Ok(Some(json)) if names(&json, transcript));
+
         Ok(self
             .files()?
             .iter()
-            .any(|place| matches!(session_with(place, transcript), Ok(Some(_)))))
+            .any(|place| match session_with(place, transcript) {
+                Ok(session) => session.is_some(),
+                Err(_) => is_named(place),
+            }))
     }
 
     /// The session that a person or a program means by this ID: the app's for it, or else one of

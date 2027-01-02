@@ -14,7 +14,6 @@ use supercompactor::id::Id;
 use supercompactor::index::message::MessageId;
 use supercompactor::readable;
 use supercompactor::readable::Readable;
-use supercompactor::session::Session;
 use supercompactor::time;
 use supercompactor::turns;
 use supercompactor::turns::Request;
@@ -66,24 +65,27 @@ pub struct TurnsArguments {
 }
 
 impl TurnsArguments {
-    /// Reads what may be printed of the session that was asked for as `given`, by the store if
-    /// there's one.
+    /// Reads what may be printed of the session, by the store if there's one.
     fn judge<'a>(
         &self,
         environment: &Environment,
-        given: &Id,
-        session: &Session,
+        session: &Id,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
+        let transcripts = self
+            .directories
+            .records(environment)?
+            .transcript_ids(session)?;
+
         let readable = if let Some(store) = self.store.open_any(environment)? {
             let logs = store.all_logs()?;
             let holding = usage::read_holding(environment, &logs);
 
-            readable::readable_as(Some(&logs), &holding, given, session, history)
+            readable::readable_by_any(Some(&logs), &holding, session, &transcripts, history)
         } else {
             let holding = Holding::without_store(&usage::read_setting(environment));
 
-            readable::readable_as(None, &holding, given, session, history)
+            readable::readable_by_any(None, &holding, session, &transcripts, history)
         };
 
         Ok(readable?)
@@ -110,7 +112,7 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
     let (session, indexes) = arguments.directories.read_indexes(environment, &id)?;
     let history = History::of(&indexes);
 
-    let output = match arguments.judge(environment, &id, &session, &history)? {
+    let output = match arguments.judge(environment, &session.id, &history)? {
         Readable::Free(permit) => {
             let request = Request {
                 after: arguments.after.as_deref().map(MessageId::of),

@@ -168,8 +168,14 @@ impl ReadableArguments {
         holding: &Holding,
     ) -> anyhow::Result<Answer> {
         let (session, indexes) = self.directories.read_indexes(environment, id)?;
+        let transcripts = self
+            .directories
+            .records(environment)?
+            .transcript_ids(&session.id)?;
         let history = History::of(&indexes);
-        let readable = readable::readable_as(Some(logs), holding, id, &session, &history)?;
+
+        let readable =
+            readable::readable_by_any(Some(logs), holding, &session.id, &transcripts, &history)?;
 
         Ok(Answer::of(&session.id, &history, readable))
     }
