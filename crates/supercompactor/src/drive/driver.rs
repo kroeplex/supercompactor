@@ -16,6 +16,7 @@ use crate::drive::follow;
 use crate::drive::follow::Followup;
 use crate::drive::follow::Look;
 use crate::drive::pace::Backoff;
+use crate::drive::pace::Meanwhile;
 use crate::drive::pace::Shutdown;
 use crate::drive::shared::Options;
 use crate::drive::shared::Shared;
@@ -70,6 +71,8 @@ impl Driven<'_> {
         }
 
         let deadline = clock::now().saturating_add(backoff.take_delay());
+        let mut meanwhile = Meanwhile::start();
+        let mut known = None;
 
         // A person who has mended one of them expects that it's looked at right away.
         while !(self.is_over)()
@@ -78,6 +81,10 @@ impl Driven<'_> {
             && !left.is_zero()
         {
             self.shared.shutdown.sleep(left.min(Duration::from_secs(1)));
+
+            if meanwhile.is_due() {
+                self.look_for_stops(&mut known);
+            }
         }
 
         Ok(())
@@ -600,6 +607,29 @@ mod tests {
                 wait_until("it's read", || is_read(&world, "alpha"));
             });
         }
+    }
+
+    #[test]
+    fn run_marks_a_stop_while_it_waits_after_a_failure() {
+        let mut world = world(NOTHING);
+        wait_long(&mut world);
+        world.write(state::CONFIG, "audience: shared");
+
+        run_while(&world, || {
+            wait_until("it fails", || world.has(state::ERROR));
+            let error = world.read(state::ERROR);
+            world.write_session(
+                "t1",
+                &[prompt("m1", 1), last_reply("m2", 1), stopped_reply("m3", 2)],
+            );
+            wait_until("it's marked", || !world.marked().is_empty());
+            std::thread::sleep(2 * A_WHILE);
+
+            // It isn't tried again for that.
+            assert_eq!(world.read(state::ERROR), error);
+        });
+
+        assert_eq!(world.prompts(), [""; 0]);
     }
 
     #[test]
