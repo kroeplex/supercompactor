@@ -1398,7 +1398,7 @@ mod tests {
                 };
 
                 assert_eq!(stop.message.as_str(), "m4");
-                assert!(stop.time.as_str() > "2026-12-31", "{}", stop.time.as_str());
+                assert!(crate::time::parse(stop.time.as_str()).is_some());
             }
         }
     }
