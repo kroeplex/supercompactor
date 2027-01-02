@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::TimeDelta;
@@ -27,12 +26,9 @@ use supercompactor::store::Store;
 use supercompactor::time::Moment;
 
 use crate::output;
+use crate::states::StatesArguments;
 use crate::usage;
 use crate::usage::StoreArguments;
-use crate::usage::UsageError;
-
-/// The variable that says where the state directories are.
-const STATES: &str = "SUPERCOMPACTOR_STATES";
 
 /// The length of time that `text` is, such as `15m`.
 fn parse_duration(text: &str) -> Result<TimeDelta, &'static str> {
@@ -52,31 +48,6 @@ fn parse_duration(text: &str) -> Result<TimeDelta, &'static str> {
     };
 
     parse().ok_or("not a duration such as 15m")
-}
-
-/// Which state directories.
-#[derive(Args, Debug)]
-pub struct StatesArguments {
-    /// The directory that holds a state directory for each subject
-    /// [default: $SUPERCOMPACTOR_STATES].
-    #[arg(long, value_name = "DIR")]
-    states: Option<PathBuf>,
-}
-
-impl StatesArguments {
-    fn find(&self, environment: &Environment) -> Result<PathBuf, UsageError> {
-        let path = self
-            .states
-            .clone()
-            .or_else(|| environment.path(STATES))
-            .ok_or_else(|| UsageError(format!("no states: pass --states or set ${STATES}")))?;
-
-        if path.is_dir() {
-            Ok(path)
-        } else {
-            Err(UsageError(format!("{} is not a directory", path.display())))
-        }
-    }
 }
 
 #[derive(Args, Debug)]

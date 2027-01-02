@@ -14,10 +14,12 @@ use supercompactor::notice::Listeners;
 use supercompactor::record::Text;
 use supercompactor::scan::recorder::Recorded;
 use supercompactor::scan::recorder::Recorder;
+use supercompactor::session::Session;
 use supercompactor::session::SessionError;
 
 use crate::claude_code::session::DirectoryArguments;
 use crate::output;
+use crate::states::StatesArguments;
 use crate::usage;
 use crate::usage::StoreArguments;
 
@@ -56,9 +58,13 @@ pub struct ScanArguments {
     #[arg(long, value_parser = usage::parse_subject)]
     subject: Subject,
 
-    /// The session's ID in the desktop app.
+    /// The session's ID in the desktop app, or that of one of its transcripts [default: the one
+    /// that the subject's state directory names].
     #[arg(long, value_parser = Id::parse)]
-    session: Id,
+    session: Option<Id>,
+
+    #[command(flatten)]
+    states: StatesArguments,
 
     /// Who the records that it adds are for.
     #[arg(long, default_value = "private", value_parser = parse_audience)]
@@ -72,14 +78,42 @@ pub struct ScanArguments {
 }
 
 impl ScanArguments {
-    /// The indexes of the session's transcripts, or none if it's on another machine.
-    fn read_indexes(&self, environment: &Environment) -> anyhow::Result<Vec<Index>> {
-        self.directories
-            .read_indexes(environment, &self.session)
-            .or_else(|error| match error.downcast_ref() {
-                Some(SessionError::NoRecord { .. }) => Ok(Vec::new()),
-                _ => Err(error),
-            })
+    /// The ID of the session that's asked for, by whichever name.
+    fn id(&self, environment: &Environment) -> anyhow::Result<Id> {
+        match &self.session {
+            Some(id) => Ok(id.clone()),
+            None => self.states.read_session(environment, &self.subject),
+        }
+    }
+
+    /// Whether nothing on this machine goes by this ID, neither a session nor a transcript,
+    /// whatever has become of its file.
+    fn is_elsewhere(&self, environment: &Environment, id: &Id) -> anyhow::Result<bool> {
+        let records = self.directories.records(environment)?;
+        let listing = self.directories.projects(environment)?.list()?;
+        let transcript = listing.find(id)?;
+
+        Ok(
+            matches!(records.find(id), Err(SessionError::NoRecord { .. }))
+                && !records.have_transcript(id)?
+                && transcript.path.is_none()
+                && transcript.subagents.is_empty(),
+        )
+    }
+
+    /// The indexes of the transcripts of the session that `id` means, or none if that's on another
+    /// machine.
+    fn read_indexes(
+        &self,
+        environment: &Environment,
+        id: &Id,
+        session: anyhow::Result<Session>,
+    ) -> anyhow::Result<Vec<Index>> {
+        match session {
+            Ok(session) => self.directories.read_transcripts(environment, &session),
+            Err(_) if self.is_elsewhere(environment, id)? => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -93,17 +127,22 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
     let listeners = arguments.listeners.listeners();
     let setting = holding::setting(environment);
     let store = arguments.store.open(environment)?;
+    let id = arguments.id(environment)?;
+    let session = arguments.directories.identify(environment, &id);
+
+    // Its marks go by the app's ID.
+    let session_id = session.as_ref().map_or(&id, |session| &session.id).clone();
     let mut recorder = Recorder::new(
         &store,
         &listeners,
         subject,
-        &arguments.session,
+        &session_id,
         &arguments.audience,
         &setting,
     );
 
     let recorded = arguments
-        .read_indexes(environment)
+        .read_indexes(environment, &id, session)
         .and_then(|indexes| Ok(recorder.record(&History::of(&indexes), None)?));
     let (recorded, failure) = match recorded {
         Ok(recorded) => (recorded, None),

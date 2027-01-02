@@ -4,6 +4,7 @@
 //! copies of the app can run at once, each with a profile of its own. None of it is a
 //! documented contract, so this reads only the fields it needs.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -70,6 +71,19 @@ impl Records {
             }
         }
     }
+
+    /// What's where records are, sorted by path. Not all of it is one.
+    fn files(&self) -> Result<Vec<Place>, Unreadable> {
+        let mut files = Vec::new();
+
+        for outer in self.outer()? {
+            for directory in outer.inside()? {
+                files.extend(directory.inside()?);
+            }
+        }
+
+        Ok(files)
+    }
 }
 
 impl fmt::Display for Records {
@@ -96,6 +110,10 @@ pub enum SessionError {
     /// known.
     #[error("{} isn't a session record: {fault}", path.display())]
     BrokenRecord { path: PathBuf, fault: &'static str },
+
+    /// It's the ID of a transcript that several sessions have.
+    #[error("{id} is a transcript of several sessions, so say which one: {sessions}")]
+    Several { id: Id, sessions: String },
 
     /// It has written no transcript yet.
     #[error("session {0} has no transcript yet")]
@@ -221,35 +239,73 @@ impl Session {
     }
 }
 
+/// The session with this ID that the record here describes, or `None` if there's no file.
+fn read(place: &Place, session: &Id) -> Result<Option<Session>, SessionError> {
+    let parse = |json: Vec<u8>| {
+        Session::parse(session, place.path(), &json).map_err(|fault| SessionError::BrokenRecord {
+            path: place.path().to_path_buf(),
+            fault,
+        })
+    };
+
+    place.read()?.map(parse).transpose()
+}
+
+/// Whether the text of a record names this transcript.
+fn names(json: &[u8], transcript: &Id) -> bool {
+    let transcript = transcript.as_str().as_bytes();
+
+    json.windows(transcript.len())
+        .any(|window| window == transcript)
+}
+
+/// The ID of the session that the file here describes, if it's a record that could have this
+/// transcript. The app has other files beside them, which have no `sessionId`.
+fn candidate(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable> {
+    let name = place
+        .name()
+        .to_str()
+        .and_then(|name| name.strip_suffix(".json"));
+    let session = name.and_then(|name| Id::parse(name).ok());
+
+    let could_have = |json: Vec<u8>| {
+        let is_record =
+            || Object::parse(&json).is_some_and(|object| object.get("sessionId").is_some());
+
+        // One that was cut short can have lost the ID.
+        Value::parse(&json).is_none() || (names(&json, transcript) && is_record())
+    };
+
+    Ok(match session {
+        Some(session) => place.read()?.is_some_and(could_have).then_some(session),
+        None => None,
+    })
+}
+
+/// The ID of the session that has this transcript by its record here, if it's one.
+fn session_with(place: &Place, transcript: &Id) -> Result<Option<Id>, SessionError> {
+    let session = candidate(place, transcript)?
+        .map(|session| read(place, &session))
+        .transpose()?
+        .flatten();
+
+    Ok(session
+        .filter(|session| session.transcript_ids().contains(&transcript))
+        .map(|session| session.id))
+}
+
 impl Records {
     /// The session with this ID as each of its records has it, sorted by path.
     pub fn all(&self, session: &Id) -> Result<Vec<Session>, SessionError> {
         let file = format!("{session}.json");
-        let mut found = Vec::new();
 
-        for outer in self.outer()? {
-            for directory in outer.inside()? {
-                // By the names that the directory has, as some systems open a file by its name in
-                // other letter case, and then the session's marks wouldn't be found.
-                let files = directory.inside()?;
-                let named = files.iter().find(|place| *place.name() == *file);
-
-                if let Some(place) = named
-                    && let Some(json) = place.read()?
-                {
-                    let record = Session::parse(session, place.path(), &json).map_err(|fault| {
-                        SessionError::BrokenRecord {
-                            path: place.path().to_path_buf(),
-                            fault,
-                        }
-                    })?;
-
-                    found.push(record);
-                }
-            }
-        }
-
-        Ok(found)
+        // By the names that the directory has, as some systems open a file by its name in other
+        // letter case, and then the session's marks wouldn't be found.
+        self.files()?
+            .iter()
+            .filter(|place| *place.name() == *file)
+            .filter_map(|place| read(place, session).transpose())
+            .collect()
     }
 
     /// The session with this ID, by its record, or the one last active if it has several, or
@@ -265,6 +321,68 @@ impl Records {
                 id: session.clone(),
                 records: self.clone(),
             })
+    }
+
+    /// The ID of the one session that has this transcript, by any of its records.
+    fn find_by_transcript(&self, transcript: &Id) -> Result<Option<Id>, SessionError> {
+        let sessions: Result<BTreeSet<Id>, SessionError> = self
+            .files()?
+            .iter()
+            .filter_map(|place| session_with(place, transcript).transpose())
+            .collect();
+        let mut sessions = sessions?;
+
+        let first = sessions.pop_first();
+
+        match &first {
+            Some(first) if !sessions.is_empty() => {
+                let sessions: Vec<&str> = std::iter::once(first)
+                    .chain(&sessions)
+                    .map(Id::as_str)
+                    .collect();
+
+                Err(SessionError::Several {
+                    id: transcript.clone(),
+                    sessions: sessions.join(", "),
+                })
+            }
+            _ => Ok(first),
+        }
+    }
+
+    /// The IDs of the transcripts that any of the session's records names.
+    pub fn transcript_ids(&self, session: &Id) -> Result<BTreeSet<Id>, SessionError> {
+        Ok(self
+            .all(session)?
+            .iter()
+            .flat_map(Session::transcript_ids)
+            .cloned()
+            .collect())
+    }
+
+    /// Whether some session has this transcript, or a record that can't be made out names it.
+    pub fn have_transcript(&self, transcript: &Id) -> Result<bool, Unreadable> {
+        let is_named =
+            |place: &Place| matches!(place.read(), Ok(Some(json)) if names(&json, transcript));
+
+        Ok(self
+            .files()?
+            .iter()
+            .any(|place| match session_with(place, transcript) {
+                Ok(session) => session.is_some(),
+                Err(_) => is_named(place),
+            }))
+    }
+
+    /// The session that a person or a program means by this ID: the app's for it, or else one of
+    /// its transcripts'. Only the app's is in its marks.
+    pub fn identify(&self, id: &Id) -> Result<Session, SessionError> {
+        match self.find(id) {
+            Err(missing @ SessionError::NoRecord { .. }) => self
+                .find_by_transcript(id)?
+                .map_or(Err(missing), |session| self.find(&session)),
+            found => found,
+        }
     }
 }
 
@@ -312,6 +430,18 @@ mod tests {
         };
 
         Records::of(&environment).unwrap().to_string()
+    }
+
+    /// Which session `records` has for this ID, or why it has none.
+    fn identify(records: &Path, text: &str) -> Result<String, SessionError> {
+        Records::Directory(records.to_path_buf())
+            .identify(&id(text))
+            .map(|session| session.id.to_string())
+    }
+
+    /// Writes the file `name` beside the records of the account `a`.
+    fn write_beside(records: &Path, name: &str, text: &str) -> PathBuf {
+        testing::write(&records.join("a/workspace").join(name), text)
     }
 
     #[test]
@@ -455,6 +585,120 @@ mod tests {
             format!("no session record for local_2 in {}", tree.path().display())
         );
         assert!(matches!(nowhere, Err(SessionError::NoRecord { .. })));
+    }
+
+    #[test]
+    fn identify_takes_the_apps_id_or_that_of_any_transcript() {
+        let tree = tempfile::tempdir().unwrap();
+        record(
+            tree.path(),
+            "a",
+            r#""cliSessionId": "c3", "priorCliSessionIds": ["a1", "b2"]"#,
+        );
+
+        for text in ["local_1", "a1", "b2", "c3"] {
+            assert_eq!(identify(tree.path(), text).unwrap(), "local_1", "{text}");
+        }
+
+        // Neither is one, though the record has the text.
+        for text in ["local_2", "c", "sessionId"] {
+            assert!(
+                matches!(
+                    identify(tree.path(), text),
+                    Err(SessionError::NoRecord { id, .. }) if id.as_str() == text
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn identify_takes_the_apps_id_first() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "a", r#""cliSessionId": "local_2""#);
+        write_beside(
+            tree.path(),
+            "local_2.json",
+            r#"{"sessionId": "local_2", "cliSessionId": "b2"}"#,
+        );
+
+        assert_eq!(identify(tree.path(), "local_2").unwrap(), "local_2");
+    }
+
+    /// One that was held must not be taken for one that wasn't.
+    #[test]
+    fn identify_refuses_a_transcript_of_several_sessions() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "a", r#""cliSessionId": "a1""#);
+
+        // Several records of the same one are fine.
+        record(tree.path(), "b", r#""cliSessionId": "a1""#);
+
+        assert_eq!(identify(tree.path(), "a1").unwrap(), "local_1");
+
+        write_beside(
+            tree.path(),
+            "local_2.json",
+            r#"{"sessionId": "local_2", "cliSessionId": "b2", "priorCliSessionIds": ["a1"]}"#,
+        );
+
+        assert_eq!(
+            identify(tree.path(), "a1").unwrap_err().to_string(),
+            "a1 is a transcript of several sessions, so say which one: local_1, local_2"
+        );
+        assert_eq!(identify(tree.path(), "b2").unwrap(), "local_2");
+    }
+
+    /// The transcript can have been added in the record that was active last, or before that.
+    #[test]
+    fn identify_gives_the_record_last_active_whichever_has_the_transcript() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "a", r#""cliSessionId": "a1""#);
+        record(
+            tree.path(),
+            "b",
+            r#""cliSessionId": "b2", "lastActivityAt": 5"#,
+        );
+
+        let found = Records::Directory(tree.path().to_path_buf())
+            .identify(&id("a1"))
+            .unwrap();
+
+        assert_eq!(found.current, Some(id("b2")));
+    }
+
+    #[test]
+    fn identify_looks_only_at_records() {
+        let tree = tempfile::tempdir().unwrap();
+        record(tree.path(), "a", r#""cliSessionId": "a1""#);
+
+        // The app keeps other files in the same place.
+        write_beside(tree.path(), "scheduled.json", r#"{"runs": ["a1"]}"#);
+        write_beside(tree.path(), "pinned.json", r#"["a1"]"#);
+        write_beside(tree.path(), "archived.idx", "a1");
+
+        assert_eq!(identify(tree.path(), "a1").unwrap(), "local_1");
+
+        // A broken one may be of another session that has the transcript too, also if that's just
+        // what it has lost.
+        for broken in [
+            r#"{"sessionId": "local_2", "cliSessionId": "a1"#,
+            r#"{"sessionId": "#,
+            "",
+        ] {
+            let path = write_beside(tree.path(), "local_2.json", broken);
+
+            assert!(
+                matches!(
+                    identify(tree.path(), "a1"),
+                    Err(SessionError::BrokenRecord { path: of, .. }) if of == path
+                ),
+                "{broken}"
+            );
+        }
+
+        // By the app's own ID, its record is all that's needed.
+        assert_eq!(identify(tree.path(), "local_1").unwrap(), "local_1");
     }
 
     #[test]

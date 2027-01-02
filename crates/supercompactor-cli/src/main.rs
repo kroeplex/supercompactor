@@ -2,6 +2,7 @@
 
 mod output;
 mod usage;
+mod states;
 mod init;
 mod append;
 mod read;

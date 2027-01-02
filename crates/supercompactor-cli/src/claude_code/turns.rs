@@ -10,8 +10,8 @@ use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::history::History;
 use supercompactor::holding::Holding;
+use supercompactor::id::Id;
 use supercompactor::index::message::MessageId;
-use supercompactor::name::Subject;
 use supercompactor::readable;
 use supercompactor::readable::Readable;
 use supercompactor::time;
@@ -19,7 +19,8 @@ use supercompactor::turns;
 use supercompactor::turns::Request;
 use supercompactor::turns::Turns;
 
-use crate::claude_code::session::SessionArguments;
+use crate::claude_code::session::BySubject;
+use crate::claude_code::session::DirectoryArguments;
 use crate::output;
 use crate::usage;
 use crate::usage::StoreArguments;
@@ -30,8 +31,16 @@ fn parse_time(text: &str) -> Result<DateTime<Utc>, &'static str> {
 
 #[derive(Args, Debug)]
 pub struct TurnsArguments {
+    /// The session's ID in the desktop app, or that of one of its transcripts. --subject makes no
+    /// difference beside it.
+    #[arg(value_name = "SESSION", value_parser = Id::parse)]
+    id: Option<Id>,
+
     #[command(flatten)]
-    session: SessionArguments,
+    subject: BySubject,
+
+    #[command(flatten)]
+    directories: DirectoryArguments,
 
     /// The last message read.
     #[arg(long, value_name = "UUID")]
@@ -53,10 +62,6 @@ pub struct TurnsArguments {
 
     #[command(flatten)]
     store: StoreArguments,
-
-    /// The session's subject. It makes no difference, as the logs of all subjects count.
-    #[arg(long, value_parser = usage::parse_subject)]
-    subject: Option<Subject>,
 }
 
 impl TurnsArguments {
@@ -64,19 +69,23 @@ impl TurnsArguments {
     fn judge<'a>(
         &self,
         environment: &Environment,
+        session: &Id,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
-        let session = &self.session.id;
+        let transcripts = self
+            .directories
+            .records(environment)?
+            .transcript_ids(session)?;
 
         let readable = if let Some(store) = self.store.open_any(environment)? {
             let logs = store.all_logs()?;
             let holding = usage::read_holding(environment, &logs);
 
-            readable::readable(Some(&logs), &holding, session, history)
+            readable::readable_by_any(Some(&logs), &holding, session, &transcripts, history)
         } else {
             let holding = Holding::without_store(&usage::read_setting(environment));
 
-            readable::readable(None, &holding, session, history)
+            readable::readable_by_any(None, &holding, session, &transcripts, history)
         };
 
         Ok(readable?)
@@ -99,10 +108,11 @@ fn render(turns: &Turns) -> String {
 }
 
 pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    let indexes = arguments.session.read_indexes(environment)?;
+    let id = arguments.subject.id(environment, arguments.id.as_ref())?;
+    let (session, indexes) = arguments.directories.read_indexes(environment, &id)?;
     let history = History::of(&indexes);
 
-    let output = match arguments.judge(environment, &history)? {
+    let output = match arguments.judge(environment, &session.id, &history)? {
         Readable::Free(permit) => {
             let request = Request {
                 after: arguments.after.as_deref().map(MessageId::of),
@@ -113,10 +123,12 @@ pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Res
 
             render(&turns::read(permit, &request)?)
         }
-        Readable::Nothing(stopped) => {
-            let stopped = stopped.map_or("an unknown time".to_owned(), |stopped| {
-                stopped.first.to_rfc3339()
-            });
+        Readable::Nothing(held) => {
+            let stopped = held
+                .stopped
+                .map_or("an unknown time".to_owned(), |stopped| {
+                    stopped.first.to_rfc3339()
+                });
 
             format!(
                 "[flagged: stopped at {stopped}; nothing of this session is printed until a person \

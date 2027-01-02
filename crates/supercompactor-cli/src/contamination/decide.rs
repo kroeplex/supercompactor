@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use supercompactor::environment::Environment;
+use supercompactor::id::Id;
 use supercompactor::marks::Decision;
 use supercompactor::marks::Marks;
 use supercompactor::marks::Signature;
@@ -14,6 +15,9 @@ use supercompactor::name::Slug;
 use supercompactor::name::Subject;
 use supercompactor::record::OneLine;
 use supercompactor::record::Text;
+use supercompactor::scan;
+use supercompactor::session::Records;
+use supercompactor::session::SessionError;
 use supercompactor::time::Moment;
 
 use crate::output;
@@ -55,7 +59,7 @@ pub struct DecideArguments {
     #[arg(long, value_parser = usage::parse_subject)]
     subject: Subject,
 
-    /// The session's ID.
+    /// The session's ID as the list of marks has it, or that of one of its transcripts.
     #[arg(long, value_parser = parse_session)]
     session: Text,
 
@@ -94,6 +98,59 @@ fn person(arguments: &DecideArguments) -> Result<OneLine, UsageError> {
     })
 }
 
+/// The session whose mark names the transcript `given`, as it does if a reply was stopped there.
+/// What was stopped elsewhere has a word in place of a transcript, which is nobody's ID.
+fn find_by_transcript(subject: &Subject, given: &Text, marks: &Marks<'_>) -> anyhow::Result<Text> {
+    let sessions: Vec<&Text> = marks
+        .sessions()
+        .into_iter()
+        .filter(|session| {
+            marks
+                .transcripts(session)
+                .any(|named| named == given && !named.is_unknown())
+        })
+        .collect();
+    let given = given.as_str();
+
+    match sessions[..] {
+        [session] => Ok(session.clone()),
+        [] => Err(anyhow::anyhow!(
+            "{subject} has no mark on {given}, and this computer knows no session by that ID: if \
+             it's a transcript's, pass the session's own"
+        )),
+        _ => {
+            let sessions: Vec<&str> = sessions.into_iter().map(Text::as_str).collect();
+
+            Err(anyhow::anyhow!(
+                "{given} is a transcript of several sessions, so say which one: {}",
+                sessions.join(", ")
+            ))
+        }
+    }
+}
+
+/// The name that the session's mark has for it. That's the one given if there's such a mark, as the
+/// session can be another computer's.
+fn name(
+    environment: &Environment,
+    subject: &Subject,
+    given: &Text,
+    marks: &Marks<'_>,
+) -> anyhow::Result<Text> {
+    let is_name = marks.is_marked(given);
+    let id = Id::parse(given.as_str()).ok().filter(|_| !is_name);
+
+    // Without a home directory, there are no records.
+    let records = Records::of(environment).ok();
+
+    match id.zip(records).map(|(id, records)| records.identify(&id)) {
+        Some(Ok(session)) => Ok(scan::name(&session.id)),
+        Some(Err(error)) if !matches!(error, SessionError::NoRecord { .. }) => Err(error)?,
+        _ if is_name => Ok(given.clone()),
+        _ => find_by_transcript(subject, given, marks),
+    }
+}
+
 pub fn run(
     arguments: &DecideArguments,
     decision: Decision,
@@ -102,20 +159,12 @@ pub fn run(
     let by = person(arguments)?;
     let store = arguments.store.open(environment)?;
 
-    let target = Target {
-        subject: arguments.subject.clone(),
-        session: arguments.session.clone(),
-        reason: arguments.reason.clone(),
-        seen: arguments.seen.clone(),
-        since: arguments.since,
-    };
-
     // Until the decision is in the store, nothing else can come in that it doesn't know of.
     let locked = store.lock()?;
 
     let logs = store.all_logs()?;
     let holding = usage::read_holding(environment, &logs);
-    let log = logs.log(&target.subject);
+    let log = logs.log(&arguments.subject);
 
     // What's missing could be a mark.
     log.whole()?;
@@ -127,6 +176,15 @@ pub fn run(
     };
 
     let marks = Marks::new(&log, &holding);
+
+    let target = Target {
+        subject: arguments.subject.clone(),
+        session: name(environment, &arguments.subject, &arguments.session, &marks)?,
+        reason: arguments.reason.clone(),
+        seen: arguments.seen.clone(),
+        since: arguments.since,
+    };
+
     let records = marks.decide(&target, decision, signature)?;
     let appended = locked.append(&records)?;
 

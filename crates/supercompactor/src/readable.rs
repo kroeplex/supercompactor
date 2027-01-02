@@ -1,6 +1,8 @@
 //! What may be read of a session: nothing while a mark holds it, and once a person cleared
 //! that, only what came since.
 
+use std::collections::BTreeSet;
+
 use chrono::DateTime;
 use chrono::Utc;
 
@@ -43,14 +45,24 @@ impl<'a> Permit<'a> {
     }
 }
 
+/// That a session is held.
+#[derive(Clone, Debug)]
+pub struct Held {
+    /// The ID that it's held by, which is the one to clear.
+    pub id: Id,
+
+    /// Since when it's stopped, if that's known.
+    pub stopped: Option<Stopped>,
+}
+
 /// What may be read of a session.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Readable<'a> {
     /// All that came since a person last cleared it, if that was ever needed.
     Free(Permit<'a>),
 
-    /// Nothing, as it's held, and since when it's stopped, if that's known.
-    Nothing(Option<Stopped>),
+    /// Nothing, as it's held.
+    Nothing(Held),
 }
 
 /// A log that can't be read could have a mark on any session.
@@ -115,10 +127,40 @@ pub fn readable<'a>(
     }
 
     Ok(if is_held {
-        Readable::Nothing(stopped)
+        Readable::Nothing(Held {
+            id: session.clone(),
+            stopped,
+        })
     } else {
         Readable::Free(Permit { history, cleared })
     })
+}
+
+/// What may be read of a session, all of whose transcripts these are. Whoever added a mark may have
+/// known only the ID of one of them, so a mark on any of those counts as well.
+pub fn readable_by_any<'a>(
+    logs: Option<&AllLogs>,
+    holding: &Holding,
+    session: &Id,
+    transcripts: &BTreeSet<Id>,
+    history: &'a History<'a>,
+) -> Result<Readable<'a>, Untold> {
+    // What's in the transcripts is only judged by the session's own ID, whose clears count for it.
+    let nothing = History::of(&[]);
+    let mut judged = readable(logs, holding, session, history)?;
+
+    for id in transcripts {
+        judged = match (judged, readable(logs, holding, id, &nothing)?) {
+            (Readable::Free(_), Readable::Nothing(held)) => Readable::Nothing(held),
+            (Readable::Free(permit), Readable::Free(other)) => Readable::Free(Permit {
+                cleared: permit.cleared.max(other.cleared),
+                ..permit
+            }),
+            (by_earlier, _) => by_earlier,
+        };
+    }
+
+    Ok(judged)
 }
 
 #[cfg(test)]
@@ -211,7 +253,7 @@ mod tests {
         Ok(
             match readable(Some(store), &holding, &id, &session.history())? {
                 Readable::Free(permit) => Ok(permit.cleared()),
-                Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
+                Readable::Nothing(held) => Err(held.stopped.map(|stopped| stopped.first)),
             },
         )
     }
@@ -223,7 +265,7 @@ mod tests {
 
         match readable(None, &holding, &id, &session.history()).unwrap() {
             Readable::Free(permit) => Ok(permit.cleared()),
-            Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
+            Readable::Nothing(held) => Err(held.stopped.map(|stopped| stopped.first)),
         }
     }
 
@@ -285,6 +327,59 @@ mod tests {
         assert_eq!(read_alone(&on, &session), Err(Some(day(2))));
         assert_eq!(read(&empty, &off, &session).unwrap(), Ok(None));
         assert_eq!(read_alone(&off, &session), Ok(None));
+    }
+
+    /// It can have gone on in another transcript since somebody marked it by the first one's ID.
+    #[test]
+    fn readable_by_any_goes_by_marks_on_any_of_its_ids() {
+        let id = |text: &str| Id::parse(text).unwrap();
+        let transcripts = BTreeSet::from([id("t1"), id("t2")]);
+
+        let read = |lines: &[String]| {
+            let store = store(&[Some(lines)]);
+            let holding = Holding::in_store(&Ok(None), &store);
+            let stopped = stopped_on(&[2]);
+            let history = stopped.history();
+
+            let readable = readable_by_any(
+                Some(&store),
+                &holding,
+                &id("local_1"),
+                &transcripts,
+                &history,
+            );
+
+            match readable.unwrap() {
+                Readable::Free(permit) => Ok(permit.cleared()),
+                Readable::Nothing(held) => Err((
+                    held.id.to_string(),
+                    held.stopped.map(|stopped| stopped.first),
+                )),
+            }
+        };
+        let [earlier, later] = [cleared_on(3), cleared_on(5)];
+        let held = [switch_on(1), mark(2, "contaminated")];
+        let held_by = |id: &str| Err((id.to_owned(), Some(day(2))));
+
+        // The first is on the session's own ID.
+        for (marks, expected) in [
+            ([&earlier[..], &later[..], &[]], Ok(Some(day(5)))),
+            ([&earlier, &[], &later], Ok(Some(day(5)))),
+            ([&later, &earlier, &earlier], Ok(Some(day(5)))),
+            ([&earlier, &held, &later], held_by("t1")),
+            ([&earlier, &later, &held], held_by("t2")),
+            ([&held, &earlier, &held], held_by("local_1")),
+            // The stop that was cleared is in the transcripts, too.
+            ([&earlier, &[], &[]], Ok(Some(day(3)))),
+        ] {
+            let lines: Vec<String> = ["local_1", "t1", "t2"]
+                .iter()
+                .zip(marks)
+                .flat_map(|(id, lines)| lines.iter().map(|line| line.replace("local_1", id)))
+                .collect();
+
+            assert_eq!(read(&lines), expected);
+        }
     }
 
     #[test]

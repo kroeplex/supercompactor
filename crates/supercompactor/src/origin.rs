@@ -100,14 +100,13 @@ pub fn named(session: &Text, origins: &[Origin], marks: &Marks<'_>) -> BTreeSet<
 /// The IDs of a session's transcripts, as the app's records of it on this computer have them.
 fn recorded(sessions: &Records, session: &Text) -> Result<Vec<Text>, SessionError> {
     // The app never made one with a name that isn't an ID.
-    let records = match Id::parse(session.as_str()) {
-        Ok(id) => sessions.all(&id)?,
-        Err(_) => Vec::new(),
+    let transcripts = match Id::parse(session.as_str()) {
+        Ok(id) => sessions.transcript_ids(&id)?,
+        Err(_) => BTreeSet::new(),
     };
 
-    Ok(records
+    Ok(transcripts
         .iter()
-        .flat_map(|record| record.transcript_ids())
         .filter_map(|id| Text::parse(id.as_str()))
         .collect())
 }
