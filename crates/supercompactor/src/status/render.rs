@@ -14,9 +14,10 @@ use crate::status::Status;
 use crate::time::Moment;
 
 /// The columns of the table.
-const COLUMNS: [&str; 8] = [
+const COLUMNS: [&str; 9] = [
     "subject",
     "state",
+    "since",
     "driven",
     "watching",
     "last turn end",
@@ -50,6 +51,13 @@ fn optional(text: Option<&str>) -> Json {
     text.map_or_else(Json::null, Json::text)
 }
 
+/// This time to the second, as the store's records have theirs.
+fn render_time(time: Option<DateTime<Utc>>) -> Json {
+    let time = time.and_then(Moment::new).map(|time| time.to_string());
+
+    optional(time.as_deref())
+}
+
 impl Status {
     /// When its session's last turn ended, when the last message that was read was written, and
     /// when the oldest turn ended that wasn't read.
@@ -67,11 +75,7 @@ impl Status {
         let step = self.work.step.as_ref().map(|step| step.text.blank());
         let waits_on = self.work.waits_on.iter();
 
-        let times = self.read_times().map(|time| {
-            let time = time.and_then(Moment::new).map(|time| time.to_string());
-
-            optional(time.as_deref())
-        });
+        let times = self.read_times().map(render_time);
 
         let marks = self
             .marks
@@ -90,6 +94,7 @@ impl Status {
         let mut json = Builder::default();
         json.text("subject", self.subject.as_str());
         json.text("state", self.condition.name());
+        json.add("since", &render_time(self.since));
         json.add(
             "watching",
             &driving.map_or_else(Json::null, |driving| Json::boolean(driving.is_running)),
@@ -161,6 +166,7 @@ impl Status {
         [
             self.subject.as_str().to_owned(),
             self.condition.name().to_owned(),
+            time(self.since),
             answer(driving.is_some_and(|driving| driving.is_driven)).to_owned(),
             driving
                 .map_or("?", |driving| answer(driving.is_running))

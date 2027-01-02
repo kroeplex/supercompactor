@@ -85,6 +85,13 @@ enum Command {
     /// else ok. Below the table is what a person has to know: the marks on sessions, errors, what's
     /// missing, and what a session left open.
     ///
+    /// Since says when a subject was stopped, or when the first of its failures in a row was. For
+    /// one that's behind, it's when the oldest turn that wasn't read had waited for --stale, so it
+    /// moves on as turns are read. In the JSON, it's null if the time isn't known, as after a
+    /// crash, or if nothing is wrong. A program that tells people of a state should tell them again
+    /// of the same one if since has changed, also to null, but not if it's a time from before the
+    /// program last looked.
+    ///
     /// In the JSON, held says whether the subject's current session is held. If none is named on
     /// this computer, held is true if any session of the subject is held or could be, and else
     /// null. Before reading a session, ask claude-code readable, as only part of it may be read

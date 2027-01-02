@@ -14,8 +14,8 @@ and when anything about a stopped session is in doubt, it holds the session.
 ## In view
 
 **What 1.0 adds** ([0003](docs/issues/0003.md)): `claude-code readable` and `log` are there, and
-the current names in `status`. Any ID of a session, `since` in `status` and the settings for
-every subject are next, then `pause` and `resume`.
+the current names and `since` in `status`. Any ID of a session and the settings for every
+subject are next, and `pause` and `resume`.
 
 ## Next
 
@@ -29,6 +29,8 @@ The suite covers every command, and the Rust has all of them. From here to 1.0:
 
 ## Further out
 
+- **`drive` waits too long after a row of failures ended** with a call that went through while
+  there was more to read. It goes on with the wait of that row, which can be an hour.
 - **The user guide** comes before the beta, so that people can move with it.
 - **A `view` command** that leaves out the redacted parts of a transcript, once its
   record type is in the Python.

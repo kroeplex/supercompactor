@@ -256,6 +256,53 @@ fn status_has_a_digest_before_anything_is_recorded() {
     });
 }
 
+/// A program tells people of the same state again if this has changed, but not if it's a time from
+/// before the program last looked.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_says_since_when_a_subject_needs_a_person() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let states = &computer.states;
+        let look = || {
+            let status = computer.status("alpha");
+
+            (status["state"].clone(), status["since"].clone())
+        };
+        let remove = |name| std::fs::remove_file(states.path("alpha", name)).expect("removing it");
+
+        states.write("alpha", "driver", "2026-12-01T12:50:00Z");
+
+        assert_eq!(look(), ("stopped".into(), "2026-12-01T12:50:00Z".into()));
+
+        // A person's own note isn't news to them.
+        states.write("alpha", "driver-stopped", "2026-12-01T12:55:00Z on holiday");
+
+        assert_eq!(look(), ("stopped".into(), "2026-12-01T12:50:00Z".into()));
+
+        let reason = "2026-12-01T12:40:00Z no answer";
+        states.write("alpha", "driver-stopped", reason);
+
+        assert_eq!(look(), ("stopped".into(), "2026-12-01T12:40:00Z".into()));
+
+        remove("driver-stopped");
+        let _lock = states.lock("alpha");
+
+        assert_eq!(look(), ("ok".into(), serde_json::Value::Null));
+
+        // The turn ended at 12:03, and 15 minutes are the most that it may go unread.
+        states.write("alpha", "cursor", "m1");
+
+        assert_eq!(look(), ("behind".into(), "2026-12-01T12:18:00Z".into()));
+
+        states.write("alpha", "driver-error", "2026-12-01T12:59:00Z no answer");
+        states.write("alpha", "driver-failing-since", "2026-12-01T12:55:00Z");
+
+        assert_eq!(look(), ("failing".into(), "2026-12-01T12:55:00Z".into()));
+        assert!(computer.table().contains("12-01 12:55Z"));
+    });
+}
+
 /// `note` has them all in one text, for programs that know earlier versions.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]

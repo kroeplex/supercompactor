@@ -3,6 +3,7 @@
 mod computer;
 mod decisions;
 mod doubt;
+mod drive;
 mod git;
 mod holding;
 mod readable;
