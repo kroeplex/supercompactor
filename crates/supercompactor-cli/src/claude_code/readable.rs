@@ -18,8 +18,8 @@ use supercompactor::readable;
 use supercompactor::readable::Readable;
 use supercompactor::secrets;
 
+use crate::claude_code::session::BySubject;
 use crate::claude_code::session::DirectoryArguments;
-use crate::claude_code::session::SubjectArguments;
 use crate::output;
 use crate::usage;
 use crate::usage::StoreArguments;
@@ -126,11 +126,11 @@ impl Answer {
 #[derive(Args, Debug)]
 pub struct ReadableArguments {
     /// The sessions' IDs in the desktop app, or those of their transcripts.
-    #[arg(value_name = "SESSION", value_parser = Id::parse)]
+    #[arg(value_name = "SESSION", value_parser = Id::parse, conflicts_with = "subject")]
     sessions: Vec<Id>,
 
     #[command(flatten)]
-    subject: SubjectArguments,
+    subject: BySubject,
 
     #[command(flatten)]
     directories: DirectoryArguments,
@@ -161,7 +161,7 @@ impl ReadableArguments {
     ) -> anyhow::Result<Answer> {
         let (session, indexes) = self.directories.read_indexes(environment, id)?;
         let history = History::of(&indexes);
-        let readable = readable::readable(Some(logs), holding, &session.id, &history)?;
+        let readable = readable::readable_as(Some(logs), holding, id, &session.id, &history)?;
 
         Ok(Answer::of(&session.id, &history, readable))
     }

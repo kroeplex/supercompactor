@@ -121,6 +121,33 @@ pub fn readable<'a>(
     })
 }
 
+/// What may be read of a session that was asked for by the ID `given`, which can be a transcript's.
+/// Whoever added a mark may have known only that one, so a mark on it counts as well.
+pub fn readable_as<'a>(
+    logs: Option<&AllLogs>,
+    holding: &Holding,
+    given: &Id,
+    session: &Id,
+    history: &'a History<'a>,
+) -> Result<Readable<'a>, Untold> {
+    // What's in the transcripts is only judged by the session's own ID, whose clears count for it.
+    let nothing = History::of(&[]);
+    let by_given = (given != session)
+        .then(|| readable(logs, holding, given, &nothing))
+        .transpose()?;
+
+    Ok(
+        match (readable(logs, holding, session, history)?, by_given) {
+            (Readable::Free(_), Some(Readable::Nothing(stopped))) => Readable::Nothing(stopped),
+            (Readable::Free(permit), Some(Readable::Free(other))) => Readable::Free(Permit {
+                cleared: permit.cleared.max(other.cleared),
+                ..permit
+            }),
+            (by_session, _) => by_session,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +312,39 @@ mod tests {
         assert_eq!(read_alone(&on, &session), Err(Some(day(2))));
         assert_eq!(read(&empty, &off, &session).unwrap(), Ok(None));
         assert_eq!(read_alone(&off, &session), Ok(None));
+    }
+
+    #[test]
+    fn readable_as_goes_by_marks_on_either_id() {
+        let of_transcript = |line: String| line.replace("local_1", "t1");
+        let read = |lines: &[String]| {
+            let [given, session] = ["t1", "local_1"].map(|id| Id::parse(id).unwrap());
+            let store = store(&[Some(lines)]);
+            let holding = Holding::in_store(&Ok(None), &store);
+            let stopped = stopped_on(&[2]);
+            let history = stopped.history();
+
+            match readable_as(Some(&store), &holding, &given, &session, &history).unwrap() {
+                Readable::Free(permit) => Ok(permit.cleared()),
+                Readable::Nothing(stopped) => Err(stopped.map(|stopped| stopped.first)),
+            }
+        };
+        let [earlier, later] = [cleared_on(3), cleared_on(5)];
+        let held = [switch_on(1), mark(2, "contaminated")];
+
+        for (on_session, on_given, expected) in [
+            (&earlier[..], &later[..], Ok(Some(day(5)))),
+            (&later, &earlier, Ok(Some(day(5)))),
+            (&earlier, &held, Err(Some(day(2)))),
+            (&held, &earlier, Err(Some(day(2)))),
+            // The stop that was cleared is in the transcript that was asked for, too.
+            (&earlier, &[], Ok(Some(day(3)))),
+        ] {
+            let on_given = on_given.iter().cloned().map(of_transcript);
+            let lines: Vec<String> = on_session.iter().cloned().chain(on_given).collect();
+
+            assert_eq!(read(&lines), expected);
+        }
     }
 
     #[test]

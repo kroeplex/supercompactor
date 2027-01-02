@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use clap::Args;
 use supercompactor::drive::state;
 use supercompactor::drive::state::StateDirectory;
@@ -58,6 +59,7 @@ impl StatesArguments {
             anyhow::anyhow!("{} names no session", state.path(state::SESSION).display())
         })?;
 
-        Ok(Id::parse(&session)?)
+        Id::parse(&session)
+            .with_context(|| format!("reading {}", state.path(state::SESSION).display()))
     }
 }

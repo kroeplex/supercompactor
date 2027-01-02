@@ -98,9 +98,40 @@ fn person(arguments: &DecideArguments) -> Result<OneLine, UsageError> {
     })
 }
 
+/// The session whose mark names the transcript `given`, as it does if a reply was stopped there.
+fn find_by_transcript(subject: &Subject, given: &Text, marks: &Marks<'_>) -> anyhow::Result<Text> {
+    let sessions: Vec<&Text> = marks
+        .sessions()
+        .into_iter()
+        .filter(|session| marks.transcripts(session).any(|named| named == given))
+        .collect();
+    let given = given.as_str();
+
+    match sessions[..] {
+        [session] => Ok(session.clone()),
+        [] => Err(anyhow::anyhow!(
+            "{subject} has no mark on {given}, and this computer knows no session by that ID. If \
+             it's a transcript's, pass the session's own."
+        )),
+        _ => {
+            let sessions: Vec<&str> = sessions.into_iter().map(Text::as_str).collect();
+
+            Err(anyhow::anyhow!(
+                "{given} is a transcript of several sessions, so say which one: {}",
+                sessions.join(", ")
+            ))
+        }
+    }
+}
+
 /// The name that the session's mark has for it. That's the one given if there's such a mark, as the
 /// session can be another computer's.
-fn name(environment: &Environment, given: &Text, marks: &Marks<'_>) -> Result<Text, SessionError> {
+fn name(
+    environment: &Environment,
+    subject: &Subject,
+    given: &Text,
+    marks: &Marks<'_>,
+) -> anyhow::Result<Text> {
     let is_name = marks.is_marked(given);
     let id = Id::parse(given.as_str()).ok().filter(|_| !is_name);
 
@@ -109,8 +140,9 @@ fn name(environment: &Environment, given: &Text, marks: &Marks<'_>) -> Result<Te
 
     match id.zip(records).map(|(id, records)| records.identify(&id)) {
         Some(Ok(session)) => Ok(scan::name(&session.id)),
-        None | Some(Err(SessionError::NoRecord { .. })) => Ok(given.clone()),
-        Some(Err(error)) => Err(error),
+        Some(Err(error)) if !matches!(error, SessionError::NoRecord { .. }) => Err(error)?,
+        _ if is_name => Ok(given.clone()),
+        _ => find_by_transcript(subject, given, marks),
     }
 }
 
@@ -142,7 +174,7 @@ pub fn run(
 
     let target = Target {
         subject: arguments.subject.clone(),
-        session: name(environment, &arguments.session, &marks)?,
+        session: name(environment, &arguments.subject, &arguments.session, &marks)?,
         reason: arguments.reason.clone(),
         seen: arguments.seen.clone(),
         since: arguments.since,

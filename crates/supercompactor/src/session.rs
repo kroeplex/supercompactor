@@ -266,7 +266,11 @@ fn session_with(place: &Place, transcript: &Id) -> Result<Option<Id>, Unreadable
             .windows(transcript.len())
             .any(|window| window == transcript);
 
-        has_it && Object::parse(&json).is_none_or(|object| object.get("sessionId").is_some())
+        let is_record =
+            || Object::parse(&json).is_some_and(|object| object.get("sessionId").is_some());
+
+        // One that was cut short can have lost the ID.
+        Value::parse(&json).is_none() || (has_it && is_record())
     };
 
     Ok(match session {
@@ -391,6 +395,18 @@ mod tests {
         };
 
         Records::of(&environment).unwrap().to_string()
+    }
+
+    /// Which session `records` has for this ID, or why it has none.
+    fn identify(records: &Path, text: &str) -> Result<String, SessionError> {
+        Records::Directory(records.to_path_buf())
+            .identify(&id(text))
+            .map(|session| session.id.to_string())
+    }
+
+    /// Writes the file `name` beside the records of the account `a`.
+    fn write_beside(records: &Path, name: &str, text: &str) -> PathBuf {
+        testing::write(&records.join("a/workspace").join(name), text)
     }
 
     #[test]
@@ -536,18 +552,6 @@ mod tests {
         assert!(matches!(nowhere, Err(SessionError::NoRecord { .. })));
     }
 
-    /// Which session `records` has for this ID, or why it has none.
-    fn identify(records: &Path, text: &str) -> Result<String, SessionError> {
-        Records::Directory(records.to_path_buf())
-            .identify(&id(text))
-            .map(|session| session.id.to_string())
-    }
-
-    /// Writes the file `name` beside the records of the account `a`.
-    fn write_beside(records: &Path, name: &str, text: &str) -> PathBuf {
-        testing::write(&records.join("a/workspace").join(name), text)
-    }
-
     #[test]
     fn identify_takes_the_apps_id_or_that_of_any_transcript() {
         let tree = tempfile::tempdir().unwrap();
@@ -635,12 +639,18 @@ mod tests {
 
         // The app keeps other files in the same place.
         write_beside(tree.path(), "scheduled.json", r#"{"runs": ["a1"]}"#);
+        write_beside(tree.path(), "pinned.json", r#"["a1"]"#);
         write_beside(tree.path(), "archived.idx", "a1");
 
         assert_eq!(identify(tree.path(), "a1").unwrap(), "local_1");
 
-        // One that names the transcript may be of another session that has it too.
-        for broken in [r#"{"sessionId": "local_2", "cliSessionId": "a1"#, "a1"] {
+        // A broken one may be of another session that has the transcript too, also if that's just
+        // what it has lost.
+        for broken in [
+            r#"{"sessionId": "local_2", "cliSessionId": "a1"#,
+            r#"{"sessionId": "#,
+            "",
+        ] {
             let path = write_beside(tree.path(), "local_2.json", broken);
 
             assert!(
@@ -652,9 +662,8 @@ mod tests {
             );
         }
 
-        write_beside(tree.path(), "local_2.json", r#"{"sessionId": "#);
-
-        assert_eq!(identify(tree.path(), "a1").unwrap(), "local_1");
+        // By the app's own ID, its record is all that's needed.
+        assert_eq!(identify(tree.path(), "local_1").unwrap(), "local_1");
     }
 
     #[test]

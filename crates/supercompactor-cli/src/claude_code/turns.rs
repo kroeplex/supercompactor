@@ -19,7 +19,8 @@ use supercompactor::turns;
 use supercompactor::turns::Request;
 use supercompactor::turns::Turns;
 
-use crate::claude_code::session::SessionArguments;
+use crate::claude_code::session::BySubject;
+use crate::claude_code::session::DirectoryArguments;
 use crate::output;
 use crate::usage;
 use crate::usage::StoreArguments;
@@ -30,8 +31,16 @@ fn parse_time(text: &str) -> Result<DateTime<Utc>, &'static str> {
 
 #[derive(Args, Debug)]
 pub struct TurnsArguments {
+    /// The session's ID in the desktop app, or that of one of its transcripts. --subject makes no
+    /// difference beside it.
+    #[arg(value_name = "SESSION", value_parser = Id::parse)]
+    id: Option<Id>,
+
     #[command(flatten)]
-    session: SessionArguments,
+    subject: BySubject,
+
+    #[command(flatten)]
+    directories: DirectoryArguments,
 
     /// The last message read.
     #[arg(long, value_name = "UUID")]
@@ -56,10 +65,12 @@ pub struct TurnsArguments {
 }
 
 impl TurnsArguments {
-    /// Reads what may be printed of the session, by the store if there's one.
+    /// Reads what may be printed of the session that was asked for as `given`, by the store if
+    /// there's one.
     fn judge<'a>(
         &self,
         environment: &Environment,
+        given: &Id,
         session: &Id,
         history: &'a History<'a>,
     ) -> anyhow::Result<Readable<'a>> {
@@ -67,11 +78,11 @@ impl TurnsArguments {
             let logs = store.all_logs()?;
             let holding = usage::read_holding(environment, &logs);
 
-            readable::readable(Some(&logs), &holding, session, history)
+            readable::readable_as(Some(&logs), &holding, given, session, history)
         } else {
             let holding = Holding::without_store(&usage::read_setting(environment));
 
-            readable::readable(None, &holding, session, history)
+            readable::readable_as(None, &holding, given, session, history)
         };
 
         Ok(readable?)
@@ -94,10 +105,11 @@ fn render(turns: &Turns) -> String {
 }
 
 pub fn run(arguments: &TurnsArguments, environment: &Environment) -> anyhow::Result<ExitCode> {
-    let (session, indexes) = arguments.session.read_indexes(environment)?;
+    let id = arguments.subject.id(environment, arguments.id.as_ref())?;
+    let (session, indexes) = arguments.directories.read_indexes(environment, &id)?;
     let history = History::of(&indexes);
 
-    let output = match arguments.judge(environment, &session.id, &history)? {
+    let output = match arguments.judge(environment, &id, &session.id, &history)? {
         Readable::Free(permit) => {
             let request = Request {
                 after: arguments.after.as_deref().map(MessageId::of),

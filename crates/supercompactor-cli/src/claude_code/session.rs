@@ -83,11 +83,11 @@ impl DirectoryArguments {
     }
 }
 
-/// A session that's known by its subject.
+/// A session that can be known by its subject.
 #[derive(Args, Debug)]
-pub struct SubjectArguments {
-    /// The subject whose session it is. Without a SESSION, that's the one that its state directory
-    /// names, and otherwise this makes no difference.
+pub struct BySubject {
+    /// The subject whose current session to take, as its state directory names it, in place of a
+    /// SESSION.
     #[arg(long, value_parser = usage::parse_subject)]
     subject: Option<Subject>,
 
@@ -95,8 +95,8 @@ pub struct SubjectArguments {
     states: StatesArguments,
 }
 
-impl SubjectArguments {
-    /// The ID that stands for the session if there's no other.
+impl BySubject {
+    /// The ID of the subject's current session.
     pub fn read_session(&self, environment: &Environment) -> anyhow::Result<Id> {
         let subject = self.subject.as_ref().ok_or_else(|| {
             UsageError("no session: pass its ID, or its subject with --subject".to_owned())
@@ -104,34 +104,31 @@ impl SubjectArguments {
 
         self.states.read_session(environment, subject)
     }
+
+    /// The ID that the session was `given` by, or else that of the subject's current one.
+    pub fn id(&self, environment: &Environment, given: Option<&Id>) -> anyhow::Result<Id> {
+        given.map_or_else(|| self.read_session(environment), |id| Ok(id.clone()))
+    }
 }
 
-/// A session, and where it's looked for.
+/// A session by its ID or its subject, and where it's looked for.
 #[derive(Args, Debug)]
 pub struct SessionArguments {
     /// The session's ID in the desktop app, or that of one of its transcripts.
-    #[arg(value_name = "SESSION", value_parser = Id::parse)]
+    #[arg(value_name = "SESSION", value_parser = Id::parse, conflicts_with = "subject")]
     id: Option<Id>,
 
     #[command(flatten)]
-    subject: SubjectArguments,
+    subject: BySubject,
 
     #[command(flatten)]
     directories: DirectoryArguments,
 }
 
 impl SessionArguments {
-    /// The ID of the session that's asked for, by whichever name.
-    fn id(&self, environment: &Environment) -> anyhow::Result<Id> {
-        match &self.id {
-            Some(id) => Ok(id.clone()),
-            None => self.subject.read_session(environment),
-        }
-    }
-
     /// The session, and a listing of the transcripts that there are.
     pub fn find(&self, environment: &Environment) -> anyhow::Result<(Session, Listing)> {
-        let id = self.id(environment)?;
+        let id = self.subject.id(environment, self.id.as_ref())?;
         let session = self.directories.identify(environment, &id)?;
         let listing = self.directories.projects(environment)?.list()?;
 
@@ -141,7 +138,8 @@ impl SessionArguments {
     /// Brings the indexes of the session's transcripts up to date, and gives them, the oldest
     /// first, with the session.
     pub fn read_indexes(&self, environment: &Environment) -> anyhow::Result<(Session, Vec<Index>)> {
-        self.directories
-            .read_indexes(environment, &self.id(environment)?)
+        let id = self.subject.id(environment, self.id.as_ref())?;
+
+        self.directories.read_indexes(environment, &id)
     }
 }

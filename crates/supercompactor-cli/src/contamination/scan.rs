@@ -86,18 +86,30 @@ impl ScanArguments {
         }
     }
 
-    /// The indexes of the session's transcripts, or none if it's on another machine.
+    /// Whether nothing on this machine goes by this ID, neither a session nor a transcript.
+    fn is_elsewhere(&self, environment: &Environment, id: &Id) -> anyhow::Result<bool> {
+        let session = self.directories.records(environment)?.find(id);
+        let listing = self.directories.projects(environment)?.list()?;
+        let transcript = listing.find(id)?;
+
+        Ok(matches!(session, Err(SessionError::NoRecord { .. }))
+            && transcript.path.is_none()
+            && transcript.subagents.is_empty())
+    }
+
+    /// The indexes of the transcripts of the session that `id` means, or none if that's on another
+    /// machine.
     fn read_indexes(
         &self,
         environment: &Environment,
+        id: &Id,
         session: anyhow::Result<Session>,
     ) -> anyhow::Result<Vec<Index>> {
-        session
-            .and_then(|session| self.directories.read_transcripts(environment, &session))
-            .or_else(|error| match error.downcast_ref() {
-                Some(SessionError::NoRecord { .. }) => Ok(Vec::new()),
-                _ => Err(error),
-            })
+        match session {
+            Ok(session) => self.directories.read_transcripts(environment, &session),
+            Err(_) if self.is_elsewhere(environment, id)? => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -115,7 +127,7 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
     let session = arguments.directories.identify(environment, &id);
 
     // Its marks go by the app's ID.
-    let session_id = session.as_ref().map_or(id, |session| session.id.clone());
+    let session_id = session.as_ref().map_or(&id, |session| &session.id).clone();
     let mut recorder = Recorder::new(
         &store,
         &listeners,
@@ -126,7 +138,7 @@ pub fn run(arguments: &ScanArguments, environment: &Environment) -> anyhow::Resu
     );
 
     let recorded = arguments
-        .read_indexes(environment, session)
+        .read_indexes(environment, &id, session)
         .and_then(|indexes| Ok(recorder.record(&History::of(&indexes), None)?));
     let (recorded, failure) = match recorded {
         Ok(recorded) => (recorded, None),

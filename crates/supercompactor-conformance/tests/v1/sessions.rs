@@ -146,6 +146,31 @@ fn decisions_are_on_the_session_by_a_transcripts_id_too() {
     });
 }
 
+/// A program that adds marks itself may know only a transcript's ID.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn session_is_held_by_a_mark_on_the_id_thats_given() {
+    Harness::test(|harness| {
+        let computer = moved_on(harness);
+        let store = ["--store", computer.store.name()];
+        let ask = |command| harness.run(&[&["claude-code", command, "t1"], &store[..]].concat());
+        let mark = serde_json::json!({"session": "t1", "topic": "contaminated_refusal_t1"});
+        computer.store.append(&[marks::mark("12:30", &mark)]);
+
+        ask("readable").assert_code(3);
+        assert!(!ask("turns").text().contains(SECRET));
+
+        computer.store.succeed(
+            &["contamination", "clear"],
+            &["--subject", "alpha", "--session", "t1", "--by", "Sam"],
+        );
+
+        // Only what comes after the clear may be read.
+        ask("readable").assert_code(4);
+        assert!(!ask("turns").text().contains(SECRET));
+    });
+}
+
 /// The app has no record of it on this computer then.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -196,6 +221,123 @@ fn session_isnt_guessed_from_a_transcript_that_another_one_has() {
     });
 }
 
+/// What's lost of a record could be that the session has this transcript.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn session_isnt_named_while_a_record_is_cut_short() {
+    for rest in ["", r#"{"sessionId":"local_2","cliSess"#] {
+        Harness::test(|harness| {
+            let computer = moved_on(harness);
+            computer
+                .store
+                .append(&[marks::mark("12:30", &serde_json::json!({}))]);
+            harness.write_session_text("Claude", "account", "local_2", rest);
+
+            for command in ["turns", "readable", "transcript", "stops"] {
+                harness.run(&["claude-code", command, "t1"]).assert_code(1);
+            }
+
+            let store = ["--subject", "alpha", "--session", "t1"];
+            let scanned = computer.store.run(&["contamination", "scan"], &store);
+            let store = [&store[..], &["--by", "Sam"]].concat();
+            let cleared = computer.store.run(&["contamination", "clear"], &store);
+
+            for finished in [scanned, cleared] {
+                let error = &finished.stderr;
+
+                finished.assert_code(1);
+                assert!(error.contains("local_2.json"), "{error}");
+            }
+
+            // The app's own ID needs no other session's record.
+            computer.assert_held(rest);
+        });
+    }
+}
+
+/// A scan passes for a session of another computer, but that's no reason to overlook one here.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn scan_passes_without_a_session_only_if_nothing_here_has_the_id() {
+    Harness::test(|harness| {
+        let computer = moved_on(harness);
+        let scan = |id| {
+            let arguments = ["--subject", "alpha", "--session", id];
+
+            computer.store.run(&["contamination", "scan"], &arguments)
+        };
+        harness.write_transcript("t3", &[session::stopped("r1", "12:30")]);
+
+        // All that's left of this one is a subagent's.
+        let removed = Session::with_transcript(harness, "local_6", "t4", &[]);
+        removed.write_subagent("agent", &[session::stopped("r2", "12:30")]);
+
+        for path in [
+            removed.path(),
+            harness.session_path("Claude", "account", "local_6"),
+        ] {
+            std::fs::remove_file(path).expect("removing it");
+        }
+
+        for here in ["t3", "t4"] {
+            scan(here).assert_code(1);
+        }
+
+        scan("local_9").assert_code(0);
+
+        harness.write_session_text("Claude", "account", "local_5", "");
+
+        scan("local_9").assert_code(0);
+        assert!(computer.store.stored_marks().is_empty());
+    });
+}
+
+/// A mark names the transcripts in which a reply was stopped, also of another computer's session.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn clear_finds_a_session_by_the_transcript_that_its_mark_names() {
+    Harness::test(|harness| {
+        let computer = moved_on(harness);
+        let mark_in = |session: &str| {
+            let mark = serde_json::json!({
+                "session": session,
+                "topic": format!("contaminated_refusal_{session}"),
+                "evidence": [marks::stop("r1", "12:30", "t7")],
+            });
+
+            computer.store.append(&[marks::mark("12:30", &mark)]);
+        };
+        let clear = |id| {
+            let arguments = ["--subject", "alpha", "--session", id, "--by", "Sam"];
+
+            computer.store.run(&["contamination", "clear"], &arguments)
+        };
+        mark_in("local_7");
+
+        let unknown = clear("t8");
+
+        unknown.assert_code(1);
+        assert!(unknown.stderr.contains("t8"), "{}", unknown.stderr);
+
+        clear("t7").assert_code(0);
+
+        assert_eq!(
+            computer::held(&computer.status("alpha")),
+            [("local_7", false)]
+        );
+
+        mark_in("local_8");
+        let several = clear("t7");
+
+        several.assert_code(1);
+        assert!(
+            several.stderr.contains("local_7, local_8"),
+            "{}",
+            several.stderr
+        );
+    });
+}
+
 /// Or a person is told that there's no mark, and takes the session for one that isn't held.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -243,9 +385,34 @@ fn session_has_to_be_said_in_some_way() {
         }
 
         computer.states.write("alpha", "session", "../local_1");
+        let finished = harness.run(&["claude-code", "turns", "--subject", "alpha"]);
 
-        harness
-            .run(&["claude-code", "turns", "--subject", "alpha"])
-            .assert_code(1);
+        finished.assert_code(1);
+        assert!(
+            finished.stderr.contains("alpha/session"),
+            "{}",
+            finished.stderr
+        );
+    });
+}
+
+/// The subject can be on another session by now.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn session_isnt_said_in_two_ways() {
+    Harness::test(|harness| {
+        moved_on(harness);
+        let run = |command| {
+            let arguments = ["claude-code", command, "local_1", "--subject", "beta"];
+
+            harness.run(&arguments)
+        };
+
+        for command in ["readable", "transcript", "stops"] {
+            run(command).assert_code(2);
+        }
+
+        // Programs from before 1.0 pass both.
+        run("turns").assert_code(0);
     });
 }
