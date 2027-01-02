@@ -85,12 +85,17 @@ enum Command {
     /// else ok. Below the table is what a person has to know: the marks on sessions, errors, what's
     /// missing, and what a session left open.
     ///
-    /// In the JSON, held says whether the subject's current session is held, and each of its marks
-    /// has the fields that contamination list has. Here, they also count what isn't recorded yet,
-    /// and what can't be read counts as held. A session can have several marks, for different
-    /// reasons or from different subjects. It's held if any of them holds it, and that one comes
-    /// first. To clear one, pass its session, reason and subject, and its digest as --seen. The
-    /// fields flags and note are for programs from before 1.0, and go in 1.1.
+    /// In the JSON, held says whether the subject's current session is held. If none is named on
+    /// this computer, held is true if any session of the subject is held or could be, and else
+    /// null. Before reading a session, ask claude-code readable, as only part of it may be read
+    /// once a person cleared it.
+    ///
+    /// Each of the subject's marks has the fields that contamination list has. Here, they also
+    /// count what isn't recorded yet, and what can't be read counts as held. A session can have
+    /// several marks, for different reasons or from different subjects. It's held if any of them
+    /// holds it, and that one comes first. To clear one, pass its session, reason and subject, and
+    /// its digest as --seen. The fields flags and note are for programs from before 1.0, and go in
+    /// 1.1.
     Status(status::StatusArguments),
 
     /// Copy stdin to stdout with keys and tokens blanked.

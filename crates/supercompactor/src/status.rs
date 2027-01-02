@@ -20,9 +20,11 @@ use crate::holding::Holding;
 use crate::index::cache::Cache;
 use crate::listing::ListedMark;
 use crate::log::AllLogs;
+use crate::marks::Overview;
 use crate::name::Subject;
 use crate::projects::Listing;
 use crate::projects::Projects;
+use crate::record::State;
 use crate::scan;
 use crate::secrets::Raw;
 use crate::session::Records;
@@ -98,8 +100,8 @@ pub struct Status {
     /// What its state directory says, if it has one.
     pub driving: Option<Driving>,
 
-    /// Whether its current session is held, if it has one. It is if there's no telling which one
-    /// that is.
+    /// Whether its current session is held. If none is named on this computer, it could be any, so
+    /// this is true if one of them is held or could be, and else `None`.
     pub is_held: Option<bool>,
 
     /// When its session's turns ended, if that can be read.
@@ -112,7 +114,8 @@ pub struct Status {
     pub last_record: Option<Moment>,
 
     /// The marks on its sessions: its own, and those of other subjects that hold one. Those that
-    /// hold their session come first, as a program may go by the first that it finds for a session.
+    /// hold their session come first, and the cleared ones last, as a program may go by the first
+    /// that it finds for a session.
     pub marks: Vec<ListedMark>,
 
     /// What's missing, can't be read, or needs an explanation.
@@ -209,11 +212,15 @@ impl Sources {
             .is_none_or(|driving| driving.current != Current::Unknown);
 
         let mut judged = self.judge(subject, current, is_known);
-        judged.marks.sort_by_key(|mark| !mark.overview.is_held);
+        judged.marks.sort_by_key(|mark| {
+            let Overview { state, is_held, .. } = &mark.overview;
+
+            (!is_held, *state == State::Cleared)
+        });
 
         let is_held = match session {
             Some(session) => Some(judged.is_held(&scan::name(session))),
-            None => (!is_known).then_some(true),
+            None => judged.is_any_held().then_some(true),
         };
         hide(&mut work, is_held == Some(true), judged.cleared);
 
@@ -257,7 +264,6 @@ mod tests {
     use crate::log::OfBranch;
     use crate::marks::Hold;
     use crate::projects::Projects;
-    use crate::record::State;
     use crate::record::Text;
     use crate::testing;
     use crate::time;
@@ -1019,6 +1025,68 @@ mod tests {
         assert_eq!(status.is_held, None);
         assert_eq!(marks(&status), [("local_2", State::Cleared, false, 1)]);
         assert_eq!(status.notes, ["no session file"]);
+    }
+
+    /// It could be the session that's current on another computer.
+    #[test]
+    fn check_holds_a_session_that_isnt_named_if_any_could_be_held() {
+        let unreadable = || "{".to_owned();
+        let standing = || mark(3, "local_2", "contaminated", "m9");
+        let cleared = || mark(3, "local_2", "cleared", "m9");
+
+        for (log, is_held) in [
+            (vec![standing()], Some(true)),
+            (vec![unreadable()], Some(true)),
+            (vec![cleared(), unreadable()], Some(true)),
+            (vec![cleared()], None),
+            (vec![], None),
+        ] {
+            let computer = Computer::new(&finished()).with_log("alpha", &log);
+            std::fs::remove_file(computer.path("states/alpha/session")).unwrap();
+
+            assert_eq!(computer.check().is_held, is_held, "{log:?}");
+        }
+    }
+
+    /// A program may go by the first one.
+    #[test]
+    fn check_puts_the_mark_that_holds_a_session_before_others_on_it() {
+        // Nobody decided on them, and only one is for a stop from since sessions are held.
+        let of_stop = |day: u32, message: &str, reason: &str, stopped: &str| {
+            mark(day, "local_1", "contaminated", message)
+                .replace(r#","by":"Ada""#, "")
+                .replace("refusal", reason)
+                .replace("12-02T12", stopped)
+        };
+        let log = [
+            of_stop(7, "m8", "refusal", "12-06T12"),
+            of_stop(8, "m9", "leak", "12-02T12"),
+        ];
+        let mut computer = Computer::new(&finished()).with_log("alpha", &log);
+        computer.setting = || Ok(time::parse("2026-12-05T00:00:00Z"));
+
+        let status = computer.check();
+        let reasons: Vec<(&str, bool)> = status
+            .marks
+            .iter()
+            .map(|mark| (mark.overview.reason.as_str(), mark.overview.is_held))
+            .collect();
+
+        assert_eq!(reasons, [("refusal", true), ("leak", false)]);
+    }
+
+    /// A person can still decide to hold the session for it.
+    #[test]
+    fn to_table_shows_a_mark_that_stands_beside_one_that_was_cleared() {
+        let standing = mark(3, "local_1", "contaminated", "m8").replace("refusal", "leak");
+        let cleared = mark(4, "local_1", "cleared", "m9");
+        let mut computer = Computer::new(&finished()).with_log("alpha", &[standing, cleared]);
+        computer.setting = || Ok(None);
+
+        let status = computer.check();
+
+        assert_eq!(status.is_held, Some(false));
+        assert!(to_table(&[status]).contains("marked (contaminated)"));
     }
 
     #[test]

@@ -51,6 +51,7 @@ fn status_holds_every_session_if_the_current_one_is_unknown() {
 
             assert_eq!(statuses[0]["subject"], "alpha", "{case}");
             assert!(statuses[0]["note"].is_string(), "{case}: {statuses}");
+            assert_eq!(statuses[0]["held"], true, "{case}");
             assert_eq!(
                 computer::held(&statuses[0]),
                 [("local_0", true), ("local_1", true)],
@@ -60,6 +61,33 @@ fn status_holds_every_session_if_the_current_one_is_unknown() {
             assert_eq!(computer::held(&statuses[1]), [], "{case}");
         });
     }
+}
+
+/// A subject that another computer drives has a session, only not one that's named here.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_says_whether_a_session_that_isnt_named_could_be_held() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let standing = serde_json::json!({
+            "subject": "beta",
+            "topic": "contaminated_refusal_local_9",
+            "session": "local_9",
+        });
+        let summary = serde_json::json!({"subject": "beta"});
+        computer
+            .store
+            .append(&[record::with(marks::summary("work", "12:30"), &summary)]);
+
+        let status = computer.status("beta");
+
+        assert!(status["session"].is_null(), "{status}");
+        assert!(status["held"].is_null(), "{status}");
+
+        computer.store.append(&[marks::mark("12:40", &standing)]);
+
+        assert_eq!(computer.status("beta")["held"], true);
+    });
 }
 
 /// The subject's directory names only the session it has now, but an earlier one may still be read.

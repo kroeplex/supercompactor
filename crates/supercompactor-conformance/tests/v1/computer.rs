@@ -73,11 +73,14 @@ fn assert_consistent(status: &serde_json::Value) {
     assert_eq!(by_first, by_any, "{status}");
     assert_eq!(held(status), flags, "{status}");
 
-    if let Some(session) = status["session"].as_str() {
-        let is_held = by_any.get(session).copied().unwrap_or_default();
+    let is_held = if let Some(session) = status["session"].as_str() {
+        Some(by_any.get(session).copied().unwrap_or_default())
+    } else {
+        // It could be any of them.
+        by_any.values().any(|&is_held| is_held).then_some(true)
+    };
 
-        assert_eq!(status["held"], is_held, "{status}");
-    }
+    assert_eq!(status["held"], serde_json::json!(is_held), "{status}");
 }
 
 /// The session `local_1`, its subject `alpha`, and the store that has a summary of it, on a
