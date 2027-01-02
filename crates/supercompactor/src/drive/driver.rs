@@ -34,8 +34,10 @@ impl Driven<'_> {
     fn back_off(&self, error: &WakeError, backoff: &mut Backoff) -> Result<(), StateError> {
         log::warn!("{}: {}", self.state().subject(), wake::describe(error));
 
-        if let Err(StateError::Gone(path)) = self.note_error(error) {
-            Err(StateError::Gone(path))?;
+        match self.note_error(error) {
+            Err(StateError::Gone(path)) => Err(StateError::Gone(path))?,
+            Err(error) => log::warn!("{}: {}", self.state().subject(), wake::describe(&error)),
+            Ok(()) => {}
         }
 
         let deadline = clock::now().saturating_add(backoff.take_delay());
@@ -59,7 +61,7 @@ impl Driven<'_> {
         loop {
             let followed = match self.wake() {
                 Ok(Woken::Done(seen)) => {
-                    self.locked.remove(state::ERROR)?;
+                    self.clear_error()?;
                     backoff.reset();
                     failures = 0;
 
@@ -380,7 +382,9 @@ mod tests {
 
             world.write(state::SESSION, "local_1");
             wait_until("it's read", || is_read(&world, "alpha"));
-            wait_until("nothing's wrong", || !world.has(state::ERROR));
+            wait_until("nothing's wrong", || {
+                !world.has(state::ERROR) && !world.has(state::FAILING_SINCE)
+            });
         });
     }
 
