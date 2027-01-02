@@ -200,8 +200,6 @@ pub fn list_each(
             let holds = marks.holds(&overview.session);
             let (mut transcripts, error) = origins.possible(&overview.session, &holds, sessions);
 
-            // What was only just found is in none of the logs yet.
-            transcripts.extend(marks.transcripts(&overview.session).cloned());
             transcripts.retain(|id| !id.is_unknown());
 
             (

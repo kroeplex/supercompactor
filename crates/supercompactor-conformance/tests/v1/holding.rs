@@ -6,6 +6,7 @@ use supercompactor_conformance::harness::Harness;
 use supercompactor_conformance::marks;
 use supercompactor_conformance::record;
 use supercompactor_conformance::session;
+use supercompactor_conformance::state::States;
 use supercompactor_conformance::store::Store;
 
 use crate::computer;
@@ -216,8 +217,8 @@ fn record_stays_hidden_that_was_made_while_another_subjects_mark_held_its_sessio
     });
 }
 
-/// Whether one of these marks, as `contamination list` has them, tells a program to leave out a
-/// record that `read` printed: it's from a hold, and from one of the mark's transcripts.
+/// Whether one of these marks, as `contamination list` and `status` have them, tells a program to
+/// leave out a record that `read` printed: it's from a hold, and from one of the mark's transcripts.
 fn is_dropped(record: &serde_json::Value, marks: &[serde_json::Value]) -> bool {
     // These are all in UTC and to the second, so their text has the same order.
     let written = record["time"].as_str();
@@ -234,25 +235,31 @@ fn is_dropped(record: &serde_json::Value, marks: &[serde_json::Value]) -> bool {
     })
 }
 
-/// A program that reads the records as they're stored has only the list to go by.
+/// A program that reads the records as they're stored has only the marks to go by.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
-fn list_has_a_program_drop_the_same_records_that_log_hides() {
+fn marks_have_a_program_drop_the_same_records_that_log_hides() {
     Harness::test(|harness| {
         harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
 
         let store = Store::new(harness);
         hold_for_beta(&store);
 
-        let marks = store.marks();
+        // The mark is one of `beta`'s.
+        let states = States::new(harness);
+        states.add_driven("beta", "local_9");
+        let status = states.status(&store, &["--subject", "beta"]).remove(0);
+        let in_status = status["marks"].as_array().expect("the marks are an array");
 
-        let kept = store
-            .read(&["--subject", "alpha"])
-            .iter()
-            .map(|entry| !is_dropped(&entry["record"], &marks))
-            .collect::<Vec<bool>>();
+        for marks in [&store.marks(), in_status] {
+            let kept = store
+                .read(&["--subject", "alpha"])
+                .iter()
+                .map(|entry| !is_dropped(&entry["record"], marks))
+                .collect::<Vec<bool>>();
 
-        assert_eq!(kept, AROUND_A_HOLD.map(|(_, is_shown)| is_shown));
+            assert_eq!(kept, AROUND_A_HOLD.map(|(_, is_shown)| is_shown));
+        }
     });
 }
 
