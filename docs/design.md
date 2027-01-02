@@ -386,7 +386,8 @@ in a task of its own:
 - **One writer:** a task holds an `flock` on `STATE/driver`, tried five times
   over a second, so a brief hold, such as `status` testing it, doesn't skip
   the directory. A directory whose lock stays held is skipped, and each reason
-  for skipping one is logged once.
+  for skipping one is logged once. Version 1.0 writes into the file when it let
+  go, so a task empties it once it has the lock.
 - **A wake** reads windows until one doesn't say there's more. Each reads the
   subject's records first: if the latest one on the branch checked out, whose
   writer this is, has a `source.after` equal to
@@ -412,10 +413,12 @@ in a task of its own:
 - **Failure:** a failed wake, or a wait that fails otherwise, writes the error
   and its time to `STATE/driver-error`, on one line, and retries after a delay
   doubling from 30 seconds (`--retry-delay`) up to an hour (`--max-retry-delay`).
-  A wake that succeeds removes the file. Every fifth failure in a row of the
-  same window logs an error. A failed call that's the account's also pauses
-  every call not yet started, queued ones included, by the same doubling, until
-  a call succeeds; failures during a pause don't lengthen it.
+  A wake that succeeds removes the file, and `STATE/driver-failing-since`, in
+  which version 1.0 keeps when the first failure in a row was. Every fifth
+  failure in a row of the same window logs an error. A failed call that's the
+  account's also pauses every call not yet started, queued ones included, by
+  the same doubling, until a call succeeds; failures during a pause don't
+  lengthen it.
 - **A call is retried only after a failure that's the account's,** which is
   temporary: Claude Code's own error for a login, quota, rate limit,
   overload, 502 or 503, or a connection that failed. A call the model's

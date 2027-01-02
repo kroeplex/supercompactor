@@ -11,6 +11,7 @@ from pathlib import Path
 from supercompactor import GitStore
 from supercompactor import _call
 from supercompactor import _drive
+from supercompactor import _lock
 from supercompactor import _record
 from supercompactor import _wait
 from tests._botwatch import FakeRun
@@ -455,8 +456,10 @@ async def test_Driver__drive_subject__skips_a_directory_another_driver_holds(
     fixture: Fixture,
 ) -> None:
     fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
+    (fixture.state / 'driver').write_text('the other one\'s\n')
     await fixture.driver.drive_subject(fixture.state)
-    assert _drive.is_driving(fixture.state)
+    assert _lock.is_driving(fixture.state)
+    assert (fixture.state / 'driver').read_text() == 'the other one\'s\n'
     assert not fixture.read_prompts()
     assert fixture.read_cursor() == 'a1'
 
@@ -496,7 +499,7 @@ async def test_Driver__drive_subject__stops_once_replaced(
     assert '--ack' not in first and second[-2:] == ['--ack', '7']
     fixture.driver.rescan()
     assert not [task for task in asyncio.all_tasks() if task.get_name() == 'alpha']
-    assert not _drive.is_driving(fixture.state)
+    assert not _lock.is_driving(fixture.state)
 
 
 async def test_Driver__drive_subject__re_arms_on_a_new_transcript(
@@ -527,6 +530,29 @@ async def test_Driver__drive_subject__clears_the_error_once_it_succeeds(
     assert len(await fixture.store.records('alpha')) == 1
 
 
+async def test_Driver__drive_subject__leaves_no_time_that_version_1_wrote(
+    mocker: pytest_mock.MockerFixture, fixture: Fixture
+) -> None:
+    """It would count for what this version did since."""
+    for name in ('driver', 'driver-failing-since'):
+        (fixture.state / name).write_text('2026-12-01T12:00:00Z\n')
+    fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
+    patch_botwatch(mocker, FakeRun(status=143))
+    await fixture.driver.drive_subject(fixture.state)
+    assert (fixture.state / 'driver').read_text() == ''
+    assert not (fixture.state / 'driver-failing-since').exists()
+
+
+async def test_Driver__drive_subject__drives_though_it_cant_remove_a_time(
+    mocker: pytest_mock.MockerFixture, fixture: Fixture
+) -> None:
+    (fixture.state / 'driver-failing-since').mkdir()
+    fixture.reply({'output': {'records': [make_model_record(at(3, 1))]}})
+    patch_botwatch(mocker, FakeRun(status=143))
+    await fixture.driver.drive_subject(fixture.state)
+    assert len(await fixture.store.records('alpha')) == 1
+
+
 async def test_Driver__drive_subject__reports_a_failure(tmp_path: Path) -> None:
     fixture = await make_fixture(
         tmp_path, TURNS, backoff_seconds=3600, max_backoff_seconds=3600
@@ -536,11 +562,11 @@ async def test_Driver__drive_subject__reports_a_failure(tmp_path: Path) -> None:
     await wait_for(fixture.state / 'driver-error')
     error = (fixture.state / 'driver-error').read_text()
     assert error.endswith(' the call exited 75: boom rate limit\n')
-    assert _drive.is_driving(fixture.state)
+    assert _lock.is_driving(fixture.state)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not _drive.is_driving(fixture.state)
+    assert not _lock.is_driving(fixture.state)
     assert fixture.read_cursor() == 'a1'
 
 
@@ -576,7 +602,7 @@ async def test_Driver__rescan(
     assert not {'beta', 'gamma'} & {task.get_name() for task in asyncio.all_tasks()}
     (fixture.state / 'driver.yaml').unlink()
     fixture.driver.rescan()
-    while _drive.is_driving(fixture.state):
+    while _lock.is_driving(fixture.state):
         await asyncio.sleep(0.01)
     (process,) = botwatch.processes
     assert (process.killed, process.reaped) == (True, True)
@@ -768,7 +794,7 @@ async def test_drive(mocker: pytest_mock.MockerFixture, tmp_path: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(await fixture.store.records('alpha')) == 1
-    assert not _drive.is_driving(fixture.state)
+    assert not _lock.is_driving(fixture.state)
 
 
 @pytest.mark.parametrize(
@@ -795,9 +821,9 @@ def test_read_config(tmp_path: Path) -> None:
 
 
 def test_is_driving(tmp_path: Path) -> None:
-    assert not _drive.is_driving(tmp_path)
+    assert not _lock.is_driving(tmp_path)
     (tmp_path / 'driver').write_text('')
-    assert not _drive.is_driving(tmp_path)
+    assert not _lock.is_driving(tmp_path)
 
 
 def test_make_watch_config() -> None:
