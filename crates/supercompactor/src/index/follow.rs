@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::files::Identity;
+use crate::files::OnDisk;
 use crate::files::Unreadable;
 use crate::index::again::Onward;
 use crate::index::digest;
@@ -79,7 +79,7 @@ fn check(file: &File, start: u64, pieces: &[(usize, u64)]) -> io::Result<()> {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Followed<F> {
     /// The file, as it was just before it was last read.
-    file: Identity,
+    file: OnDisk,
 
     /// The byte up to which it was read, where a line starts.
     read_to: u64,
@@ -114,14 +114,14 @@ impl<F: Findings> Followed<F> {
 
     /// Whether nothing has happened to the file since all of it was read.
     fn is_done(&self, metadata: &Metadata) -> bool {
-        let file = Identity::of(metadata);
+        let file = OnDisk::of(metadata);
 
         file.changed.is_some() && file == self.file && metadata.len() == self.read_to
     }
 
     /// Whether `file` still starts with what was read.
     fn is_same(&self, file: &File, metadata: &Metadata) -> io::Result<bool> {
-        Ok(self.file.is_file(&Identity::of(metadata))
+        Ok(OnDisk::of(metadata).inode == self.file.inode
             && self.read_to <= metadata.len()
             && digest_before(file, self.read_to)? == self.before)
     }
@@ -170,7 +170,7 @@ impl<F: Findings> Followed<F> {
             *self = Self::default();
         }
 
-        self.file = Identity::of(&metadata);
+        self.file = OnDisk::of(&metadata);
         self.read_lines(&file)
     }
 
@@ -303,6 +303,9 @@ mod tests {
         let (path, mut followed) = followed(&tree);
         let other = testing::write(&tree.path().join("other"), "{}\n{}\n");
         std::fs::rename(other, &path).unwrap();
+
+        // Not even the time tells them apart.
+        followed.file.changed = OnDisk::of(&path.metadata().unwrap()).changed;
 
         assert_eq!(followed.read_on(&path).unwrap(), 6);
         assert_eq!(followed.found().0.len(), 2);
