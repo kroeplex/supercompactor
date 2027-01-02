@@ -676,11 +676,6 @@ fn commands_say_if_another_log_leaves_since_when_open() {
     ] {
         commit_unreadable(directory);
 
-        assert_says(program(
-            directory,
-            &["contamination", "list", "--subject=alpha"],
-        ));
-
         for command in [
             scan(directory, TELL),
             decide(directory, "hold", &[]),
@@ -697,9 +692,15 @@ fn commands_say_if_another_log_leaves_since_when_open() {
         }
     }
 
-    // A broken line could be a mark on a session that they'd show something of, so then these fail.
-    assert_says(read_turns(directory));
-    assert_says(program(directory, &["snapshot", "--subject=alpha"]));
+    // A broken line could be a mark on a session that they'd show something of, or name another of
+    // its transcripts, so then these fail.
+    for command in [
+        read_turns(directory),
+        program(directory, &["snapshot", "--subject=alpha"]),
+        program(directory, &["contamination", "list", "--subject=alpha"]),
+    ] {
+        assert_says(command);
+    }
 }
 
 /// Programs from before marks had reasons take every mark for a stopped reply's.

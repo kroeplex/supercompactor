@@ -19,6 +19,7 @@ use crate::name::Slug;
 use crate::name::Subject;
 use crate::origin;
 use crate::origin::Origin;
+use crate::origin::Origins;
 use crate::record::Kind;
 use crate::record::LegibleMark;
 use crate::record::Record;
@@ -39,43 +40,47 @@ struct Held {
     /// Each time over which it was. They can overlap.
     holds: Vec<Hold>,
 
-    /// Its transcripts, as its marks and the records that were read from it name them.
-    named: BTreeSet<Text>,
+    /// Its transcripts, and those that could be.
+    transcripts: BTreeSet<Text>,
 
-    /// The transcripts that the app's records of it on this computer have.
-    recorded: Result<Vec<Text>, Arc<SessionError>>,
+    /// Why there can be more, if the app's records of it can't be read.
+    doubt: Option<Arc<SessionError>>,
 }
 
 impl Held {
-    /// Whether what's from `origin` was read from it while it was held, or could have been. That
-    /// goes by the transcript, as two sessions can have one in common. On a computer that it never
-    /// ran on, it could be any but those that are `claimed`.
-    fn has(&self, origin: &Origin, claimed: &BTreeSet<Text>) -> Result<bool, Arc<SessionError>> {
-        let transcript = &origin.transcript;
+    fn of(session: &Text, holds: Vec<Hold>, origins: &Origins, sessions: &Records) -> Self {
+        let (transcripts, error) = origins.possible(session, &holds, sessions);
 
+        // While there's a doubt, only those that are named are sure to be its.
+        let transcripts = if error.is_none() {
+            transcripts
+        } else {
+            origins.named(session)
+        };
+
+        Self {
+            holds,
+            transcripts,
+            doubt: error.map(Arc::new),
+        }
+    }
+
+    /// Whether what's from `origin` was read from it while it was held, or could have been. That
+    /// goes by the transcript, as two sessions can have one in common.
+    fn has(&self, origin: &Origin) -> Result<bool, Arc<SessionError>> {
         if !origin.is_during(&self.holds) {
             Ok(false)
-        } else if self.named.contains(transcript) {
+        } else if self.transcripts.contains(&origin.transcript) {
             Ok(true)
         } else {
-            // If the app's records can't be read, that only matters here, where they could tell
-            // something.
-            let recorded = self.recorded.as_ref().map_err(Arc::clone)?;
-
-            Ok(recorded.contains(transcript)
-                || (recorded.is_empty() && !claimed.contains(transcript)))
+            self.doubt.clone().map_or(Ok(false), Err)
         }
     }
 }
 
 /// The sessions that were held, by any subject's marks.
 #[derive(Debug)]
-pub struct HeldSessions {
-    sessions: BTreeMap<Text, Held>,
-
-    /// The transcripts of which some subject's record says whose they are.
-    claimed: BTreeSet<Text>,
-}
+pub struct HeldSessions(Vec<Held>);
 
 impl HeldSessions {
     /// Those that the marks in a store's `logs` held, on a machine with these `sessions`.
@@ -85,12 +90,11 @@ impl HeldSessions {
         sessions: &Records,
     ) -> Result<Self, Arc<UnreadableLog>> {
         let mut holds: BTreeMap<Text, Vec<Hold>> = BTreeMap::new();
-        let mut named: BTreeMap<Text, BTreeSet<Text>> = BTreeMap::new();
-        let mut claimed = BTreeSet::new();
 
         for log in logs.iter() {
-            // What's missing could be a mark.
-            let lines = log.whole()?;
+            // What's missing could be a mark, or say whose a transcript is.
+            log.whole()?;
+
             let marks = Marks::new(log, holding);
 
             for session in marks.sessions() {
@@ -98,47 +102,24 @@ impl HeldSessions {
                     .entry(session.clone())
                     .or_default()
                     .extend(marks.holds(session));
-
-                named
-                    .entry(session.clone())
-                    .or_default()
-                    .extend(marks.transcripts(session).cloned());
-            }
-
-            for origin in Origin::of(lines) {
-                if let Some(session) = origin.session {
-                    claimed.insert(origin.transcript.clone());
-                    named.entry(session).or_default().insert(origin.transcript);
-                }
             }
         }
 
-        holds.retain(|_, holds| !holds.is_empty());
+        let origins = Origins::of(logs);
 
-        let sessions = holds
+        let held = holds
             .into_iter()
-            .map(|(session, holds)| {
-                let held = Held {
-                    holds,
-                    named: named.remove(&session).unwrap_or_default(),
-                    recorded: origin::recorded(sessions, &session).map_err(Arc::new),
-                };
-
-                (session, held)
-            })
+            .filter(|(_, holds)| !holds.is_empty())
+            .map(|(session, holds)| Held::of(&session, holds, &origins, sessions))
             .collect();
 
-        Ok(Self { sessions, claimed })
+        Ok(Self(held))
     }
 
     /// Whether what's from `origin` was read from any of them while it was held, or could have
     /// been.
     fn have(&self, origin: &Origin) -> Result<bool, Arc<SessionError>> {
-        let answers = || {
-            self.sessions
-                .values()
-                .map(|held| held.has(origin, &self.claimed))
-        };
+        let answers = || self.0.iter().map(|held| held.has(origin));
 
         // One that's sure to have it settles it, whatever can't be told of the others.
         if answers().any(|has_it| matches!(has_it, Ok(true))) {
@@ -151,7 +132,7 @@ impl HeldSessions {
     /// Whether any was held when this line was written. If that can't be read, it could be from
     /// any time.
     fn were_held_at(&self, line: &LogLine) -> bool {
-        let mut holds = self.sessions.values().flat_map(|held| &held.holds);
+        let mut holds = self.0.iter().flat_map(|held| &held.holds);
 
         match log::written(line) {
             Some(time) => holds.any(|hold| hold.covers(time)),
@@ -230,9 +211,9 @@ impl<'a> Showings<'a> {
         let mut lines = Vec::new();
         let mut doubt = None;
 
-        for (index, line) in log.whole()?.iter().enumerate() {
+        for line in log.whole()? {
             // A mark says nothing of what was read, and its session has to show as held.
-            let origin = Origin::of_line(index, line).filter(|_| !is_mark(line));
+            let origin = Origin::of_line(line).filter(|_| !is_mark(line));
 
             let was_held = origin
                 .map_or(Ok(false), |origin| held.have(&origin))

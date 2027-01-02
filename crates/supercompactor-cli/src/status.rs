@@ -17,6 +17,7 @@ use supercompactor::index::cache::Cache;
 use supercompactor::json::Json;
 use supercompactor::log::AllLogs;
 use supercompactor::name::Subject;
+use supercompactor::origin::Origins;
 use supercompactor::projects::Projects;
 use supercompactor::secrets;
 use supercompactor::session::Records;
@@ -157,6 +158,7 @@ fn check(arguments: &StatusArguments, environment: &Environment) -> anyhow::Resu
 
     let sources = Sources {
         holding: usage::read_holding(environment, logs.as_ref().unwrap_or(&AllLogs::default())),
+        origins: logs.as_ref().map(Origins::of).unwrap_or_default(),
         logs,
         sessions: Records::of(environment)?,
         listing: projects.list(),

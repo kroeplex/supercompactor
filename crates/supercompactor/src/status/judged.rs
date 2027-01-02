@@ -14,11 +14,11 @@ use crate::log::Log;
 use crate::marks::Marks;
 use crate::marks::Overview;
 use crate::name::Subject;
-use crate::origin;
 use crate::origin::Origin;
 use crate::readable;
 use crate::readable::Permit;
 use crate::readable::Readable;
+use crate::readable::Untold;
 use crate::record::Text;
 use crate::scan;
 use crate::status::Sources;
@@ -90,6 +90,16 @@ impl Judged {
         self.is_doubtful || self.marks.iter().any(|mark| mark.overview.is_held)
     }
 
+    /// Notes why there's no telling whether a session is held, unless that's in the notes already,
+    /// as another session or the subject's own records had it.
+    fn note_unreadable(&mut self, error: &Untold) {
+        let note = error.to_string();
+
+        if !self.is_doubtful && !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
     /// Has `session` held, as it may have a mark that can't be read, or more to one.
     fn doubt(&mut self, session: &Text) {
         let mut is_marked = false;
@@ -140,7 +150,7 @@ impl Sources {
 
         let marks = Marks::new(log, &self.holding);
 
-        for (mut mark, error) in listing::list_each(log, &marks, &self.sessions, None) {
+        for (mut mark, error) in listing::list_each(&marks, &self.origins, &self.sessions, None) {
             let Overview {
                 session,
                 is_unreadable,
@@ -171,7 +181,9 @@ impl Sources {
         // What's found is only judged here. A scan records it.
         let _ = scan::scan(&mut found, session, history, None, self.now);
 
-        for (stopped, _) in listing::list_each(log, &found, &self.sessions, Some(&case.name)) {
+        let listed = listing::list_each(&found, &self.origins, &self.sessions, Some(&case.name));
+
+        for (stopped, _) in listed {
             hold(marks, stopped);
         }
     }
@@ -199,21 +211,16 @@ impl Sources {
         }
     }
 
-    /// Adds to each session that's held what else is its transcript, or could be, by the subject's
-    /// log. What holds it may be in none of the log's marks, or go further back than they do.
-    fn add_transcripts(&self, judged: &mut Judged, log: &Log) {
-        let (lines, _) = log.legible();
-        let origins = Origin::of(lines);
-        let marks = Marks::new(log, &self.holding);
-
+    /// Adds to each session that's held what else is its transcript, or could be. What holds it may
+    /// be in none of the marks in the store, or go further back than they do.
+    fn add_transcripts(&self, judged: &mut Judged) {
         let held = judged.marks.iter_mut().filter(|mark| mark.overview.is_held);
 
         for mark in held {
             let Overview { session, holds, .. } = &mark.overview;
 
             // If the app's records can't be read, that's why it's held, and is in the notes.
-            let (transcripts, _) =
-                origin::possible(session, holds, &origins, &marks, &self.sessions);
+            let (transcripts, _) = self.origins.possible(session, holds, &self.sessions);
 
             let known = transcripts.into_iter().filter(|id| !id.is_unknown());
             mark.transcripts.extend(known);
@@ -236,7 +243,7 @@ impl Sources {
             let recorded = Marks::new(log, &self.holding);
 
             let mut marks: Vec<ListedMark> =
-                listing::list_each(log, &recorded, &self.sessions, Some(name))
+                listing::list_each(&recorded, &self.origins, &self.sessions, Some(name))
                     .into_iter()
                     .map(|(mark, _)| mark)
                     .collect();
@@ -273,8 +280,7 @@ impl Sources {
         match &readable {
             Ok(Readable::Free(_)) => {}
             Ok(Readable::Nothing(_)) => self.add_others(judged, subject, case),
-            Err(_) if judged.is_held(&case.name) => {}
-            Err(error) => judged.notes.push(error.to_string()),
+            Err(error) => judged.note_unreadable(error),
         }
 
         let permit = match readable {
@@ -367,7 +373,7 @@ impl Sources {
 
         let current = current.map(|case| case.followed.session);
         self.judge_marked(&mut judged, logs, subject, log, current);
-        self.add_transcripts(&mut judged, log);
+        self.add_transcripts(&mut judged);
 
         judged
     }

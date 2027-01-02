@@ -10,6 +10,7 @@ use supercompactor::listing::ListedMark;
 use supercompactor::listing::Names;
 use supercompactor::name::Slug;
 use supercompactor::name::Subject;
+use supercompactor::origin::Origins;
 use supercompactor::secrets;
 use supercompactor::session::Records;
 use supercompactor::store::Store;
@@ -39,16 +40,20 @@ fn read_marks(
     environment: &Environment,
 ) -> anyhow::Result<Vec<(Subject, ListedMark)>> {
     let logs = store.all_logs()?;
+
+    for log in logs.iter() {
+        // What's missing could be a mark, or say whose a transcript is.
+        log.whole()?;
+    }
+
     let holding = usage::read_holding(environment, &logs);
+    let origins = Origins::of(&logs);
     let sessions = Records::of(environment)?;
     let mut marks = Vec::new();
 
     for subject in subjects {
         if let Some(log) = logs.get(&subject) {
-            // What's missing could be a mark.
-            log.whole()?;
-
-            let of_subject = listing::list(log, &holding, &sessions)?;
+            let of_subject = listing::list(log, &holding, &origins, &sessions)?;
             marks.extend(of_subject.into_iter().map(|mark| (subject.clone(), mark)));
         }
     }

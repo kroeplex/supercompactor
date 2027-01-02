@@ -22,6 +22,7 @@ use crate::listing::ListedMark;
 use crate::log::AllLogs;
 use crate::marks::Overview;
 use crate::name::Subject;
+use crate::origin::Origins;
 use crate::projects::Listing;
 use crate::projects::Projects;
 use crate::record::State;
@@ -65,6 +66,9 @@ pub struct Sources {
 
     /// Since when marked sessions are held, by those logs too.
     pub holding: Holding,
+
+    /// Whose the transcripts are, by those logs.
+    pub origins: Origins,
 
     pub sessions: Records,
     pub projects: Projects,
@@ -356,6 +360,7 @@ mod tests {
                     &(self.setting)(),
                     logs.as_ref().unwrap_or(&AllLogs::default()),
                 ),
+                origins: logs.as_ref().map(Origins::of).unwrap_or_default(),
                 logs,
                 sessions: Records::Directory(self.path("sessions")),
                 listing: self.listing.clone().map_or_else(|| projects.list(), Ok),
@@ -774,6 +779,24 @@ mod tests {
 
             assert!(listed.all(|overview| overview.evidence.len() == 1));
         }
+    }
+
+    /// What's missing could also say that another transcript is one of these sessions'.
+    #[test]
+    fn check_says_once_that_another_subjects_log_cant_be_read() {
+        let own = [
+            mark(3, "local_1", "contaminated", "m9"),
+            mark(3, "local_2", "contaminated", "m9"),
+        ];
+
+        let status = Computer::new(&finished())
+            .with_log("alpha", &own)
+            .with_log("beta", &["{".to_owned()])
+            .check();
+
+        let about = status.notes.iter().filter(|note| note.contains("line 1"));
+
+        assert_eq!(about.count(), 1, "{:?}", status.notes);
     }
 
     #[test]

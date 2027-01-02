@@ -16,8 +16,7 @@ use crate::marks::Marks;
 use crate::marks::Overview;
 use crate::marks::Step;
 use crate::name::Subject;
-use crate::origin;
-use crate::origin::Origin;
+use crate::origin::Origins;
 use crate::record::Evidence;
 use crate::record::Mark;
 use crate::record::State;
@@ -184,27 +183,25 @@ impl ListedMark {
     }
 }
 
-/// Each of `marks`, which are those of `log`, on a computer with these sessions, the one with the
-/// latest record first. If there's a `session`, only those on it are listed. Beside one of which
-/// not all transcripts may be known is why.
+/// Each of `marks` on a computer with these sessions, the one with the latest record first, where
+/// the store's logs say this of whose a transcript is. If there's a `session`, only those on it are
+/// listed. Beside one of which not all transcripts may be known is why.
 pub fn list_each(
-    log: &Log,
     marks: &Marks<'_>,
+    origins: &Origins,
     sessions: &Records,
     session: Option<&Text>,
 ) -> Vec<(ListedMark, Option<SessionError>)> {
-    let (lines, _) = log.legible();
-    let origins = Origin::of(lines);
-
     marks
         .overviews()
         .into_iter()
         .filter(|overview| session.is_none_or(|session| overview.session == *session))
         .map(|overview| {
             let holds = marks.holds(&overview.session);
-            let (mut transcripts, error) =
-                origin::possible(&overview.session, &holds, &origins, marks, sessions);
+            let (mut transcripts, error) = origins.possible(&overview.session, &holds, sessions);
 
+            // What was only just found is in none of the logs yet.
+            transcripts.extend(marks.transcripts(&overview.session).cloned());
             transcripts.retain(|id| !id.is_unknown());
 
             (
@@ -219,14 +216,16 @@ pub fn list_each(
         .collect()
 }
 
-/// The marks in `log` on a machine with these sessions, the one with the latest record first. If
-/// the log can't be read in full, each holds its session.
+/// The marks in `log` on a machine with these sessions, the one with the latest record first, where
+/// the store's logs say this of whose a transcript is. If the log can't be read in full, each holds
+/// its session.
 pub fn list(
     log: &Log,
     holding: &Holding,
+    origins: &Origins,
     sessions: &Records,
 ) -> Result<Vec<ListedMark>, SessionError> {
-    list_each(log, &Marks::new(log, holding), sessions, None)
+    list_each(&Marks::new(log, holding), origins, sessions, None)
         .into_iter()
         .map(|(mark, error)| error.map_or(Ok(mark), Err))
         .collect()
@@ -236,9 +235,11 @@ pub fn list(
 mod tests {
     use super::*;
 
+    use std::collections::BTreeMap;
     use std::slice;
 
     use crate::json::Object;
+    use crate::log::AllLogs;
     use crate::log::OfBranch;
     use crate::testing;
 
@@ -264,29 +265,44 @@ mod tests {
         record(time, "contaminated", &more)
     }
 
-    /// The log that has these lines.
-    fn log(lines: &[String]) -> Log {
-        Log::new(vec![OfBranch {
-            name: "the log".into(),
-            contents: Ok(lines.join("\n").into_bytes()),
-        }])
+    fn alpha() -> Subject {
+        Subject::parse("alpha").unwrap()
     }
 
-    /// The marks in `log` on a machine with these sessions, with holding switched on before all of
-    /// them.
-    fn list_with(log: &Log, sessions: &tempfile::TempDir) -> Result<Vec<ListedMark>, SessionError> {
+    /// The logs of a store in which `alpha` has these lines, and `beta` those.
+    fn store(alpha_lines: &[String], beta_lines: &[String]) -> AllLogs {
+        let log = |lines: &[String]| {
+            Log::new(vec![OfBranch {
+                name: "the log".into(),
+                contents: Ok(lines.join("\n").into_bytes()),
+            }])
+        };
+
+        AllLogs::new(BTreeMap::from([
+            (alpha(), log(alpha_lines)),
+            (Subject::parse("beta").unwrap(), log(beta_lines)),
+        ]))
+    }
+
+    /// The marks of `alpha` on a machine with these sessions, with holding switched on before all
+    /// of them.
+    fn list_with(
+        logs: &AllLogs,
+        sessions: &tempfile::TempDir,
+    ) -> Result<Vec<ListedMark>, SessionError> {
         let holding = testing::holding(Some(DateTime::UNIX_EPOCH));
 
         list(
-            log,
+            &logs.log(&alpha()),
             &holding,
+            &Origins::of(logs),
             &Records::Directory(sessions.path().to_path_buf()),
         )
     }
 
     /// The marks in a log with these lines, on a machine without sessions.
     fn listed(lines: &[String]) -> Vec<ListedMark> {
-        list_with(&log(lines), &tempfile::tempdir().unwrap()).unwrap()
+        list_with(&store(lines, &[]), &tempfile::tempdir().unwrap()).unwrap()
     }
 
     /// The only mark in a log with these lines.
@@ -397,11 +413,17 @@ mod tests {
     fn to_json_has_a_start_for_every_hold() {
         let stops = [stop("0001-01-01T00:00:00Z", "t-1")];
         let holding = testing::holding(Some(DateTime::<Utc>::MIN_UTC));
-        let log = log(&[mark("10:00:00", "s-1", "contaminated", &stops, "")]);
+        let logs = store(&[mark("10:00:00", "s-1", "contaminated", &stops, "")], &[]);
         let sessions = tempfile::tempdir().unwrap();
         let sessions = Records::Directory(sessions.path().to_path_buf());
 
-        let marks = list(&log, &holding, &sessions).unwrap();
+        let marks = list(
+            &logs.log(&alpha()),
+            &holding,
+            &Origins::of(&logs),
+            &sessions,
+        )
+        .unwrap();
 
         assert_eq!(
             field(&marks[0], "holds"),
@@ -567,13 +589,13 @@ mod tests {
             let source = format!(r#"{{"transcript":"{transcript}","session":"{session}"}}"#);
             record("09:00:00", "summary", &format!(r#","source":{source}"#))
         };
-        let log = log(&[
+        let lines = [
             summary("t-1", "s-1"),
             summary("t-5", "s-2"),
             mark("10:00:00", "s-1", "contaminated", &stops, ""),
-        ]);
+        ];
 
-        let marks = list_with(&log, &sessions).unwrap();
+        let marks = list_with(&store(&lines, &[]), &sessions).unwrap();
 
         assert_eq!(transcripts(&marks[0]), ["t-1", "t-2", "t-3", "t-4"]);
     }
@@ -586,7 +608,7 @@ mod tests {
         let read = |time: &str, source: &str| {
             record(time, "summary", &format!(r#","source":{{{source}}}"#))
         };
-        let log = log(&[
+        let lines = [
             read("07:59:59", r#""transcript":"t-2""#),
             read("08:00:00", r#""transcript":"t-3""#),
             read("09:00:00", r#""transcript":"t-4","session":"s-2""#),
@@ -598,17 +620,45 @@ mod tests {
                 &[stop("2026-12-01T09:00:00Z", "t-1")],
                 "",
             ),
-        ]);
+        ];
+        let logs = store(&lines, &[]);
 
-        let without = list_with(&log, &sessions).unwrap();
+        let without = list_with(&logs, &sessions).unwrap();
         testing::write(
             &sessions.path().join("account/workspace/s-1.json"),
             r#"{"sessionId":"s-1","cliSessionId":"t-1"}"#,
         );
-        let with = list_with(&log, &sessions).unwrap();
+        let with = list_with(&logs, &sessions).unwrap();
 
         assert_eq!(transcripts(&without[0]), ["t-1", "t-3"]);
         assert_eq!(transcripts(&with[0]), ["t-1"]);
+    }
+
+    /// Subjects can follow the same session, and a mark's reader has only this list to go by.
+    #[test]
+    fn list_goes_by_what_every_log_says_of_whose_a_transcript_is() {
+        let read =
+            |source: &str| record("09:00:00", "summary", &format!(r#","source":{{{source}}}"#));
+        let marked = |transcript: &str| {
+            let stops = [stop("2026-12-01T09:00:00Z", transcript)];
+
+            mark("10:00:00", "s-1", "contaminated", &stops, "")
+        };
+        let own = [
+            read(r#""transcript":"t-2""#),
+            read(r#""transcript":"t-3""#),
+            marked("t-1"),
+        ];
+        let other = [
+            read(r#""transcript":"t-3","session":"s-2""#),
+            read(r#""transcript":"t-4","session":"s-1""#),
+            read(r#""transcript":"t-5""#),
+            marked("t-6"),
+        ];
+
+        let marks = list_with(&store(&own, &other), &tempfile::tempdir().unwrap()).unwrap();
+
+        assert_eq!(transcripts(&marks[0]), ["t-1", "t-2", "t-4", "t-5", "t-6"]);
     }
 
     #[test]
@@ -617,8 +667,8 @@ mod tests {
         let path = sessions.path().join("account/workspace/s-1.json");
         testing::write(&path, "{");
 
-        let marked = log(&[mark("10:00:00", "s-1", "contaminated", &[], "")]);
-        let other = log(&[mark("10:00:00", "s-2", "contaminated", &[], "")]);
+        let marked = store(&[mark("10:00:00", "s-1", "contaminated", &[], "")], &[]);
+        let other = store(&[mark("10:00:00", "s-2", "contaminated", &[], "")], &[]);
 
         assert!(list_with(&marked, &sessions).is_err());
         assert_eq!(list_with(&other, &sessions).unwrap().len(), 1);

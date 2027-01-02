@@ -216,6 +216,66 @@ fn record_stays_hidden_that_was_made_while_another_subjects_mark_held_its_sessio
     });
 }
 
+/// Whether one of these marks, as `contamination list` has them, tells a program to leave out a
+/// record that `read` printed: it's from a hold, and from one of the mark's transcripts.
+fn is_dropped(record: &serde_json::Value, marks: &[serde_json::Value]) -> bool {
+    // These are all in UTC and to the second, so their text has the same order.
+    let written = record["time"].as_str();
+
+    marks.iter().any(|mark| {
+        let transcripts = mark["transcripts"].as_array().expect("it has transcripts");
+        let mut holds = mark["holds"].as_array().expect("it has holds").iter();
+
+        transcripts.contains(&record["source"]["transcript"])
+            && holds.any(|hold| {
+                written >= hold["start"].as_str()
+                    && (hold["end"].is_null() || written <= hold["end"].as_str())
+            })
+    })
+}
+
+/// A program that reads the records as they're stored has only the list to go by.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn list_has_a_program_drop_the_same_records_that_log_hides() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+
+        let store = Store::new(harness);
+        hold_for_beta(&store);
+
+        let marks = store.marks();
+
+        let kept = store
+            .read(&["--subject", "alpha"])
+            .iter()
+            .map(|entry| !is_dropped(&entry["record"], &marks))
+            .collect::<Vec<bool>>();
+
+        assert_eq!(kept, AROUND_A_HOLD.map(|(_, is_shown)| is_shown));
+    });
+}
+
+/// What's missing could say that another transcript is a held session's.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn list_fails_if_another_subjects_log_cant_be_read() {
+    Harness::test(|harness| {
+        let store = Store::new(harness);
+        hold_for_beta(&store);
+        let arguments = ["--subject", "beta"];
+
+        store
+            .run(&["contamination", "list"], &arguments)
+            .assert_code(0);
+        store.commit_log("alpha", r#"{"type": "contam"#);
+
+        store
+            .run(&["contamination", "list"], &arguments)
+            .assert_code(1);
+    });
+}
+
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn drive_sends_no_record_that_was_made_while_another_subjects_mark_held_its_session() {
