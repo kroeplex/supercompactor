@@ -7,5 +7,6 @@ Conventions and how to write a good issue: **[the shared issue tracker guide](ht
 
 | # | Title | Kind | Status |
 |---|---|---|---|
+| [0003](0003.md) | Rewrite supercompactor in Rust, reading each transcript once | RFC | Open |
 | [0002](0002.md) | Drive a summarizer with one stateless headless call per wake | RFC | Resolved |
 | [0001](0001.md) | Keep an orchestrator aware of many agent sessions through a summarizer per session, not turn reports | RFC | Open |
