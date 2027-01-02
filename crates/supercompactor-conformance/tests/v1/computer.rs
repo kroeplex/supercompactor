@@ -1,5 +1,7 @@
 //! A computer with a session of a subject, whose every word is recognized if a command prints it.
 
+use std::path::Path;
+
 use supercompactor_conformance::harness::Harness;
 use supercompactor_conformance::marks;
 use supercompactor_conformance::process::Finished;
@@ -119,6 +121,12 @@ impl<'a> Computer<'a> {
             assert!(!printed.contains(SECRET), "{case}: {printed}");
         }
     }
+}
+
+/// Puts a directory in the place of a file, which can't be read as one.
+pub fn replace(path: &Path) {
+    std::fs::remove_file(path).expect("removing a file");
+    std::fs::create_dir(path).expect("making a directory in its place");
 }
 
 /// The sessions that `status` has for a subject, and whether each is held.

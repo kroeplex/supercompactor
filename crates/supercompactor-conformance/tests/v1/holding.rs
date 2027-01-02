@@ -50,6 +50,29 @@ fn session_is_held_if_another_subjects_log_says_that_holding_is_on() {
     });
 }
 
+/// A log that says it, but not in a way that can be read, leaves open that it's since before any stop.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn marked_session_is_held_if_another_subjects_log_is_unclear_about_since_when() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        harness.set_env(marks::HOLDING, "");
+        let mark = marks::mark("12:02", &serde_json::json!({}));
+        computer.store.append(&[mark]);
+
+        assert!(!computer.is_held());
+
+        let switch_on = of_beta(marks::switch_on("soon"));
+        computer
+            .store
+            .commit_log("beta", &record::lines(&[switch_on]));
+        computer.assert_held("unclear");
+
+        assert!(computer.store.is_held());
+        assert!(!computer.store.shows("work"));
+    });
+}
+
 /// A session can move from one subject to another, and its mark stays in the earlier one's log.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
@@ -69,5 +92,30 @@ fn session_is_held_by_another_subjects_mark() {
                 .is_some_and(|note| note.contains("beta")),
             "{status}"
         );
+    });
+}
+
+/// The next scan for this subject records the stop anew.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn session_is_held_over_a_stop_that_was_cleared_for_another_subject_alone() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let stopped = session::stopped("r1", "12:04");
+        computer
+            .session
+            .write(&[computer::entries(), vec![stopped]].concat());
+        let cleared = serde_json::json!({
+            "state": "cleared",
+            "by": "Sam",
+            "evidence": [marks::stop("r1", "12:04", "t1")],
+        });
+        computer
+            .store
+            .append(&[of_beta(marks::mark("12:10", &cleared))]);
+
+        assert!(computer.is_held());
+        assert!(computer.store.has_change("local_1"));
+        computer.assert_held("after a scan");
     });
 }

@@ -14,10 +14,19 @@ use crate::computer::SECRET;
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn status_holds_every_session_if_the_current_one_is_unknown() {
-    for contents in ["", "../local_1"] {
+    for (case, contents) in [
+        ("empty", Some("")),
+        ("not an ID", Some("../local_1")),
+        ("unreadable", None),
+    ] {
         Harness::test(|harness| {
             let computer = Computer::new(harness);
-            computer.states.add_driven("alpha", contents);
+
+            match contents {
+                Some(contents) => computer.states.write("alpha", "session", contents),
+                None => computer::replace(&computer.states.path("alpha", "session")),
+            }
+
             computer.states.add_driven("beta", "local_2");
             Session::new(harness, "local_2", &[session::prompt("p2", "12:00", "Hi")]);
 
@@ -40,15 +49,15 @@ fn status_holds_every_session_if_the_current_one_is_unknown() {
 
             let statuses = finished.json();
 
-            assert_eq!(statuses[0]["subject"], "alpha", "{contents}");
-            assert!(statuses[0]["note"].is_string(), "{contents}: {statuses}");
+            assert_eq!(statuses[0]["subject"], "alpha", "{case}");
+            assert!(statuses[0]["note"].is_string(), "{case}: {statuses}");
             assert_eq!(
                 computer::held(&statuses[0]),
                 [("local_0", true), ("local_1", true)],
-                "{contents}"
+                "{case}"
             );
-            assert_eq!(statuses[1]["subject"], "beta", "{contents}");
-            assert_eq!(computer::held(&statuses[1]), [], "{contents}");
+            assert_eq!(statuses[1]["subject"], "beta", "{case}");
+            assert_eq!(computer::held(&statuses[1]), [], "{case}");
         });
     }
 }
@@ -88,6 +97,10 @@ fn status_judges_an_earlier_session_by_its_transcript() {
             session::stopped("r1", "12:01"),
             session::stopped("r2", "12:10"),
         ]);
+
+        assert!(is_held());
+
+        computer::replace(&session.path());
 
         assert!(is_held());
     });

@@ -504,7 +504,9 @@ mod tests {
             let locking = scope.spawn(|| state.lock().unwrap());
 
             std::thread::sleep(BETWEEN_TRIES / 2);
-            other.write(STOPPED, "for a reason").unwrap();
+
+            // `write` flushes it to the disk, which can take longer than the lock is tried for.
+            std::fs::write(state.path(STOPPED), "for a reason\n").unwrap();
             drop(other);
 
             assert!(matches!(locking.join().unwrap(), Locking::Stopped));

@@ -8,7 +8,7 @@ use supercompactor_conformance::process::Running;
 use supercompactor_conformance::store::Store;
 use supercompactor_conformance::variables;
 
-/// The Python ignores only those that name a directory.
+/// The Python ignores none of these.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn append_ignores_the_rest_of_gits_variables() {

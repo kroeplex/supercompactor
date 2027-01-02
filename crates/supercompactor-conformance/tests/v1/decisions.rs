@@ -157,6 +157,15 @@ fn clear_by_the_python_leaves_a_stop_that_it_does_not_list() {
 
             assert_eq!(store.is_held(), is_held, "{listed:?}");
             assert_eq!(store.shows("later"), !is_held, "{listed:?}");
+
+            // Whoever reads the `snapshot` learns that the mark still needs them.
+            let topic = "contaminated_refusal_local_1".to_owned();
+            let state = if is_held { "needs_user" } else { "dormant" };
+
+            assert!(
+                store.shown().contains(&(topic, state.to_owned())),
+                "{listed:?}"
+            );
         });
     }
 }
