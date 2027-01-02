@@ -89,7 +89,8 @@ enum Command {
     /// one that's behind, it's when the oldest turn that wasn't read had waited for --stale, so it
     /// moves on as turns are read. In the JSON, it's null if the time isn't known, as after a
     /// crash, or if nothing is wrong. A program that tells people of a state should tell them again
-    /// of the same one only if since has changed, and to a time after it last looked.
+    /// of the same one if since has changed, also to null, but not if it's a time from before the
+    /// program last looked.
     ///
     /// In the JSON, held says whether the subject's current session is held. If none is named on
     /// this computer, held is true if any session of the subject is held or could be, and else

@@ -256,8 +256,8 @@ fn status_has_a_digest_before_anything_is_recorded() {
     });
 }
 
-/// A program tells people of the same state again only if this has changed, and to a time after it
-/// last looked.
+/// A program tells people of the same state again if this has changed, but not if it's a time from
+/// before the program last looked.
 #[test]
 #[ignore = "needs SUPERCOMPACTOR_BIN"]
 fn status_says_since_when_a_subject_needs_a_person() {
