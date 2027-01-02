@@ -180,7 +180,9 @@ impl<'a> Marks<'a> {
             }
         }?;
 
-        let is_as_seen = (seen.is_none() || *seen == marks::digest_all(entries))
+        let is_as_seen = seen
+            .as_ref()
+            .is_none_or(|seen| seen.as_str() == marks::digest_all(entries))
             && (since.is_none() || *since == Moment::new(latest.time));
 
         if is_as_seen {
@@ -798,7 +800,7 @@ mod tests {
 
         let is_decided = |branches: &[&[String]]| {
             let target = Target {
-                seen: digest.clone(),
+                seen: Text::parse(&digest),
                 since: Some(moment("13:30")),
                 ..target()
             };

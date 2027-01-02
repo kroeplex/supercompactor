@@ -20,9 +20,11 @@ use crate::holding::Holding;
 use crate::index::cache::Cache;
 use crate::listing::ListedMark;
 use crate::log::AllLogs;
+use crate::marks::Overview;
 use crate::name::Subject;
 use crate::projects::Listing;
 use crate::projects::Projects;
+use crate::record::State;
 use crate::scan;
 use crate::secrets::Raw;
 use crate::session::Records;
@@ -98,6 +100,10 @@ pub struct Status {
     /// What its state directory says, if it has one.
     pub driving: Option<Driving>,
 
+    /// Whether its current session is held. If none is named on this computer, it could be any, so
+    /// this is true if one of them is held or could be, and else `None`.
+    pub is_held: Option<bool>,
+
     /// When its session's turns ended, if that can be read.
     pub times: Option<Times>,
 
@@ -107,7 +113,9 @@ pub struct Status {
     /// When its latest record was written.
     pub last_record: Option<Moment>,
 
-    /// The marks on its sessions.
+    /// The marks on its sessions: its own, and those of other subjects that hold one. Those that
+    /// hold their session come first, and the cleared ones last, as a program may go by the first
+    /// that it finds for a session.
     pub marks: Vec<ListedMark>,
 
     /// What's missing, can't be read, or needs an explanation.
@@ -121,6 +129,26 @@ impl Status {
         self.driving
             .as_ref()
             .is_some_and(|driving| driving.current == Current::Unknown)
+    }
+
+    /// One mark for each session, which has what every mark on it says.
+    fn joined_marks(&self) -> Vec<ListedMark> {
+        let mut joined: Vec<ListedMark> = Vec::new();
+
+        for mark in &self.marks {
+            let same = joined
+                .iter_mut()
+                .find(|same| same.overview.session == mark.overview.session);
+
+            if let Some(same) = same {
+                same.overview = same.overview.clone().joined_with(&mark.overview);
+                same.transcripts.extend(mark.transcripts.iter().cloned());
+            } else {
+                joined.push(mark.clone());
+            }
+        }
+
+        joined
     }
 }
 
@@ -183,10 +211,18 @@ impl Sources {
             .as_ref()
             .is_none_or(|driving| driving.current != Current::Unknown);
 
-        let judged = self.judge(subject, current, is_known);
+        let mut judged = self.judge(subject, current, is_known);
+        judged.marks.sort_by_key(|mark| {
+            let Overview { state, is_held, .. } = &mark.overview;
 
-        let is_held = session.is_some_and(|session| judged.is_held(&scan::name(session)));
-        hide(&mut work, is_held, judged.cleared);
+            (!is_held, *state == State::Cleared)
+        });
+
+        let is_held = match session {
+            Some(session) => Some(judged.is_held(&scan::name(session))),
+            None => judged.is_any_held().then_some(true),
+        };
+        hide(&mut work, is_held == Some(true), judged.cleared);
 
         // Two things can need the same file.
         let mut seen = BTreeSet::new();
@@ -198,6 +234,7 @@ impl Sources {
             subject: subject.clone(),
             condition: self.condition(driving.as_ref(), times.as_ref()),
             driving,
+            is_held,
             times,
             work,
             last_record: judged.last_record,
@@ -225,8 +262,8 @@ mod tests {
     use crate::holding::Setting;
     use crate::log::Log;
     use crate::log::OfBranch;
+    use crate::marks::Hold;
     use crate::projects::Projects;
-    use crate::record::State;
     use crate::record::Text;
     use crate::testing;
     use crate::time;
@@ -625,7 +662,13 @@ mod tests {
         let other = [mark(3, "local_2", "contaminated", "m2")];
         let status = computer(&stopped()).with_log("beta", &other).check();
 
-        assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
+        assert_eq!(
+            marks(&status),
+            [
+                ("local_2", State::Contaminated, true, 1),
+                ("local_2", State::Cleared, false, 1)
+            ]
+        );
         assert_eq!(
             status.notes,
             ["no cursor", "local_2 is held by a mark of beta"]
@@ -746,13 +789,16 @@ mod tests {
 
         assert_eq!(
             marks(&held.check()),
-            [("local_1", State::Contaminated, true, 1)]
+            [
+                ("local_1", State::Contaminated, true, 1),
+                ("local_1", State::Cleared, false, 1)
+            ]
         );
     }
 
     /// A program that looks for a session goes by the first entry that it finds.
     #[test]
-    fn check_lists_a_session_once_whoever_holds_it() {
+    fn joined_marks_has_a_session_once_whoever_holds_it() {
         let of_other = |day: u32, transcript: &str| {
             let evidence =
                 format!(r#""time":"2026-12-{day:02}T12:00:00Z","transcript":"{transcript}""#);
@@ -763,11 +809,20 @@ mod tests {
             )
         };
 
+        let check = |computer: &Computer| {
+            let status = computer.check();
+
+            Status {
+                marks: status.joined_marks(),
+                ..status
+            }
+        };
+
         let others = Computer::new(&finished())
             .with_log("beta", &[of_other(5, "t5")])
             .with_log("gamma", &[of_other(4, "t4")]);
 
-        let status = others.check();
+        let status = check(&others);
         let held = |status: &Status| {
             let mut marks = status.marks.iter();
 
@@ -796,7 +851,7 @@ mod tests {
 
         // What was recorded before the subject's own clear still isn't to be shown.
         let cleared = ["local_0", "local_1"].map(|session| mark(3, session, "cleared", "m2"));
-        let status = others.with_log("alpha", &cleared).check();
+        let status = check(&others.with_log("alpha", &cleared));
 
         assert_eq!(
             marks(&status),
@@ -817,18 +872,36 @@ mod tests {
             of_other(6, "t1"),
         ];
         let computer = Computer::new(&finished()).with_log("alpha", &of_subject);
-        let status = computer.with_log("beta", &[of_other(5, "t5")]).check();
+        let status = check(&computer.with_log("beta", &[of_other(5, "t5")]));
 
         assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 3)]);
         assert_eq!(holds(&status), [(2, Some(3)), (5, None), (6, None)]);
 
         // One of them may say more than can be read.
-        let status = Computer::new(&finished())
+        let unclear = Computer::new(&finished())
             .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
-            .with_log("beta", &[of_other(5, "t5").replace("refusal", "1 2")])
-            .check();
+            .with_log("beta", &[of_other(5, "t5").replace("refusal", "1 2")]);
 
-        assert!(held(&status).overview.is_unreadable);
+        assert!(held(&check(&unclear)).overview.is_unreadable);
+
+        // If there's no telling since when, that's so for both, and is said once.
+        let doubtful = Computer::new(&finished())
+            .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
+            .with_log("beta", &[of_other(5, "t5")]);
+        std::fs::remove_file(doubtful.path(TRANSCRIPT)).unwrap();
+        std::fs::create_dir(doubtful.path(TRANSCRIPT)).unwrap();
+
+        assert_eq!(held(&check(&doubtful)).overview.holds, [Hold::WHOLE]);
+
+        // Programs from before marks had reasons can't tell two of them apart.
+        let of_two_reasons = Computer::new(&finished())
+            .with_log("alpha", &[mark(3, "local_1", "cleared", "m2")])
+            .with_log("beta", &[of_other(5, "t5").replace("refusal", "leak")]);
+        let status = check(&of_two_reasons);
+
+        assert_eq!(marks(&status), [("local_1", State::Contaminated, true, 1)]);
+        assert_eq!(held(&status).overview.reason.as_str(), "leak");
+        assert_eq!(held(&status).overview.times().len(), 2);
     }
 
     /// A reader leaves out what was recorded from them during the hold.
@@ -926,12 +999,14 @@ mod tests {
         let session = computer.path("states/alpha/session");
 
         assert!(!computer.check().is_session_unknown());
+        assert_eq!(computer.check().is_held, Some(false));
 
         for text in [&b"local 1"[..], b"", b"local_\xff"] {
             std::fs::write(&session, text).unwrap();
             let status = computer.check();
 
             assert!(status.is_session_unknown(), "{text:?}");
+            assert_eq!(status.is_held, Some(true), "{text:?}");
             assert_eq!(status.notes.len(), 1, "{:?}", status.notes);
             assert_eq!(
                 marks(&status),
@@ -947,8 +1022,71 @@ mod tests {
         let status = computer.check();
 
         assert!(!status.is_session_unknown());
+        assert_eq!(status.is_held, None);
         assert_eq!(marks(&status), [("local_2", State::Cleared, false, 1)]);
         assert_eq!(status.notes, ["no session file"]);
+    }
+
+    /// It could be the session that's current on another computer.
+    #[test]
+    fn check_holds_a_session_that_isnt_named_if_any_could_be_held() {
+        let unreadable = || "{".to_owned();
+        let standing = || mark(3, "local_2", "contaminated", "m9");
+        let cleared = || mark(3, "local_2", "cleared", "m9");
+
+        for (log, is_held) in [
+            (vec![standing()], Some(true)),
+            (vec![unreadable()], Some(true)),
+            (vec![cleared(), unreadable()], Some(true)),
+            (vec![cleared()], None),
+            (vec![], None),
+        ] {
+            let computer = Computer::new(&finished()).with_log("alpha", &log);
+            std::fs::remove_file(computer.path("states/alpha/session")).unwrap();
+
+            assert_eq!(computer.check().is_held, is_held, "{log:?}");
+        }
+    }
+
+    /// A program may go by the first one.
+    #[test]
+    fn check_puts_the_mark_that_holds_a_session_before_others_on_it() {
+        // Nobody decided on them, and only one is for a stop from since sessions are held.
+        let of_stop = |day: u32, message: &str, reason: &str, stopped: &str| {
+            mark(day, "local_1", "contaminated", message)
+                .replace(r#","by":"Ada""#, "")
+                .replace("refusal", reason)
+                .replace("12-02T12", stopped)
+        };
+        let log = [
+            of_stop(7, "m8", "refusal", "12-06T12"),
+            of_stop(8, "m9", "leak", "12-02T12"),
+        ];
+        let mut computer = Computer::new(&finished()).with_log("alpha", &log);
+        computer.setting = || Ok(time::parse("2026-12-05T00:00:00Z"));
+
+        let status = computer.check();
+        let reasons: Vec<(&str, bool)> = status
+            .marks
+            .iter()
+            .map(|mark| (mark.overview.reason.as_str(), mark.overview.is_held))
+            .collect();
+
+        assert_eq!(reasons, [("refusal", true), ("leak", false)]);
+    }
+
+    /// A person can still decide to hold the session for it.
+    #[test]
+    fn to_table_shows_a_mark_that_stands_beside_one_that_was_cleared() {
+        let standing = mark(3, "local_1", "contaminated", "m8").replace("refusal", "leak");
+        let cleared = mark(4, "local_1", "cleared", "m9");
+        let mut computer = Computer::new(&finished()).with_log("alpha", &[standing, cleared]);
+        computer.setting = || Ok(None);
+
+        let status = computer.check();
+
+        assert_eq!(status.is_held, Some(false));
+        assert!(to_table(&[status]).contains("marked (contaminated)"));
     }
 
     #[test]
@@ -979,7 +1117,13 @@ mod tests {
         let computer = computer.with_log("beta", &[mark(3, "local_2", "contaminated", "m2")]);
         let status = computer.check();
 
-        assert_eq!(marks(&status), [("local_2", State::Contaminated, true, 1)]);
+        assert_eq!(
+            marks(&status),
+            [
+                ("local_2", State::Contaminated, true, 1),
+                ("local_2", State::Cleared, false, 1)
+            ]
+        );
         assert!(transcripts(&status.marks[0]).contains(&"t8"));
 
         let computer = computer.with_log("beta", &[]);

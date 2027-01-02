@@ -911,6 +911,18 @@ fn print_status(directory: &Path, options: &[&str]) -> (String, Option<i32>) {
     )
 }
 
+/// How many marks hold their session, by what `status` printed.
+fn count_held(printed: &str) -> usize {
+    let statuses: serde_json::Value = serde_json::from_str(printed).unwrap();
+    let statuses = statuses.as_array().unwrap();
+
+    statuses
+        .iter()
+        .flat_map(|status| status["marks"].as_array().unwrap())
+        .filter(|mark| mark["held"] == true)
+        .count()
+}
+
 /// Has `alpha` be the subject of `local_1`, whose transcript has these lines.
 fn add_session(directory: &Path, lines: &[&str]) {
     let records = if cfg!(target_os = "macos") {
@@ -959,7 +971,7 @@ fn status_holds_a_stopped_session_of_a_subject_without_a_log() {
         let (printed, status) = print_status(directory.path(), options);
 
         assert_eq!(status, Some(0));
-        assert_eq!(printed.matches(r#""held": true"#).count(), 1, "{printed}");
+        assert_eq!(count_held(&printed), 1, "{printed}");
     }
 }
 
@@ -982,7 +994,7 @@ fn status_goes_by_the_marks_of_subjects_it_doesnt_show() {
 
     let (printed, _) = print_status(directory.path(), &["--subject", "gamma"]);
 
-    assert_eq!(printed.matches(r#""held": true"#).count(), 1, "{printed}");
+    assert_eq!(count_held(&printed), 1, "{printed}");
     assert!(printed.contains("held by a mark of alpha"), "{printed}");
 }
 

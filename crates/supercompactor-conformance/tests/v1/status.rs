@@ -51,6 +51,7 @@ fn status_holds_every_session_if_the_current_one_is_unknown() {
 
             assert_eq!(statuses[0]["subject"], "alpha", "{case}");
             assert!(statuses[0]["note"].is_string(), "{case}: {statuses}");
+            assert_eq!(statuses[0]["held"], true, "{case}");
             assert_eq!(
                 computer::held(&statuses[0]),
                 [("local_0", true), ("local_1", true)],
@@ -60,6 +61,33 @@ fn status_holds_every_session_if_the_current_one_is_unknown() {
             assert_eq!(computer::held(&statuses[1]), [], "{case}");
         });
     }
+}
+
+/// A subject that another computer drives has a session, only not one that's named here.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_says_whether_a_session_that_isnt_named_could_be_held() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let standing = serde_json::json!({
+            "subject": "beta",
+            "topic": "contaminated_refusal_local_9",
+            "session": "local_9",
+        });
+        let summary = serde_json::json!({"subject": "beta"});
+        computer
+            .store
+            .append(&[record::with(marks::summary("work", "12:30"), &summary)]);
+
+        let status = computer.status("beta");
+
+        assert!(status["session"].is_null(), "{status}");
+        assert!(status["held"].is_null(), "{status}");
+
+        computer.store.append(&[marks::mark("12:40", &standing)]);
+
+        assert_eq!(computer.status("beta")["held"], true);
+    });
 }
 
 /// The subject's directory names only the session it has now, but an earlier one may still be read.
@@ -161,5 +189,95 @@ fn turns_hides_a_compactions_summary_after_a_clear() {
         turns.assert_code(0);
         assert!(turns.text().contains("All done"), "{}", turns.text());
         assert!(!turns.text().contains(SECRET), "{}", turns.text());
+    });
+}
+
+/// Programs take a mark by the same names as from `contamination list`, with the digest that shows
+/// what a person saw. Which subject to clear it for can be another one, or both.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_gives_marks_as_contamination_list_does() {
+    for subjects in [&["alpha"][..], &["beta"], &["alpha", "beta"]] {
+        Harness::test(|harness| {
+            let computer = Computer::new(harness);
+            let marks: Vec<serde_json::Value> = subjects
+                .iter()
+                .map(|subject| marks::mark("12:02", &serde_json::json!({"subject": subject})))
+                .collect();
+            computer.store.append(&marks);
+
+            let listed = computer
+                .store
+                .succeed(&["contamination", "list"], &["--json"])
+                .json();
+            let status = computer.status("alpha");
+
+            for (mark, subject) in listed.as_array().into_iter().flatten().zip(subjects) {
+                assert_eq!(mark["subject"], **subject);
+                assert!(mark["digest"].is_string(), "{listed}");
+            }
+
+            assert_eq!(status["marks"], listed);
+
+            // A person gets one line for the session, which has all of that.
+            assert_eq!(computer.table().matches("marked (").count(), 1);
+        });
+    }
+}
+
+/// What `status` showed of a mark is all that a clear by its digest may cover, also if nothing of
+/// it was recorded then.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_has_a_digest_before_anything_is_recorded() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+        let first = [computer::entries(), vec![session::stopped("r1", "12:04")]].concat();
+        computer.session.write(&first);
+
+        let status = computer.status("alpha");
+        let mark = &status["marks"][0];
+        let digest = mark["digest"].as_str().expect("a digest is text");
+        let clear = || computer.store.decide("clear", &["--seen", digest]);
+
+        assert_eq!(mark["evidence"][0]["message"], "r1");
+
+        clear().assert_code(1);
+
+        let second = session::stopped("r2", "12:05");
+        computer
+            .session
+            .write(&[first.clone(), vec![second]].concat());
+
+        assert!(computer.store.has_change("local_1"));
+
+        clear().assert_code(1);
+        computer.assert_held("after both");
+    });
+}
+
+/// `note` has them all in one text, for programs that know earlier versions.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn status_lists_what_there_is_to_note() {
+    Harness::test(|harness| {
+        let computer = Computer::new(harness);
+
+        assert_eq!(computer.status("alpha")["notes"], serde_json::json!([]));
+
+        let mark = marks::mark("12:02", &serde_json::json!({"subject": "beta"}));
+        computer.store.append(&[mark]);
+        std::fs::remove_file(computer.states.path("alpha", "cursor")).expect("removing the cursor");
+
+        let status = computer.status("alpha");
+        let notes: Vec<&str> = status["notes"]
+            .as_array()
+            .expect("the notes are an array")
+            .iter()
+            .map(|note| note.as_str().expect("a note is text"))
+            .collect();
+
+        assert_eq!(notes.len(), 2, "{status}");
+        assert_eq!(status["note"], notes.join("; "));
     });
 }

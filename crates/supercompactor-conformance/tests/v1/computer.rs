@@ -1,5 +1,6 @@
 //! A computer with a session of a subject, whose every word is recognized if a command prints it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use supercompactor_conformance::harness::Harness;
@@ -30,6 +31,56 @@ pub fn entries() -> Vec<serde_json::Value> {
         session::tool_result("m4", "12:02", "c2", &serde_json::json!(started)),
         session::reply("m5", "12:03", "Secret answer"),
     ]
+}
+
+/// The sessions that `status` has for a subject, and whether each is held.
+pub fn held(status: &serde_json::Value) -> Vec<(&str, bool)> {
+    let flags = status["flags"].as_array().expect("the flags are an array");
+    let mut held: Vec<(&str, bool)> = flags
+        .iter()
+        .map(|flag| {
+            let session = flag["session"].as_str().expect("a session is text");
+
+            (session, flag["held"] == true)
+        })
+        .collect();
+    held.sort_unstable();
+
+    held
+}
+
+/// Checks that a program finds each held session in what `status` says, whether it goes by the
+/// first mark on a session or by any, or by the `flags` of earlier versions, which are one for each
+/// session.
+#[track_caller]
+fn assert_consistent(status: &serde_json::Value) {
+    let mut by_first: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut by_any: BTreeMap<&str, bool> = BTreeMap::new();
+
+    for mark in status["marks"].as_array().expect("the marks are an array") {
+        let session = mark["session"].as_str().expect("a session is text");
+        let is_held = mark["held"] == true;
+
+        by_first.entry(session).or_insert(is_held);
+        *by_any.entry(session).or_default() |= is_held;
+    }
+
+    let flags: Vec<(&str, bool)> = by_any
+        .iter()
+        .map(|(&session, &is_held)| (session, is_held))
+        .collect();
+
+    assert_eq!(by_first, by_any, "{status}");
+    assert_eq!(held(status), flags, "{status}");
+
+    let is_held = if let Some(session) = status["session"].as_str() {
+        Some(by_any.get(session).copied().unwrap_or_default())
+    } else {
+        // It could be any of them.
+        by_any.values().any(|&is_held| is_held).then_some(true)
+    };
+
+    assert_eq!(status["held"], serde_json::json!(is_held), "{status}");
 }
 
 /// The session `local_1`, its subject `alpha`, and the store that has a summary of it, on a
@@ -88,9 +139,14 @@ impl<'a> Computer<'a> {
     /// What `status` says of `subject` as JSON.
     #[track_caller]
     pub fn status(&self, subject: &str) -> serde_json::Value {
-        self.states
+        let status = self
+            .states
             .status(&self.store, &["--subject", subject])
-            .remove(0)
+            .remove(0);
+
+        assert_consistent(&status);
+
+        status
     }
 
     /// The table that `status` prints.
@@ -106,12 +162,7 @@ impl<'a> Computer<'a> {
     /// Whether `status` has the session held.
     #[track_caller]
     pub fn is_held(&self) -> bool {
-        let status = self.status("alpha");
-        let flags = status["flags"].as_array().expect("the flags are an array");
-
-        flags
-            .iter()
-            .any(|flag| flag["session"] == "local_1" && flag["held"] == true)
+        held(&self.status("alpha")).contains(&("local_1", true))
     }
 
     /// Checks that `readable` doesn't let a program read the session, and says so by its exit
@@ -147,20 +198,4 @@ impl<'a> Computer<'a> {
 pub fn replace(path: &Path) {
     std::fs::remove_file(path).expect("removing a file");
     std::fs::create_dir(path).expect("making a directory in its place");
-}
-
-/// The sessions that `status` has for a subject, and whether each is held.
-pub fn held(status: &serde_json::Value) -> Vec<(&str, bool)> {
-    let flags = status["flags"].as_array().expect("the flags are an array");
-    let mut held: Vec<(&str, bool)> = flags
-        .iter()
-        .map(|flag| {
-            let session = flag["session"].as_str().expect("a session is text");
-
-            (session, flag["held"] == true)
-        })
-        .collect();
-    held.sort_unstable();
-
-    held
 }

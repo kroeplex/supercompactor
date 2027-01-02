@@ -59,8 +59,7 @@ impl<'a> Case<'a> {
 /// What a subject's log says, and its sessions' transcripts.
 #[derive(Clone, Debug, Default)]
 pub struct Judged {
-    /// The marks on its sessions, one for each session and reason. What holds one of them in other
-    /// subjects' logs is part of it.
+    /// The marks on its sessions: the subject's own, and those of other subjects that hold one.
     pub marks: Vec<ListedMark>,
 
     /// What can't be read, and which other subject a mark is of.
@@ -72,6 +71,10 @@ pub struct Judged {
     /// When a person last cleared the current session, if nothing holds it. What's from before that
     /// stays out of view.
     pub cleared: Option<DateTime<Utc>>,
+
+    /// Whether any session could be held, as the subject's records can't be read, or there's no
+    /// telling which one is current.
+    pub is_doubtful: bool,
 }
 
 impl Judged {
@@ -82,20 +85,9 @@ impl Judged {
             .any(|mark| mark.overview.session == *session && mark.overview.is_held)
     }
 
-    /// Adds the mark of another subject, which holds its session. If there's one for the same
-    /// reason, that one holds it from then on, as a program may go by the first that it finds.
-    fn add_other(&mut self, other: ListedMark) {
-        let listed = self.marks.iter_mut().find(|mark| {
-            mark.overview.session == other.overview.session
-                && mark.overview.reason == other.overview.reason
-        });
-
-        if let Some(mark) = listed {
-            mark.overview = mark.overview.clone().joined_with(&other.overview);
-            mark.transcripts.extend(other.transcripts);
-        } else {
-            self.marks.push(other);
-        }
+    /// Whether any session is held, or could be.
+    pub fn is_any_held(&self) -> bool {
+        self.is_doubtful || self.marks.iter().any(|mark| mark.overview.is_held)
     }
 
     /// Has `session` held, as it may have a mark that can't be read, or more to one.
@@ -113,6 +105,7 @@ impl Judged {
             self.marks.push(ListedMark {
                 overview: Overview::unknown(session.clone()),
                 transcripts: BTreeSet::new(),
+                other: None,
             });
         }
     }
@@ -254,7 +247,10 @@ impl Sources {
                 let note = format!("{} is held by a mark of {}", name.as_str(), other.as_str());
 
                 judged.notes.push(note);
-                judged.add_other(mark);
+                judged.marks.push(ListedMark {
+                    other: Some(other.clone()),
+                    ..mark
+                });
             }
         }
     }
@@ -356,11 +352,11 @@ impl Sources {
             .map(ToString::to_string)
             .or_else(|| unreadable.map(ToString::to_string));
 
-        let is_doubtful = why.is_some() || !is_known;
+        judged.is_doubtful = why.is_some() || !is_known;
         let note = why.map(|why| format!("records can't be read: {why}"));
         judged.notes.extend(note);
 
-        if is_doubtful {
+        if judged.is_doubtful {
             let current = current.as_ref().map(|case| &case.name);
             Self::doubt_all(&mut judged, log, current);
         }

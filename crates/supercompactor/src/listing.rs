@@ -85,6 +85,9 @@ pub struct ListedMark {
     /// The transcripts that are the session's, or could be. What was recorded from one over a hold
     /// is to stay out of view.
     pub transcripts: BTreeSet<Text>,
+
+    /// The subject whose log has it, if that's another one than it's listed for.
+    pub other: Option<Subject>,
 }
 
 impl ListedMark {
@@ -130,20 +133,15 @@ impl ListedMark {
                 &Json::array(evidence.iter().map(Evidence::to_json)),
             );
             json.add("unreadable", &Json::boolean(*is_unreadable));
-            json.add(
-                "digest",
-                &digest
-                    .as_ref()
-                    .map_or_else(Json::null, |digest| Json::text(digest.as_str())),
-            );
+            json.text("digest", digest);
         }
     }
 
-    /// The mark as JSON, which says that it's `subject`'s if there is one.
+    /// The mark as JSON, which says whose it is if it's listed for a subject.
     pub fn to_json(&self, subject: Option<&Subject>, names: Names) -> Json {
         let mut json = Builder::default();
 
-        if let Some(subject) = subject {
+        if let Some(subject) = self.other.as_ref().or(subject) {
             json.text("subject", subject.as_str());
         }
 
@@ -213,6 +211,7 @@ pub fn list_each(
                 ListedMark {
                     overview,
                     transcripts,
+                    other: None,
                 },
                 error,
             )
@@ -322,7 +321,6 @@ mod tests {
         ];
         let subject = Subject::parse("alpha").unwrap();
         let mark = only(&marks);
-        let digest = mark.overview.digest.clone().unwrap();
 
         assert_eq!(
             mark.to_json(Some(&subject), Names::Current).as_str(),
@@ -339,7 +337,7 @@ mod tests {
                 r#","time":"2026-12-01T09:00:00.5Z","transcript":"t-2","kind":"reply"}]"#,
                 r#","unreadable":false,"digest":"?"}"#,
             )
-            .replace('?', digest.as_str())
+            .replace('?', &mark.overview.digest)
         );
     }
 
