@@ -24,6 +24,7 @@ use crate::drive::state::StateDirectory;
 use crate::drive::state::StateError;
 use crate::drive::window;
 use crate::drive::window::Window;
+use crate::files::Place;
 use crate::files::Unreadable;
 use crate::history::History;
 use crate::holding;
@@ -45,6 +46,7 @@ use crate::record::Evidence;
 use crate::record::Extra;
 use crate::record::Record;
 use crate::record::Text;
+use crate::scan;
 use crate::scan::recorder::RecordError;
 use crate::scan::recorder::Recorder;
 use crate::session::SessionError;
@@ -243,6 +245,11 @@ impl Driven<'_> {
         Ok(Id::parse(&session)?)
     }
 
+    /// The subject's settings.
+    fn config(&self) -> Result<Config, WakeError> {
+        Ok(Config::parse(&self.state().config()?.unwrap_or_default())?)
+    }
+
     /// The last message that was read.
     pub fn cursor(&self) -> Result<Option<MessageId>, StateError> {
         let cursor = self.state().read(state::CURSOR)?;
@@ -289,11 +296,12 @@ impl Driven<'_> {
         Ok(())
     }
 
-    /// Takes in that everything up to `end` is read or passed over, for this reason.
-    pub fn move_cursor(&self, end: &str, reason: &str) -> Result<(), StateError> {
+    /// Takes in that everything up to `end` of this session is read or passed over, for this reason.
+    /// If the subject is another session by now, the cursor is for that one, and stays as it is.
+    pub fn move_cursor(&self, session: &Id, end: &str, reason: &str) -> Result<(), WakeError> {
         let cursor = self.state().read(state::CURSOR)?;
 
-        if cursor.as_deref() != Some(end) {
+        if cursor.as_deref() != Some(end) && self.session()? == *session {
             let mut json = Builder::default();
             json.text("time", &Moment::now().to_string());
             json.add(
@@ -318,26 +326,27 @@ impl Driven<'_> {
         }
     }
 
-    /// Goes on after the window that a call was on, for this reason.
-    fn leave_window(&self, reason: &str) -> Result<(), StateError> {
+    /// Goes on after the window of this session that a call was on, for this reason.
+    fn leave_window(&self, session: &Id, reason: &str) -> Result<(), WakeError> {
         if let Some(end) = self.state().read(state::CALLING)? {
-            self.move_cursor(&end, reason)?;
+            self.move_cursor(session, &end, reason)?;
         }
 
-        self.locked.remove(state::CALLING)
+        Ok(self.locked.remove(state::CALLING)?)
     }
 
-    /// Leaves the subject to a person, for a reason that has nothing of a window's text. Once
-    /// they remove the file that says so, it goes on after the window.
-    fn halt(&self, reason: &str) {
+    /// Leaves the subject to a person after a call on this session, for a reason that has nothing of a
+    /// window's text. Once they remove the file that says so, it goes on after the window.
+    fn halt(&self, session: &Id, reason: &str) {
         let subject = self.state().subject();
         let path = self.state().path(state::STOPPED);
 
         let halted = self
             .locked
             .write(state::STOPPED, &format!("{} {reason}", Moment::now()))
-            .and_then(|()| self.leave_window(reason))
-            .and_then(|()| self.locked.remove(state::ERROR));
+            .map_err(WakeError::from)
+            .and_then(|()| self.leave_window(session, reason))
+            .and_then(|()| Ok(self.locked.remove(state::ERROR)?));
 
         log::error!(
             "{subject}: stopped: {reason}; remove {} to go on after that",
@@ -360,7 +369,7 @@ impl Driven<'_> {
     /// gives the turn back first, and returns `None`.
     fn update_mark<'a>(
         &self,
-        config: &Config,
+        audience: &Text,
         session: &Id,
         history: &History<'_>,
         call: Option<&Evidence>,
@@ -376,7 +385,7 @@ impl Driven<'_> {
             &shared.options.listeners,
             subject,
             session,
-            config.main_audience(),
+            audience,
             &setting,
         );
 
@@ -430,6 +439,7 @@ impl Driven<'_> {
     fn keep(&self, asked: &Asked<'_>, called: Called) -> Result<(), StateError> {
         let outcome = Outcome {
             session: asked.session.clone(),
+            audience: asked.config.main_audience().clone(),
             is_backfill: asked.window.is_backfill(),
             called,
         };
@@ -508,6 +518,13 @@ impl Driven<'_> {
             }
 
             Err(CallError::Stopped) => {
+                // At once, as nothing else says so until the mark is in the store.
+                log::error!(
+                    "{}: the model's safeguards stopped the call on {}",
+                    self.state().subject(),
+                    self.place()?
+                );
+
                 let stop = stopped_call(asked.window, Moment::now());
                 self.keep(asked, Called::Stopped(Box::new(stop)))?;
 
@@ -526,11 +543,8 @@ impl Driven<'_> {
             }
 
             Err(error) => {
-                self.halt(&format!(
-                    "the call on {} failed: {}",
-                    self.place()?,
-                    describe(&error)
-                ));
+                let reason = format!("the call on {} failed: {}", self.place()?, describe(&error));
+                self.halt(asked.session, &reason);
 
                 Step::Woken(Woken::Halted)
             }
@@ -546,7 +560,11 @@ impl Driven<'_> {
 
     /// The end of a window whose records are in the store, but whose cursor wasn't saved, as after a
     /// crash of an earlier version.
-    fn find_resumed(&self, cursor: Option<&MessageId>) -> Result<Option<String>, WakeError> {
+    fn find_resumed(
+        &self,
+        session: &Id,
+        cursor: Option<&MessageId>,
+    ) -> Result<Option<String>, WakeError> {
         let latest = self
             .shared
             .options
@@ -555,9 +573,16 @@ impl Driven<'_> {
 
         let cursor = cursor.map(ToString::to_string);
         let is_cursor = |text: Option<&Text>| text.map(Text::as_str) == cursor.as_deref();
+        let name = scan::name(session);
 
         Ok(latest
             .and_then(|record| record.source)
+            .filter(|source| {
+                source
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| *session == name)
+            })
             .filter(|source| is_cursor(source.after.as_ref()) && !is_cursor(source.end.as_ref()))
             .and_then(|source| source.end)
             .map(|end| end.as_str().to_owned()))
@@ -571,30 +596,33 @@ impl Driven<'_> {
         Ok(times.oldest_unread.is_some())
     }
 
-    /// What follows once all that was to be read of this history is.
-    fn finish(&self, history: &History<'_>) -> Result<Step, WakeError> {
-        // A turn can have ended meanwhile.
-        Ok(if self.has_unread_turn(&self.session()?)? {
-            Step::More
-        } else {
-            Step::Woken(Woken::Done(Seen {
-                stops: history.stops().stops.len(),
-            }))
-        })
+    /// What follows once all that was to be read of this session is, by its history then.
+    fn finish(&self, session: &Id, history: &History<'_>) -> Result<Step, WakeError> {
+        // The subject can have moved to another session meanwhile, or a turn can have ended.
+        Ok(
+            if self.session()? != *session || self.has_unread_turn(session)? {
+                Step::More
+            } else {
+                Step::Woken(Woken::Done(Seen {
+                    stops: history.stops().stops.len(),
+                }))
+            },
+        )
     }
 
     /// Takes in that there's nothing to read up to `end`, for this reason, and tells what follows.
     fn pass_over(
         &self,
+        session: &Id,
         history: &History<'_>,
         end: Option<&MessageId>,
         reason: &str,
     ) -> Result<Step, WakeError> {
         if let Some(end) = end {
-            self.move_cursor(&end.to_string(), reason)?;
+            self.move_cursor(session, &end.to_string(), reason)?;
         }
 
-        self.finish(history)
+        self.finish(session, history)
     }
 
     /// Has the model summarize a window that may be read, if there's anything in it. Without a `turn`,
@@ -615,15 +643,20 @@ impl Driven<'_> {
             }
         } else if turns.more {
             if let Some(end) = &turns.cursor {
-                self.move_cursor(&end.to_string(), "nothing to read")?;
+                self.move_cursor(asked.session, &end.to_string(), "nothing to read")?;
             }
 
             Step::More
         } else if turns.cursor == asked.window.after {
             // What's left is from before a person cleared the session, and is never read.
-            self.pass_over(history, last.as_ref(), "from before a clear")?
+            self.pass_over(asked.session, history, last.as_ref(), "from before a clear")?
         } else {
-            self.pass_over(history, turns.cursor.as_ref(), "nothing to read")?
+            self.pass_over(
+                asked.session,
+                history,
+                turns.cursor.as_ref(),
+                "nothing to read",
+            )?
         })
     }
 
@@ -656,7 +689,7 @@ impl Driven<'_> {
 
                     let end = history.all().last().map(|last| last.id.clone());
 
-                    self.pass_over(history, end.as_ref(), "a hold")?
+                    self.pass_over(session, history, end.as_ref(), "a hold")?
                 }
 
                 Readable::Free(permit) => {
@@ -689,14 +722,14 @@ impl Driven<'_> {
         cursor: Option<&MessageId>,
         turn: Option<Turn<'_>>,
     ) -> Result<Step, WakeError> {
-        let config = Config::parse(&self.state().config()?.unwrap_or_default())?;
+        let config = self.config()?;
         let session = self.session()?;
         let indexes = self.read_indexes(&session)?;
         let history = History::of(&indexes);
 
         // Before anything else, as a call can take long, or stop the subject.
         let had_turn = turn.is_some();
-        let turn = self.update_mark(&config, &session, &history, None, turn)?;
+        let turn = self.update_mark(config.main_audience(), &session, &history, None, turn)?;
 
         Ok(if had_turn && turn.is_none() {
             // What was read is too old by now to make a call by it.
@@ -718,16 +751,23 @@ impl Driven<'_> {
                 extra: Extra::default(),
             };
 
+            // A mark that says nothing of whom it's for is better than none.
+            let audience = self
+                .config()
+                .map_or_else(|_| Text::unknown(), |config| config.main_audience().clone());
+
             Ok::<_, WakeError>(Outcome {
                 session: self.session()?,
+                audience,
                 is_backfill: false,
                 called: Called::Stopped(Box::new(stop)),
             })
         };
 
-        self.state()
-            .read(state::OUTCOME)?
-            .map(|text| Outcome::parse(&text).map_or_else(unknown, Ok))
+        // As bytes, since it can be cut off anywhere.
+        Place::new(&self.state().path(state::OUTCOME))
+            .read()?
+            .map(|json: Vec<u8>| Outcome::parse(&json).map_or_else(unknown, Ok))
             .transpose()
     }
 
@@ -755,18 +795,21 @@ impl Driven<'_> {
     /// Marks the session for a call that the model's safeguards stopped, and leaves the subject to a
     /// person.
     fn carry_out_stop(&self, outcome: &Outcome, stop: &Evidence) -> Result<Step, WakeError> {
-        let config = Config::parse(&self.state().config()?.unwrap_or_default())?;
+        let Outcome {
+            session, audience, ..
+        } = outcome;
         let place = self.place()?;
 
         // The stop counts even if the transcripts can't be read.
-        let indexes = self.read_indexes(&outcome.session).unwrap_or_default();
+        let indexes = self.read_indexes(session).unwrap_or_default();
         let history = History::of(&indexes);
 
-        self.update_mark(&config, &outcome.session, &history, Some(stop), None)?;
+        self.update_mark(audience, session, &history, Some(stop), None)?;
         self.locked.remove(state::OUTCOME)?;
-        self.halt(&format!(
-            "the model's safeguards stopped the call on {place}"
-        ));
+        self.halt(
+            session,
+            &format!("the model's safeguards stopped the call on {place}"),
+        );
 
         Ok(Step::Woken(Woken::Halted))
     }
@@ -778,25 +821,32 @@ impl Driven<'_> {
         records: &[Record],
         reason: &str,
     ) -> Result<Step, WakeError> {
-        let config = Config::parse(&self.state().config()?.unwrap_or_default())?;
-        let indexes = self.read_indexes(&outcome.session)?;
+        let Outcome {
+            session, audience, ..
+        } = outcome;
+
+        let indexes = match self.read_indexes(session) {
+            // It can have been deleted since, and this would be tried for good then.
+            Err(WakeError::Session(SessionError::NoRecord { .. })) => Vec::new(),
+            indexes => indexes?,
+        };
         let history = History::of(&indexes);
 
         // The session can have been stopped during the call, and then the mark has to be there
         // before the records are.
-        self.update_mark(&config, &outcome.session, &history, None, None)?;
+        self.update_mark(audience, session, &history, None, None)?;
 
         if !self.is_stored(records)? {
             self.append(records)?;
         }
 
-        self.leave_window(reason)?;
+        self.leave_window(session, reason)?;
         self.locked.remove(state::OUTCOME)?;
 
         if outcome.is_backfill {
             Ok(Step::More)
         } else {
-            self.finish(&history)
+            self.finish(session, &history)
         }
     }
 
@@ -824,15 +874,15 @@ impl Driven<'_> {
             // A person has stopped the subject meanwhile.
             Step::Woken(Woken::Halted)
         } else if state.has(state::CALLING)? {
-            self.halt("a call was cut off before it finished");
+            self.halt(&self.session()?, "a call was cut off before it finished");
 
             Step::Woken(Woken::Halted)
-        } else if let Some(end) = self.find_resumed(cursor.as_ref())? {
+        } else if let Some(end) = self.find_resumed(&self.session()?, cursor.as_ref())? {
             log::info!(
                 "{}: goes on after a window that's in the store already",
                 state.subject()
             );
-            self.move_cursor(&end, "records that were in the store")?;
+            self.move_cursor(&self.session()?, &end, "records that were in the store")?;
 
             Step::More
         } else {
@@ -1174,15 +1224,165 @@ mod tests {
         assert!(!world.has(state::OUTCOME) && !world.has(state::CALLING));
     }
 
+    /// Breaks the settings, or removes them.
+    const SPOILS: [fn(&World); 2] = [
+        |world| world.write(state::CONFIG, "audience: none"),
+        |world| world.remove(state::CONFIG),
+    ];
+
+    #[test]
+    fn wake_marks_a_stopped_call_though_the_settings_are_gone() {
+        for spoil in SPOILS {
+            let world = world(&turns(), "sleep 0.5; exit 77");
+
+            let woken = world.wake_while(|| spoil(&world));
+
+            assert!(matches!(woken, Ok(Woken::Halted)), "{woken:?}");
+            assert_eq!(world.marked(), [["call"]]);
+            assert_eq!(world.stored()[0].audience.as_str(), "team");
+        }
+    }
+
+    #[test]
+    fn wake_stores_an_answer_though_the_settings_are_gone() {
+        for spoil in SPOILS {
+            let world = world(&turns(), &format!("sleep 0.5; {}", answer("")));
+
+            let _ = world.wake_while(|| spoil(&world));
+
+            assert_eq!(world.stored().len(), 1);
+            assert_eq!(world.read(state::CURSOR).as_deref(), Some("m4"));
+        }
+    }
+
     #[test]
     fn wake_marks_the_session_if_it_cant_tell_what_came_of_a_call() {
-        let world = world(&turns(), NOTHING);
-        world.write(state::CALLING, "m4");
-        world.write(state::OUTCOME, r#"{"session":"local_1","rec"#);
+        let cut_off: [&[u8]; 4] = [
+            b"",
+            b"\n",
+            br#"{"session":"local_1","rec"#,
+            b"{\"session\":\"\xc3",
+        ];
 
-        assert!(matches!(world.wake(), Ok(Woken::Halted)));
+        for json in cut_off {
+            for is_spoilt in [false, true] {
+                let world = world(&turns(), NOTHING);
+                world.write(state::CALLING, "m4");
+                std::fs::write(world.state().path(state::OUTCOME), json).unwrap();
+
+                if is_spoilt {
+                    world.remove(state::CONFIG);
+                }
+
+                assert!(matches!(world.wake(), Ok(Woken::Halted)), "{json:?}");
+                assert_eq!(world.marked(), [["call"]], "{json:?}");
+                assert_eq!(world.prompts(), [""; 0]);
+            }
+        }
+    }
+
+    /// Has the subject be the session `local_2`, whose turns have `n1` to `n4`.
+    fn move_on(world: &World) {
+        let lines = [
+            prompt("n1", 1),
+            last_reply("n2", 1),
+            prompt("n3", 2),
+            last_reply("n4", 2),
+        ];
+
+        crate::testing::write(
+            &world.path("projects/p/t2.jsonl"),
+            &(lines.join("\n") + "\n"),
+        );
+        crate::testing::write(
+            &world.path("records/a/b/local_2.json"),
+            r#"{"sessionId": "local_2", "cliSessionId": "t2"}"#,
+        );
+        world.write(state::SESSION, "local_2");
+    }
+
+    #[test]
+    fn wake_goes_on_in_another_session_that_its_moved_to_during_a_call() {
+        let answer = format!("sleep 0.5; {}", answer(""));
+
+        // Without a cursor of its own, all of it is new. And with one, only what follows.
+        for (cursor, turns_read) in [(None, 2), (Some("n2"), 1)] {
+            let world = world(&turns(), &answer);
+
+            let woken = world.wake_while(|| {
+                move_on(&world);
+
+                if let Some(cursor) = cursor {
+                    world.write(state::CURSOR, cursor);
+                }
+            });
+
+            assert!(is_done(&woken), "{woken:?}");
+            assert_eq!(world.read(state::CURSOR).as_deref(), Some("n4"));
+            assert_eq!(world.stored().len(), 2);
+
+            // The last session's window is no reason to move it.
+            assert_eq!(world.read(state::MOVES).unwrap().lines().count(), 1);
+
+            let prompts = world.prompts();
+
+            assert_eq!(prompts.len(), 2);
+            assert_eq!(prompts[1].matches("Ship it.").count(), turns_read);
+        }
+    }
+
+    #[test]
+    fn wake_marks_a_stopped_call_though_the_sessions_record_is_gone() {
+        let world = world(&turns(), "sleep 0.5; exit 77");
+        let record = world.path("records/a/b/local_1.json");
+
+        let woken = world.wake_while(|| std::fs::remove_file(&record).unwrap());
+
+        assert!(matches!(woken, Ok(Woken::Halted)), "{woken:?}");
         assert_eq!(world.marked(), [["call"]]);
-        assert_eq!(world.prompts(), [""; 0]);
+    }
+
+    #[test]
+    fn wake_reads_all_there_is_of_a_long_turn_that_goes_on() {
+        let mut world = world(&turns_and(&[prompt("m5", 3), prompt("m6", 3)]), NOTHING);
+        world.options.max_chars = 40;
+
+        assert!(is_done(&world.wake()));
+        assert_eq!(world.read(state::CURSOR).as_deref(), Some("m6"));
+        assert_eq!(world.prompts().len(), 3);
+    }
+
+    #[test]
+    fn wake_stores_no_answer_while_it_cant_look_for_a_stop() {
+        let world = world(&turns(), &format!("sleep 0.5; {}", answer("")));
+        let record = world.path("records/a/b/local_1.json");
+        let good = std::fs::read_to_string(&record).unwrap();
+
+        let woken = world.wake_while(|| {
+            crate::testing::write(&record, "{");
+        });
+
+        assert!(matches!(woken, Err(WakeError::Session(_))), "{woken:?}");
+        assert_eq!(world.stored().len(), 0);
+
+        crate::testing::write(&record, &good);
+
+        assert!(is_done(&world.wake()));
+        assert_eq!((world.stored().len(), world.prompts().len()), (1, 1));
+    }
+
+    #[test]
+    fn wake_stores_an_answer_though_the_sessions_record_is_gone() {
+        let world = world(&turns(), &format!("sleep 0.5; {}", answer("")));
+
+        let woken = world.wake_while(|| {
+            move_on(&world);
+            std::fs::remove_file(world.path("records/a/b/local_1.json")).unwrap();
+        });
+
+        assert!(is_done(&woken), "{woken:?}");
+        assert_eq!((world.stored().len(), world.prompts().len()), (2, 2));
+        assert!(!world.has(state::OUTCOME));
     }
 
     #[test]

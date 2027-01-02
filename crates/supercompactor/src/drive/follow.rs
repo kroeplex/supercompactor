@@ -224,7 +224,7 @@ impl Driven<'_> {
         };
 
         if let Some(end) = &end {
-            self.move_cursor(&end.to_string(), "a routine turn")?;
+            self.move_cursor(session, &end.to_string(), "a routine turn")?;
         }
 
         Ok(end.is_some())
