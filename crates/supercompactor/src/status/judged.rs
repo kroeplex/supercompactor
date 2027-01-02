@@ -212,9 +212,8 @@ impl Sources {
             let Overview { session, holds, .. } = &mark.overview;
 
             // If the app's records can't be read, that's why it's held, and is in the notes.
-            let recorded = origin::recorded(&self.sessions, session).unwrap_or_default();
-            let of_marks = marks.transcripts(session);
-            let transcripts = origin::possible(session, holds, &origins, of_marks, &recorded);
+            let (transcripts, _) =
+                origin::possible(session, holds, &origins, &marks, &self.sessions);
 
             let known = transcripts.into_iter().filter(|id| !id.is_unknown());
             mark.transcripts.extend(known);

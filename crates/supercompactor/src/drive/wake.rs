@@ -56,7 +56,6 @@ use crate::store::StoreError;
 use crate::time::Moment;
 use crate::turns::message;
 use crate::view::HeldSessions;
-use crate::view::UnreadableView;
 use crate::view::View;
 
 /// An error and what caused it, on one line.
@@ -103,9 +102,6 @@ pub enum WakeError {
 
     #[error(transparent)]
     Record(#[from] RecordError),
-
-    #[error(transparent)]
-    View(#[from] UnreadableView),
 
     #[error(transparent)]
     Untold(#[from] Untold),
@@ -449,12 +445,15 @@ impl Driven<'_> {
         }
     }
 
-    /// What the model is told. Nothing of the subject's records is in it that was read while the
-    /// session was held.
+    /// What the model is told. Nothing of the subject's records is in it that was read from a
+    /// session while that was held, or that could have been.
     fn prompt(&self, asked: &Asked<'_>) -> Result<String, WakeError> {
         let (subject, options) = (self.state().subject(), self.shared.options);
         let held = HeldSessions::of(asked.logs, asked.holding, &options.records)?;
         let view = View::new(subject.clone(), &asked.logs.log(subject), &held)?;
+        let doubt = view.doubt.as_ref().map(ToString::to_string);
+
+        self.shared.note_lack(subject, doubt.as_deref());
 
         let topics = Snapshot::new(&view, None).map_or_else(Vec::new, |snapshot| snapshot.topics);
 
@@ -1732,6 +1731,39 @@ mod tests {
             assert!(is_done(&driven.wake()));
             assert_eq!(driven.shared.in_doubt.get("alpha"), None);
         });
+    }
+
+    /// The app's record could say that it's from a transcript of the other session.
+    #[test]
+    fn wake_says_if_the_model_isnt_told_of_what_could_be_from_a_hold() {
+        let mut world = world(&turns(), NOTHING);
+        world.options.environment.variable = testing::held;
+        let broken = world.path("records/a/b/local_7.json");
+        std::fs::write(&broken, "{").unwrap();
+
+        world.commit_log(
+            "alpha",
+            r#"{"time":"2026-12-01T13:00:00Z","subject":"alpha","type":"summary","topic":"notes","title":"Notes","text":"Took notes.","audience":"team","source":{"transcript":"t5"}}"#,
+        );
+        world.commit_log(
+            "beta",
+            r#"{"time":"2026-12-01T12:01:00Z","subject":"beta","type":"contaminated","topic":"stopped","title":"Stopped","text":"A reply.","audience":"team","session":"local_7","reason":"refusal","state":"contaminated","evidence":[{"message":"m1","time":"2026-12-01T12:00:00Z","transcript":"t7"}]}"#,
+        );
+
+        world.with(|driven| {
+            assert!(is_done(&driven.wake()));
+            assert!(driven.shared.lacking.get("alpha").is_some());
+        });
+        assert!(!world.prompts()[0].contains("Took notes."));
+
+        std::fs::write(&broken, r#"{"sessionId": "local_7", "cliSessionId": "t7"}"#).unwrap();
+        world.write_session("t1", &turns_and(&[prompt("m5", 3), last_reply("m6", 3)]));
+
+        world.with(|driven| {
+            assert!(is_done(&driven.wake()));
+            assert_eq!(driven.shared.lacking.get("alpha"), None);
+        });
+        assert!(world.prompts()[1].contains("Took notes."));
     }
 
     #[test]

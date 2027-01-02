@@ -17,16 +17,46 @@ fn of_beta(record: serde_json::Value) -> serde_json::Value {
     record::with(record, &serde_json::json!({"subject": "beta"}))
 }
 
-/// Adds to `alpha`'s log what was recorded of `local_1` before, during and after a hold by a mark
-/// of `beta`.
+/// What `alpha`'s log has after `hold_for_beta`, and whether each may be shown.
+const AROUND_A_HOLD: [(&str, bool); 5] = [
+    ("before_it", true),
+    ("during_it", false),
+    ("during_it_in_common", false),
+    ("during_it_elsewhere", true),
+    ("after_it", true),
+];
+
+/// Adds what was recorded before, during and after a hold of `local_1` by a mark of `beta`. Only
+/// `beta`'s records say that one of `alpha`'s is of a transcript that `local_1` had too, and that
+/// another is of a session that never was held.
 fn hold_for_beta(store: &Store<'_>) {
     let cleared = serde_json::json!({"state": "cleared", "time": session::at("14:00")});
     let mark = marks::mark("12:00", &serde_json::json!({}));
 
+    let summary = |topic: &str, clock: &str, source: serde_json::Value| {
+        let fields = serde_json::json!({"source": source});
+
+        record::with(marks::summary(topic, clock), &fields)
+    };
+    let of = |transcript: &str, session: &str| {
+        serde_json::json!({
+            "transcript": transcript,
+            "session": session,
+        })
+    };
+
     store.append(&[
         marks::summary("before_it", "10:00"),
         marks::summary("during_it", "13:00"),
+        summary("during_it_in_common", "13:01", of("t9", "local_2")),
+        summary(
+            "during_it_elsewhere",
+            "13:02",
+            serde_json::json!({"transcript": "t5"}),
+        ),
         marks::summary("after_it", "15:00"),
+        of_beta(summary("of_the_held_one", "10:00", of("t9", "local_1"))),
+        of_beta(summary("of_another", "10:00", of("t5", "local_5"))),
         of_beta(mark.clone()),
         of_beta(record::with(mark, &cleared)),
     ]);
@@ -170,9 +200,10 @@ fn record_stays_hidden_that_was_made_while_another_subjects_mark_held_its_sessio
         let store = Store::new(harness);
         hold_for_beta(&store);
 
-        let topics = ["before_it", "during_it", "after_it"];
-
-        assert_eq!(topics.map(|topic| store.shows(topic)), [true, false, true]);
+        assert_eq!(
+            AROUND_A_HOLD.map(|(topic, _)| (topic, store.shows(topic))),
+            AROUND_A_HOLD
+        );
 
         let hidden: Vec<bool> = store
             .succeed(&["log"], &["--subject", "alpha"])
@@ -181,7 +212,7 @@ fn record_stays_hidden_that_was_made_while_another_subjects_mark_held_its_sessio
             .map(|line| line["hidden"] == true)
             .collect();
 
-        assert_eq!(hidden, [false, true, false]);
+        assert_eq!(hidden, AROUND_A_HOLD.map(|(_, is_shown)| !is_shown));
     });
 }
 
@@ -208,10 +239,65 @@ fn drive_sends_no_record_that_was_made_while_another_subjects_mark_held_its_sess
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0].contains("Answer"), "{}", prompts[0]);
         assert_eq!(
-            ["before_it", "during_it", "after_it"].map(|topic| prompts[0].contains(topic)),
-            [true, false, true],
+            AROUND_A_HOLD.map(|(topic, _)| {
+                let field = format!(r#""topic":"{topic}""#);
+
+                (topic, prompts[0].contains(&field))
+            }),
+            AROUND_A_HOLD,
             "{}",
             prompts[0]
         );
+    });
+}
+
+/// One broken file about a session that was held long ago doesn't keep every subject from being
+/// summarized. What could be from that hold is left out, and a person who asks for it is told.
+#[test]
+#[ignore = "needs SUPERCOMPACTOR_BIN"]
+fn drive_goes_on_without_what_could_be_from_another_subjects_hold() {
+    Harness::test(|harness| {
+        harness.set_env(marks::HOLDING, "2026-12-01T00:00:00Z");
+        harness.write_session_text("Claude", "account", "local_7", "{");
+
+        let entries = [
+            session::prompt("p1", "14:30", "Ask"),
+            session::reply("m1", "14:31", "Answer"),
+        ];
+        let driven = Driven::new(harness, &entries, None);
+
+        let mark = of_beta(marks::mark(
+            "12:00",
+            &serde_json::json!({
+                "session": "local_7",
+                "evidence": [marks::stop("r1", "12:00", "t7")],
+            }),
+        ));
+        let cleared = serde_json::json!({"state": "cleared", "time": session::at("14:00")});
+
+        driven.store.append(&[
+            marks::summary("surely_not", "10:00"),
+            marks::summary("possibly", "13:00"),
+            mark.clone(),
+            record::with(mark, &cleared),
+        ]);
+
+        let drive = driven.start(&[]);
+        driven.wait_for("cursor", Some("m1"));
+        drive::stop(drive);
+
+        let prompts = driven.prompts();
+
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("surely_not"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("possibly"), "{}", prompts[0]);
+
+        for command in ["snapshot", "log"] {
+            let finished = driven.store.run(&[command], &["--subject", "alpha"]);
+
+            finished.assert_code(1);
+            assert_eq!(finished.text(), "", "{command}");
+            assert!(finished.stderr.contains("local_7.json"), "{command}");
+        }
     });
 }

@@ -2,10 +2,12 @@
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Args;
 use supercompactor::environment::Environment;
 use supercompactor::json::Json;
+use supercompactor::log::Log;
 use supercompactor::name::Subject;
 use supercompactor::record::Kind;
 use supercompactor::record::Text;
@@ -43,6 +45,17 @@ pub struct SnapshotArguments {
     json: bool,
 }
 
+/// Reads what may be shown of a subject. It fails if something is only left out in case, as
+/// nobody could tell from a snapshot that it's missing.
+fn read_view(subject: Subject, log: &Log, held: &HeldSessions) -> anyhow::Result<View> {
+    let view = View::new(subject, log, held)?;
+
+    match &view.doubt {
+        Some(doubt) => Err(Arc::clone(doubt).into()),
+        None => Ok(view),
+    }
+}
+
 /// Reads what may be shown of each of these subjects.
 fn read_views(
     store: &Store,
@@ -56,7 +69,7 @@ fn read_views(
     subjects
         .into_iter()
         .filter_map(|subject| Some((logs.get(&subject)?, subject)))
-        .map(|(log, subject)| Ok(View::new(subject, log, &held)?))
+        .map(|(log, subject)| read_view(subject, log, &held))
         .collect()
 }
 
